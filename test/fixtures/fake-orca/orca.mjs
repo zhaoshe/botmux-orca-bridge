@@ -34,7 +34,9 @@ try {
   const result = dispatch(args, world);
   saveWorld(world);
   if (result && result.__lostReply) {
-    process.stderr.write(`${result.__lostReply.message} re-issue with ${result.__lostReply.flag}\n`);
+    process.stderr.write(result.__lostReply.flag
+      ? `${result.__lostReply.message} re-issue with ${result.__lostReply.flag}\n`
+      : `${result.__lostReply.message}\n`);
     process.exit(1);
   }
   process.stdout.write(`${JSON.stringify({ id: randomUUID(), ok: true, result })}\n`);
@@ -66,6 +68,10 @@ function fail(code, message) {
   const error = new Error(message);
   error.code = code;
   throw error;
+}
+
+function lostReply(message, flag) {
+  return { __lostReply: { message, flag } };
 }
 
 function flag(args, name) {
@@ -183,7 +189,7 @@ function dispatch(args, world) {
     world.receipts[requestId] = { agentId: agent.orcaSessionId, text };
     startTurn(world, agent, text);
     if (process.env.FAKE_ORCA_LOST_REPLY === 'agent-send') {
-      return { __lostReply: { message: 'transport failure after accept', flag: `--retry-request ${requestId}` } };
+      return lostReply('transport failure after accept', process.env.FAKE_ORCA_LOST_REPLY_SILENT ? '' : `--retry-request ${requestId}`);
     }
     return { requestId };
   }
@@ -220,7 +226,7 @@ function dispatch(args, world) {
     const agent = world.agents.find((candidate) => candidate.terminalHandle === handle);
     if (agent) startTurn(world, agent, text);
     if (process.env.FAKE_ORCA_LOST_REPLY === 'terminal-send') {
-      return { __lostReply: { message: 'transport failure after accept', flag: `--retry-request ${requestId}` } };
+      return lostReply('transport failure after accept', process.env.FAKE_ORCA_LOST_REPLY_SILENT ? '' : `--retry-request ${requestId}`);
     }
     return { handle, submission: { kind: 'submitted' } };
   }

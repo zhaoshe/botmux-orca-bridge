@@ -436,11 +436,31 @@ export class SessionController {
       this.fail({ requestId, turnId, code: 'busy', message: 'another turn is still active' });
       return;
     }
-    if (state.lastTurn && state.lastTurn.phase !== 'reading') {
-      this.deps.logger.warn('previous turn never reached a terminal state; replacing it', { turnId: state.lastTurn.turnId });
+    const pending = state.lastTurn;
+    const hash = contentHash(content);
+    if (pending && pending.turnId === turnId) {
+      // A retry of the same turn must replay the earlier send, never send again.
+      if (pending.phase !== 'sending' || !pending.retryRequestId) {
+        this.fail({
+          requestId,
+          turnId,
+          code: 'send_failed',
+          message: 'the previous attempt may already have been accepted and Orca gave no retry id; send a new message instead of retrying this turn',
+          status: 'ambiguous',
+        });
+        return;
+      }
+      if (pending.contentHash !== hash) {
+        this.fail({ requestId, turnId, code: 'state_mismatch', message: 'a retried turn must carry the same content', status: 'ambiguous' });
+        return;
+      }
+    } else {
+      if (pending && pending.phase !== 'reading') {
+        this.deps.logger.warn('previous turn never reached a terminal state; replacing it', { turnId: pending.turnId });
+      }
+      state.lastTurn = { turnId, phase: 'ack', contentHash: hash, attempts: 0, startedAt: new Date().toISOString() };
     }
     state.status = 'busy';
-    state.lastTurn = { turnId, phase: 'ack', contentHash: contentHash(content), attempts: 0, startedAt: new Date().toISOString() };
     this.save(state);
     // The busy ACK is only sent once the turn is durably recorded.
     this.deps.emit(statusEvent(requestId, 'busy', this.toBackendState(state)));
@@ -466,6 +486,23 @@ export class SessionController {
       this.deps.emit(finalEvent(turnId, reply, this.toBackendState(state)));
     } catch (error) {
       if (active.cancelled || active.abandoned) return;
+      const pending = state.lastTurn;
+      if (pending && pending.turnId === turnId && pending.phase === 'sending') {
+        // The prompt may already be accepted. Keep the turn so a retry either
+        // replays it with the retry id or is refused, never sent again.
+        state.status = 'ready';
+        this.save(state);
+        this.fail({
+          turnId,
+          code: 'send_failed',
+          message: pending.retryRequestId
+            ? 'Orca accepted the send but the reply was lost; retry this turn to replay it with --retry-request'
+            : 'the send outcome is unknown and Orca gave no retry id; send a new message instead of retrying this turn',
+          status: 'ambiguous',
+          retryable: Boolean(pending.retryRequestId),
+        });
+        return;
+      }
       delete state.lastTurn;
       state.status = 'ready';
       this.save(state);
@@ -481,17 +518,17 @@ export class SessionController {
     turn.phase = 'sending';
     turn.attempts += 1;
     this.save(state);
-    if (state.actualSurface === 'terminal' && state.orcaTerminalHandle) {
-      await this.deps.adapter.terminalSend(state.orcaTerminalHandle, content, {
-        waitSubmitS: Math.min(10, this.deps.config.waitTimeoutS),
-        ...(turn.retryRequestId ? { retryRequest: turn.retryRequestId } : {}),
-      });
-      turn.phase = 'waiting';
-      this.save(state);
-      return 'terminal';
-    }
-    if (!state.orcaSessionId) throw new BridgeError(ErrorCodes.not_ready, 'session has no Orca chat id');
     try {
+      if (state.actualSurface === 'terminal' && state.orcaTerminalHandle) {
+        await this.deps.adapter.terminalSend(state.orcaTerminalHandle, content, {
+          waitSubmitS: Math.min(10, this.deps.config.waitTimeoutS),
+          ...(turn.retryRequestId ? { retryRequest: turn.retryRequestId } : {}),
+        });
+        turn.phase = 'waiting';
+        this.save(state);
+        return 'terminal';
+      }
+      if (!state.orcaSessionId) throw new BridgeError(ErrorCodes.not_ready, 'session has no Orca chat id');
       const receipt = await this.deps.adapter.agentSend(state.orcaSessionId, content, turn.retryRequestId);
       turn.requestId = receipt.requestId;
       delete turn.retryRequestId;
@@ -501,8 +538,14 @@ export class SessionController {
     } catch (error) {
       const text = error instanceof Error ? error.message : String(error);
       const retryRequest = retryIdFromError(text, '--retry-request');
+      const ambiguous = error instanceof BridgeError && error.failureStatus === 'ambiguous';
       if (retryRequest) {
         turn.retryRequestId = retryRequest;
+        this.save(state);
+      } else if (!ambiguous) {
+        // Orca refused the send outright, so nothing was accepted and the
+        // turn may be discarded.
+        delete state.lastTurn;
         this.save(state);
       }
       throw error;

@@ -99,7 +99,7 @@ class Harness {
     });
   }
 
-  world(): { worktrees: unknown[]; agents: Array<{ entries: unknown[] }>; terminals: Array<{ status: string }>; calls: Array<{ args: string[] }> } {
+  world(): { worktrees: unknown[]; agents: Array<{ entries: unknown[] }>; terminals: Array<{ status: string; tail: string[] }>; calls: Array<{ args: string[] }> } {
     try {
       return JSON.parse(readFileSync(this.worldPath, 'utf8'));
     } catch {
@@ -314,3 +314,86 @@ test('a shared wait outcome is reported as ambiguous, never as a final', async (
     await h.close();
   }
 });
+
+test('a lost chat send reply is replayed on turn retry, never sent twice', async () => {
+  const h = new Harness({ env: { FAKE_ORCA_LOST_REPLY: 'agent-send' } });
+  try {
+    h.send(hello('h1'));
+    await h.next((event) => event.type === 'hello');
+    h.send(start('s1', h.repoDir));
+    await h.next((event) => event.type === 'ready');
+    h.send(turn('t1', 'turn-1', 'hello once'));
+    await h.next((event) => event.type === 'status' && event.status === 'busy');
+    const lost = await h.next((event) => event.type === 'failure');
+    if (lost.type === 'failure') {
+      assert.equal(lost.code, 'send_failed');
+      assert.equal(lost.status, 'ambiguous');
+      assert.equal(lost.retryable, true);
+      assert.equal(lost.turnId, 'turn-1');
+    }
+    assert.equal(userEntries(h).length, 1);
+    h.send(turn('t1b', 'turn-1', 'hello once'));
+    await h.next((event) => event.type === 'status' && event.status === 'busy');
+    const final = await h.next((event) => event.type === 'final');
+    if (final.type === 'final') assert.equal(final.content, 'Echo: hello once');
+    assert.equal(userEntries(h).length, 1, 'retry replayed instead of sending again');
+    const sends = h.world().calls.filter((call) => call.args[0] === 'agent' && call.args[1] === 'send');
+    assert.equal(sends.length, 2);
+    assert.ok(sends[1]?.args.includes('--retry-request'), 'second send carried the retry id');
+  } finally {
+    await h.close();
+  }
+});
+
+test('a lost terminal send reply is replayed on turn retry, never sent twice', async () => {
+  const h = new Harness({ surface: 'terminal', env: { FAKE_ORCA_LOST_REPLY: 'terminal-send' } });
+  try {
+    h.send(hello('h1'));
+    await h.next((event) => event.type === 'hello');
+    h.send(start('s1', h.repoDir));
+    await h.next((event) => event.type === 'ready');
+    h.send(turn('t1', 'turn-1', 'run once'));
+    await h.next((event) => event.type === 'status' && event.status === 'busy');
+    const lost = await h.next((event) => event.type === 'failure');
+    if (lost.type === 'failure') {
+      assert.equal(lost.code, 'send_failed');
+      assert.equal(lost.retryable, true);
+    }
+    assert.equal(h.world().terminals[0]?.tail.length, 1);
+    h.send(turn('t1b', 'turn-1', 'run once'));
+    await h.next((event) => event.type === 'status' && event.status === 'busy');
+    const final = await h.next((event) => event.type === 'final');
+    if (final.type === 'final') assert.equal(final.content, 'Echo: run once');
+    assert.equal(h.world().terminals[0]?.tail.length, 1, 'retry replayed instead of typing again');
+    const sends = h.world().calls.filter((call) => call.args[0] === 'terminal' && call.args[1] === 'send');
+    assert.ok(sends[1]?.args.includes('--retry-request'), 'second terminal send carried the retry id');
+  } finally {
+    await h.close();
+  }
+});
+
+test('a lost reply without a retry id refuses to resend the same turn', async () => {
+  const h = new Harness({ env: { FAKE_ORCA_LOST_REPLY: 'agent-send', FAKE_ORCA_LOST_REPLY_SILENT: '1' } });
+  try {
+    h.send(hello('h1'));
+    await h.next((event) => event.type === 'hello');
+    h.send(start('s1', h.repoDir));
+    await h.next((event) => event.type === 'ready');
+    h.send(turn('t1', 'turn-1', 'cannot prove'));
+    await h.next((event) => event.type === 'status' && event.status === 'busy');
+    await h.next((event) => event.type === 'failure');
+    h.send(turn('t1b', 'turn-1', 'cannot prove'));
+    const refused = await h.next((event) => event.type === 'failure' && event.requestId === 't1b');
+    if (refused.type === 'failure') {
+      assert.equal(refused.code, 'send_failed');
+      assert.equal(refused.status, 'ambiguous');
+    }
+    assert.equal(h.world().calls.filter((call) => call.args[0] === 'agent' && call.args[1] === 'send').length, 1, 'no second send was issued');
+  } finally {
+    await h.close();
+  }
+});
+
+function userEntries(h: Harness): unknown[] {
+  return (h.world().agents[0]?.entries ?? []).filter((entry) => (entry as { role: string }).role === 'user');
+}

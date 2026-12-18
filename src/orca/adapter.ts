@@ -91,7 +91,9 @@ function pickString(record: Record<string, unknown>, keys: string[]): string | u
 
 function expectOk(result: OrcaJsonResult, code: (typeof ErrorCodes)[keyof typeof ErrorCodes], what: string): Record<string, unknown> {
   if (!result.ok || !isRecord(result.result)) {
-    throw new BridgeError(code, `${what} failed: ${result.errorText || `exit ${result.exitCode}`}`);
+    // A missing envelope means the outcome is unknown; a structured error is a
+    // refusal that proves nothing was accepted.
+    throw new BridgeError(code, `${what} failed: ${result.errorText || `exit ${result.exitCode}`}`, { status: result.transportFailure ? 'ambiguous' : 'failed' });
   }
   return result.result;
 }

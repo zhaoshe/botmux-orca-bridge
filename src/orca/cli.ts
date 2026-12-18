@@ -8,6 +8,8 @@ export interface OrcaJsonResult {
   result: unknown;
   errorText: string;
   stderr: string;
+  /** True when the CLI produced no JSON envelope, so its outcome is unknown. */
+  transportFailure: boolean;
 }
 
 export interface OrcaCliOptions {
@@ -82,7 +84,7 @@ export class OrcaCli {
             ? `timed out after ${timeoutMs} ms`
             : `exit ${exitCode ?? 'null'} without JSON output; stderr: ${clip(stderr) || '(empty)'} stdout: ${clip(text)}`;
           this.options.logger.warn('orca cli produced no JSON', { args: redact(fullArgs), detail });
-          resolve({ exitCode: exitCode ?? -1, ok: false, result: undefined, errorText: detail, stderr: clip(stderr) });
+          resolve({ exitCode: exitCode ?? -1, ok: false, result: undefined, errorText: detail, stderr: clip(stderr), transportFailure: true });
           return;
         }
         const envelope = parsed as Record<string, unknown>;
@@ -95,6 +97,7 @@ export class OrcaCli {
           result: envelope.result,
           errorText,
           stderr: clip(stderr),
+          transportFailure: false,
         });
       });
     });
