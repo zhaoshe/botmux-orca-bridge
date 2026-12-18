@@ -516,7 +516,8 @@ export class SessionController {
       const handle = state.orcaTerminalHandle;
       if (!handle) throw new BridgeError(ErrorCodes.not_ready, 'terminal handle missing');
       while (Date.now() < deadline) {
-        const { satisfied } = await this.deps.adapter.terminalWaitIdle(handle, this.deps.config.waitTimeoutS * 1000);
+        const { satisfied, gone } = await this.deps.adapter.terminalWaitIdle(handle, this.deps.config.waitTimeoutS * 1000);
+        if (gone) throw new BridgeError(ErrorCodes.remote_gone, 'the terminal disappeared before the turn finished', { status: 'ambiguous' });
         if (satisfied) break;
         await sleep(this.deps.config.pollMs);
       }

@@ -311,11 +311,12 @@ export class OrcaAdapter {
     return expectOk(await this.cli.run(args), ErrorCodes.send_failed, 'terminal send');
   }
 
-  async terminalWaitIdle(handle: string, timeoutMs: number): Promise<{ satisfied: boolean; raw: unknown }> {
+  async terminalWaitIdle(handle: string, timeoutMs: number): Promise<{ satisfied: boolean; gone: boolean; raw: unknown }> {
     const result = await this.cli.run(['terminal', 'wait', '--terminal', handle, '--for', 'tui-idle', '--timeout-ms', String(timeoutMs)], { timeoutMs: timeoutMs + 30_000 });
     const body = isRecord(result.result) ? result.result : {};
     const satisfied = body.satisfied === true;
-    return { satisfied, raw: result.result };
+    const gone = !result.ok && /not_found|no terminal|exited/i.test(result.errorText);
+    return { satisfied, gone, raw: result.result };
   }
 
   async terminalShow(handle: string): Promise<TerminalInfo> {

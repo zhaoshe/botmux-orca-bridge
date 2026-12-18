@@ -3,7 +3,7 @@
 // State lives in one JSON file so separate invocations share a world and every
 // call is recorded for exactly-once assertions.
 import { randomUUID } from 'node:crypto';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 
 const worldPath = process.env.FAKE_ORCA_WORLD;
 if (!worldPath) {
@@ -11,6 +11,21 @@ if (!worldPath) {
 }
 
 const args = process.argv.slice(2).filter((arg) => arg !== '--json');
+// The provider may run a turn and a cancel at the same time, so every
+// invocation takes an exclusive lock around its read-modify-write.
+const lockDir = `${worldPath}.lock`;
+const lockDeadline = Date.now() + 10_000;
+for (;;) {
+  try {
+    mkdirSync(lockDir);
+    break;
+  } catch (error) {
+    if (error.code !== 'EEXIST' || Date.now() > lockDeadline) throw error;
+    sleepSync(5);
+  }
+}
+process.on('exit', () => rmSync(lockDir, { recursive: true, force: true }));
+
 const world = loadWorld();
 world.calls.push({ args });
 if (world.calls.length > 500) world.calls.splice(0, world.calls.length - 500);
@@ -41,6 +56,10 @@ function loadWorld() {
 
 function saveWorld(world) {
   writeFileSync(worldPath, JSON.stringify(world, null, 2));
+}
+
+function sleepSync(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
 function fail(code, message) {
