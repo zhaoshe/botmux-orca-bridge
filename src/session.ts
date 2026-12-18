@@ -242,16 +242,15 @@ export class SessionController {
     this.save(state);
     let result: LaunchResult;
     try {
-      if (state.worktreeMode === 'per-session' && state.repoKind === 'git') {
+      if ((state.worktreeMode === 'per-session' || state.worktreeMode === 'child') && state.repoKind === 'git') {
         result = await this.deps.adapter.createWorktree({
           repoId: state.repoId ?? '',
           name: slugFor(state.botmuxSessionId, state.generation),
           ...(retry && state.launchOperationId ? { retryLaunch: state.launchOperationId } : {}),
+          ...(state.worktreeMode === 'child' && this.deps.config.parentWorktree ? { parentWorktree: this.deps.config.parentWorktree } : {}),
         });
       } else {
-        const selector = state.worktreeMode === 'child' && this.deps.config.parentWorktree
-          ? this.deps.config.parentWorktree
-          : `path:${state.cwd}`;
+        const selector = `path:${state.cwd}`;
         result = await this.deps.adapter.launchAgent({
           worktreeSelector: selector,
           ...(retry && state.launchOperationId ? { retryLaunch: state.launchOperationId } : {}),

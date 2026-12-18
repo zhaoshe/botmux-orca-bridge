@@ -6,10 +6,10 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { loadConfig } from '../dist/config.js';
 import { Logger } from '../dist/log.js';
 import { OrcaAdapter } from '../dist/orca/adapter.js';
 import { OrcaCli } from '../dist/orca/cli.js';
+import { BridgeError } from '../dist/errors.js';
 
 const orcaBin = process.env.ORCA_BIN ?? 'orca';
 const surface = process.env.ORCA_BRIDGE_SURFACE === 'terminal' ? 'terminal' : 'chat';
@@ -26,37 +26,65 @@ execFileSync('git', ['-C', repoDir, 'add', 'README.md']);
 execFileSync('git', ['-C', repoDir, '-c', 'user.name=smoke', '-c', 'user.email=smoke@example.invalid', 'commit', '-q', '-m', 'init']);
 
 let worktreeId;
+let repoId;
 try {
   const repo = await adapter.addRepo(repoDir, 'git');
+  repoId = repo.id;
   logger.info('repo registered', { repoId: repo.id });
-  const launched = await adapter.createWorktree({ repoId: repo.id, name: `smoke-${Date.now()}` });
+  const name = `smoke-${Date.now()}`;
+  let launched;
+  try {
+    launched = await adapter.createWorktree({ repoId: repo.id, name });
+  } catch (error) {
+    const retryLaunch = error instanceof BridgeError && error.retryable ? /--retry-launch ([A-Za-z0-9][A-Za-z0-9._:-]{0,127})/.exec(error.message)?.[1] : undefined;
+    if (!retryLaunch) throw error;
+    logger.warn('launch outcome unknown; replaying with --retry-launch', { retryLaunch });
+    launched = await adapter.createWorktree({ repoId: repo.id, name, retryLaunch });
+  }
   worktreeId = launched.worktreeId;
   logger.info('worktree created', { worktreeId, path: launched.worktreePath, surface: launched.outcomeKind });
   if (launched.outcomeKind === 'chat') {
-    const receipt = await adapter.agentSend(`orca_session_id:${launched.handle}`, 'Reply with the single word: pong');
+    const sessionId = launched.handle.startsWith('orca_session_id:') ? launched.handle : `orca_session_id:${launched.handle}`;
+    const receipt = await adapter.agentSend(sessionId, 'Reply with the single word: pong');
     const wait = await adapter.agentWait(receipt.requestId, 120);
     logger.info('turn outcome', { outcome: wait.outcome });
     if (wait.outcome === 'done') {
-      const read = await adapter.agentRead(`orca_session_id:${launched.handle}`, 5);
+      const read = await adapter.agentRead(sessionId, 5);
       logger.info('reply', { text: read.entries.at(-1)?.text?.slice(0, 200) });
     }
   } else {
-    await adapter.terminalSend(launched.handle, 'Reply with the single word: pong', { waitSubmitS: 10 });
-    const idle = await adapter.terminalWaitIdle(launched.handle, 120_000);
-    logger.info('terminal idle', { satisfied: idle.satisfied });
-    const agents = await adapter.listAgents(launched.worktreeId);
-    const agent = agents.find((row) => row.terminalHandle === launched.handle);
-    if (agent?.orcaSessionId) {
-      const read = await adapter.agentRead(agent.orcaSessionId, 5);
-      logger.info('reply', { text: read.entries.at(-1)?.text?.slice(0, 200) });
+    try {
+      await adapter.terminalSend(launched.handle, 'Reply with the single word: pong', { waitSubmitS: 10 });
+      const idle = await adapter.terminalWaitIdle(launched.handle, 120_000);
+      logger.info('terminal idle', { satisfied: idle.satisfied });
+      const agents = await adapter.listAgents(launched.worktreeId);
+      const agent = agents.find((row) => row.terminalHandle === launched.handle);
+      if (agent?.orcaSessionId) {
+        const read = await adapter.agentRead(agent.orcaSessionId, 5);
+        logger.info('reply', { text: read.entries.at(-1)?.text?.slice(0, 200) });
+      }
+    } catch (error) {
+      // A fresh worktree makes the agent CLI ask a person to trust the folder;
+      // Orca refuses to answer that prompt on an agent's behalf.
+      logger.error('terminal path blocked', { message: error instanceof Error ? error.message : String(error) });
+      logger.error('accept the workspace trust prompt once in Orca, then rerun the terminal smoke');
+      process.exitCode = 2;
     }
     const closed = await adapter.terminalClose(launched.handle);
     logger.info('terminal closed', { status: closed.status });
   }
 } finally {
   if (worktreeId) {
-    const removed = spawnSync(orcaBin, ['worktree', 'rm', '--worktree', `id:${worktreeId}`, '--json'], { encoding: 'utf8' });
+    let removed = spawnSync(orcaBin, ['worktree', 'rm', '--worktree', `id:${worktreeId}`, '--json'], { encoding: 'utf8' });
+    if (removed.status !== 0) {
+      logger.warn('worktree rm refused; retrying with --force on the throwaway worktree', { output: removed.stdout.slice(0, 300) });
+      removed = spawnSync(orcaBin, ['worktree', 'rm', '--worktree', `id:${worktreeId}`, '--force', '--json'], { encoding: 'utf8' });
+    }
     logger.info('worktree cleanup', { exitCode: removed.status, output: removed.stdout.slice(0, 300) });
+  }
+  if (repoId) {
+    const hidden = spawnSync(orcaBin, ['repo', 'hide', '--repo', `id:${repoId}`, '--json'], { encoding: 'utf8' });
+    logger.info('temp repo hidden', { exitCode: hidden.status, output: hidden.stdout.slice(0, 200) });
   }
   rmSync(root, { recursive: true, force: true });
 }

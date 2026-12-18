@@ -107,6 +107,7 @@ Tests run against `test/fixtures/fake-orca/orca.mjs`, a deterministic stand-in f
 - Same host only. The botmux daemon, this provider and the Orca runtime must run on one machine; cross-host relay is left for a later phase.
 - `cancel` is only available for terminal sessions. Orca's public CLI has no verifiable stop for a chat turn, so chat sessions do not advertise it.
 - Terminal replies come from the agent transcript. If a terminal agent has not reported a transcript to Orca, the turn fails with `no_reply` rather than guessing from the screen.
+- A fresh worktree makes a terminal agent ask a person to trust the folder. Orca blocks the send until that prompt is answered once in Orca; the bridge reports `send_failed` with Orca's reason.
 - Worktree cleanup belongs to Orca. The bridge never removes a worktree; use Orca or a documented cleanup command.
 - Disable botmux's own `/repo wt` and `/tw` style flows for this bot so the two worktree lifecycles are not stacked.
 - Optional capabilities such as `turn_steer`, `outbound_message`, `session_tool`, `terminal_screen`, `terminal_input`, `terminal_resize` and `final_ack` are not implemented and are not advertised.

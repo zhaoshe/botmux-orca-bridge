@@ -91,9 +91,13 @@ function pickString(record: Record<string, unknown>, keys: string[]): string | u
 
 function expectOk(result: OrcaJsonResult, code: (typeof ErrorCodes)[keyof typeof ErrorCodes], what: string): Record<string, unknown> {
   if (!result.ok || !isRecord(result.result)) {
+    const unknown = result.errorData?.launchOutcome === 'unknown' || /agent_session_operation_unknown/.test(result.errorText);
     // A missing envelope means the outcome is unknown; a structured error is a
     // refusal that proves nothing was accepted.
-    throw new BridgeError(code, `${what} failed: ${result.errorText || `exit ${result.exitCode}`}`, { status: result.transportFailure ? 'ambiguous' : 'failed' });
+    throw new BridgeError(code, `${what} failed: ${result.errorText || `exit ${result.exitCode}`}`, {
+      status: result.transportFailure || unknown ? 'ambiguous' : 'failed',
+      retryable: unknown ? result.errorData?.retrySafe === true : false,
+    });
   }
   return result.result;
 }
@@ -204,6 +208,7 @@ export class OrcaAdapter {
     repoId: string;
     name: string;
     retryLaunch?: string;
+    parentWorktree?: string;
   }): Promise<LaunchResult> {
     const args = [
       'worktree', 'create',
@@ -211,7 +216,7 @@ export class OrcaAdapter {
       '--name', input.name,
       '--agent', this.options.agent,
       '--surface', this.options.surface,
-      '--no-parent',
+      ...(input.parentWorktree ? ['--parent-worktree', input.parentWorktree] : ['--no-parent']),
       ...(this.options.baseBranch ? ['--base-branch', this.options.baseBranch] : []),
       ...(input.retryLaunch ? ['--retry-launch', input.retryLaunch] : []),
     ];
@@ -234,17 +239,24 @@ export class OrcaAdapter {
 
   private parseLaunch(result: Record<string, unknown>, code: (typeof ErrorCodes)[keyof typeof ErrorCodes]): LaunchResult {
     const launch = isRecord(result.launch) ? result.launch : undefined;
-    const outcome = launch && isRecord(launch.outcome) ? launch.outcome : undefined;
-    const kind = outcome?.kind === 'chat' ? 'chat' : outcome?.kind === 'terminal' ? 'terminal' : undefined;
-    const handle = pickString(outcome ?? {}, ['handle'])
+    // `worktree create` nests the launch under result.launch; `agent launch`
+    // puts outcome, receipt and worktreeId at the top level of result.
+    const outcome = (launch && isRecord(launch.outcome) ? launch.outcome : undefined)
+      ?? (isRecord(result.outcome) ? result.outcome : undefined);
+    const rawKind = pickString(outcome ?? {}, ['kind']);
+    const kind = rawKind === 'chat' || rawKind === 'structured' ? 'chat' : rawKind === 'terminal' ? 'terminal' : undefined;
+    const handle = pickString(outcome ?? {}, ['sessionId', 'handle'])
       ?? pickString(result, ['agentTerminalHandle', 'terminalHandle', 'handle']);
     if (!kind || !handle) {
-      throw new BridgeError(code, 'launch result did not name a structured outcome and handle');
+      const operationId = pickString(result, ['operationId', 'launchOperationId'])
+        ?? (launch ? pickString(launch, ['operationId']) : undefined);
+      throw new BridgeError(code, `launch result did not name a structured outcome and handle${operationId ? `; recovery: --retry-launch ${operationId}` : ''}`, { status: 'ambiguous', retryable: Boolean(operationId) });
     }
-    const receipt = launch && isRecord(launch.receipt) ? launch.receipt : undefined;
+    const receipt = (launch && isRecord(launch.receipt) ? launch.receipt : undefined)
+      ?? (isRecord(result.receipt) ? result.receipt : undefined);
     const detail = receipt ? pickString(receipt, ['detail']) : undefined;
     const worktree = isRecord(result.worktree) ? result.worktree : undefined;
-    const worktreeId = worktree ? pickString(worktree, ['id']) : pickString(result, ['worktreeId']);
+    const worktreeId = worktree ? pickString(worktree, ['id']) : pickString(result, ['worktreeId', 'worktree.id']);
     const worktreePath = worktree ? pickString(worktree, ['path']) : pickString(result, ['worktreePath']);
     const branch = worktree ? pickString(worktree, ['branch']) : pickString(result, ['branch']);
     const operationId = pickString(result, ['operationId', 'launchOperationId']);
@@ -262,7 +274,11 @@ export class OrcaAdapter {
   async agentSend(sessionId: string, text: string, retryRequest?: string): Promise<SendReceipt> {
     const args = ['agent', 'send', sessionId, text, ...(retryRequest ? ['--retry-request', retryRequest] : [])];
     const result = expectOk(await this.cli.run(args), ErrorCodes.send_failed, 'agent send');
-    const requestId = pickString(result, ['requestId', 'request_id', 'requestID']);
+    const receipt = isRecord(result.receipt) ? result.receipt : undefined;
+    const mutation = isRecord(result.mutation) ? result.mutation : undefined;
+    const requestId = pickString(result, ['requestId', 'request_id', 'requestID'])
+      ?? (receipt ? pickString(receipt, ['requestId']) : undefined)
+      ?? (mutation ? pickString(mutation, ['requestId']) : undefined);
     if (!requestId) throw new BridgeError(ErrorCodes.send_failed, 'agent send returned no requestId');
     return { requestId, raw: result };
   }
@@ -270,7 +286,8 @@ export class OrcaAdapter {
   async agentWait(requestId: string, timeoutS: number): Promise<WaitResult> {
     const result = await this.cli.run(['agent', 'wait', requestId, '--timeout', String(timeoutS)], { timeoutMs: (timeoutS + 30) * 1000 });
     const body = isRecord(result.result) ? result.result : {};
-    const rawOutcome = pickString(body, ['outcome', 'status']);
+    // `status` carries the documented wait outcome; `outcome` is the turn result.
+    const rawOutcome = pickString(body, ['status', 'outcome']);
     let outcome: WaitOutcome;
     if (rawOutcome === 'done' || rawOutcome === 'shared' || rawOutcome === 'timed_out' || rawOutcome === 'unproven' || rawOutcome === 'fenced' || rawOutcome === 'refused') {
       outcome = rawOutcome;

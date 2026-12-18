@@ -32,12 +32,12 @@ test('a lost worktree-create reply is replayed, never duplicated', async () => {
   const { adapter, world } = harness({ FAKE_ORCA_LOST_REPLY: 'worktree-create' });
   const repo = await adapter.addRepo('/tmp/bridge-replay/repo', 'git');
   await assert.rejects(adapter.createWorktree({ repoId: repo.id, name: 'task-1' }), /--retry-launch (op-[a-f0-9-]+)/);
-  assert.equal(world().worktrees.length, 1, 'side effect happened once');
+  assert.equal(world().worktrees.filter((row: { isMainWorktree?: boolean }) => !row.isMainWorktree).length, 1, 'side effect happened once');
   const opId = Object.keys(world().operations)[0];
   assert.ok(opId);
   const replay = await adapter.createWorktree({ repoId: repo.id, name: 'task-1', retryLaunch: opId });
   assert.equal(replay.outcomeKind, 'chat');
-  assert.equal(world().worktrees.length, 1, 'replay did not create a second worktree');
+  assert.equal(world().worktrees.filter((row: { isMainWorktree?: boolean }) => !row.isMainWorktree).length, 1, 'replay did not create a second worktree');
   assert.equal(world().agents.length, 1);
 });
 
@@ -67,6 +67,18 @@ test('agent wait surfaces non-done outcomes without guessing', async () => {
   const receipt = await adapter.agentSend(`orca_session_id:${launched.handle}`, 'x');
   const wait = await adapter.agentWait(receipt.requestId, 5);
   assert.equal(wait.outcome, 'shared');
+});
+
+test('an unknown launch outcome is replayed with --retry-launch', async () => {
+  const { adapter, world } = harness({ FAKE_ORCA_LAUNCH_UNKNOWN: '1' });
+  const repo = await adapter.addRepo('/tmp/bridge-unknown/repo', 'git');
+  await assert.rejects(adapter.createWorktree({ repoId: repo.id, name: 'unknown-1' }), /--retry-launch (op-[a-f0-9-]+)/);
+  assert.equal(world().worktrees.filter((row: { isMainWorktree?: boolean }) => !row.isMainWorktree).length, 1, 'side effect happened once');
+  const opId = Object.keys(world().operations)[0];
+  assert.ok(opId);
+  const replay = await adapter.createWorktree({ repoId: repo.id, name: 'unknown-1', retryLaunch: opId });
+  assert.equal(replay.outcomeKind, 'chat');
+  assert.equal(world().worktrees.filter((row: { isMainWorktree?: boolean }) => !row.isMainWorktree).length, 1, 'replay did not create a second worktree');
 });
 
 test('terminal path: send, wait idle, read transcript, close and verify', async () => {

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -13,6 +13,7 @@ const fakeOrca = fileURLToPath(new URL('../../test/fixtures/fake-orca/orca.mjs',
 interface HarnessOptions {
   surface?: 'chat' | 'terminal';
   env?: NodeJS.ProcessEnv;
+  parentFromRepo?: boolean;
 }
 
 class Harness {
@@ -42,6 +43,7 @@ class Harness {
         ORCA_BRIDGE_DRAIN_TIMEOUT_S: '2',
         ORCA_BRIDGE_LOG_LEVEL: 'debug',
         FAKE_ORCA_WORLD: this.worldPath,
+        ...(options.parentFromRepo ? { ORCA_BRIDGE_WORKTREE_MODE: 'child', ORCA_BRIDGE_PARENT_WORKTREE: `path:${realpathSync(this.repoDir)}` } : {}),
         ...(options.env ?? {}),
       },
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -99,7 +101,7 @@ class Harness {
     });
   }
 
-  world(): { worktrees: unknown[]; agents: Array<{ entries: unknown[] }>; terminals: Array<{ status: string; tail: string[] }>; calls: Array<{ args: string[] }> } {
+  world(): { worktrees: Array<{ id: string; path: string; isMainWorktree?: boolean; parentWorktreeId?: string }>; agents: Array<{ entries: unknown[] }>; terminals: Array<{ status: string; tail: string[] }>; calls: Array<{ args: string[] }> } {
     try {
       return JSON.parse(readFileSync(this.worldPath, 'utf8'));
     } catch {
@@ -146,7 +148,7 @@ test('handshake, start and turn complete with one worktree and one session', asy
       assert.equal(final.content, 'Echo: hello there');
     }
     const world = h.world();
-    assert.equal(world.worktrees.length, 1);
+    assert.equal(world.worktrees.filter((row) => !row.isMainWorktree).length, 1);
     assert.equal(world.agents.length, 1);
     assert.equal(world.agents[0]?.entries.filter((entry) => (entry as { role: string }).role === 'user').length, 1);
   } finally {
@@ -162,13 +164,13 @@ test('a lost start reply is reconciled by name on the next start, never duplicat
     h.send(start('s1', h.repoDir));
     const failure = await h.next((event) => event.type === 'failure');
     assert.equal(failure.type, 'failure');
-    assert.equal(h.world().worktrees.length, 1, 'side effect happened exactly once');
+    assert.equal(h.world().worktrees.filter((row) => !row.isMainWorktree).length, 1, 'side effect happened exactly once');
     delete process.env.FAKE_ORCA_LOST_REPLY;
     h.send(start('s2', h.repoDir));
     const ready = await h.next((event) => event.type === 'ready');
     if (ready.type === 'ready') assert.equal(ready.state.generation, 1);
     const world = h.world();
-    assert.equal(world.worktrees.length, 1, 'reconcile adopted the existing worktree');
+    assert.equal(world.worktrees.filter((row) => !row.isMainWorktree).length, 1, 'reconcile adopted the existing worktree');
     assert.equal(world.calls.filter((call) => call.args.includes('create')).length, 1, 'create was issued once');
   } finally {
     await h.close();
@@ -241,7 +243,7 @@ test('resume rebuild advances the generation and creates a new worktree', async 
     h.send({ type: 'resume', requestId: 'rs1', sessionId: 's1', cwd: h.repoDir, state: ready.state, resumeMode: 'rebuild' });
     const rebuilt = await h.next((event) => event.type === 'ready' && event.state.generation === 2);
     assert.equal(rebuilt.type, 'ready');
-    assert.equal(h.world().worktrees.length, 2);
+    assert.equal(h.world().worktrees.filter((row) => !row.isMainWorktree).length, 2);
   } finally {
     await h.close();
   }
@@ -450,3 +452,51 @@ test('a shared wait outcome is re-waited on retry, never sent again', async () =
 function sends(h: Harness): Array<{ args: string[] }> {
   return h.world().calls.filter((call) => call.args[0] === 'agent' && call.args[1] === 'send');
 }
+
+test('child mode creates a child worktree under the configured parent', async () => {
+  const h = new Harness({ parentFromRepo: true });
+  try {
+    h.send(hello('h1'));
+    await h.next((event) => event.type === 'hello');
+    h.send(start('s1', h.repoDir));
+    const ready = await h.next((event) => event.type === 'ready');
+    if (ready.type === 'ready') {
+      assert.ok(ready.state.remoteSessionId, 'child worktree has a remote session id');
+      assert.ok(ready.state.providerState?.worktreeId, 'child worktree id is recorded');
+    }
+    const world = h.world();
+    const main = world.worktrees.find((row) => row.isMainWorktree);
+    const child = world.worktrees.find((row) => !row.isMainWorktree);
+    assert.ok(main && child, 'main and child worktrees exist');
+    assert.equal(child.parentWorktreeId, main.id, 'child is linked to the parent worktree');
+    assert.equal(world.calls.filter((call) => call.args[0] === 'agent' && call.args[1] === 'launch').length, 0, 'child mode does not use agent launch');
+    const create = world.calls.find((call) => call.args[0] === 'worktree' && call.args[1] === 'create');
+    assert.ok(create?.args.includes('--parent-worktree'), 'create named the parent worktree');
+    assert.ok(!create?.args.includes('--no-parent'));
+  } finally {
+    await h.close();
+  }
+});
+
+test('an unknown launch outcome is reconciled on the next start without duplicating the worktree', async () => {
+  const h = new Harness({ env: { FAKE_ORCA_LAUNCH_UNKNOWN: '1' } });
+  try {
+    h.send(hello('h1'));
+    await h.next((event) => event.type === 'hello');
+    h.send(start('s1', h.repoDir));
+    const failure = await h.next((event) => event.type === 'failure');
+    if (failure.type === 'failure') {
+      assert.equal(failure.status, 'ambiguous');
+      assert.equal(failure.retryable, true);
+    }
+    assert.equal(h.world().worktrees.filter((row) => !row.isMainWorktree).length, 1, 'side effect happened once');
+    h.send(start('s2', h.repoDir));
+    const ready = await h.next((event) => event.type === 'ready');
+    assert.equal(ready.type, 'ready');
+    const world = h.world();
+    assert.equal(world.worktrees.filter((row) => !row.isMainWorktree).length, 1, 'replay did not create a second worktree');
+    assert.equal(world.calls.filter((call) => call.args[0] === 'worktree' && call.args[1] === 'create').length, 1, 'the second start adopted the worktree instead of creating again');
+  } finally {
+    await h.close();
+  }
+});

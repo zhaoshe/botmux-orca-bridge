@@ -10,6 +10,8 @@ export interface OrcaJsonResult {
   stderr: string;
   /** True when the CLI produced no JSON envelope, so its outcome is unknown. */
   transportFailure: boolean;
+  /** Structured error payload from the CLI envelope, when present. */
+  errorData?: Record<string, unknown>;
 }
 
 export interface OrcaCliOptions {
@@ -90,6 +92,7 @@ export class OrcaCli {
         const envelope = parsed as Record<string, unknown>;
         const ok = envelope.ok === true;
         const errorText = describeError(envelope.error) ?? (ok ? '' : clip(stderr) || 'orca reported ok=false');
+        const errorData = !ok && isRecord(envelope.error) && isRecord(envelope.error.data) ? envelope.error.data : undefined;
         this.options.logger.debug('orca cli done', { args: redact(fullArgs), exitCode, ok });
         resolve({
           exitCode: exitCode ?? (ok ? 0 : 1),
@@ -98,6 +101,7 @@ export class OrcaCli {
           errorText,
           stderr: clip(stderr),
           transportFailure: false,
+          ...(errorData ? { errorData } : {}),
         });
       });
     });
@@ -111,10 +115,20 @@ function describeError(error: unknown): string | undefined {
     const record = error as Record<string, unknown>;
     const code = typeof record.code === 'string' ? record.code : undefined;
     const message = typeof record.message === 'string' ? record.message : undefined;
-    if (message) return code ? `${code}: ${message}` : message;
+    // The recovery command carries the exact retry flag, so keep it in the
+    // text the provider parses for --retry-launch / --retry-request.
+    const data = record.data && typeof record.data === 'object' ? (record.data as Record<string, unknown>) : undefined;
+    const recovery = Array.isArray(data?.recoveryCommand) ? (data.recoveryCommand as unknown[]).filter((item): item is string => typeof item === 'string').join(' ') : undefined;
+    const base = message ? (code ? `${code}: ${message}` : message) : code;
+    if (base && recovery) return `${base}; recovery: ${recovery}`;
+    if (base) return base;
     if (code) return code;
   }
   return JSON.stringify(error);
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 /** Keep prompts out of the debug log; only flag names and lengths remain. */

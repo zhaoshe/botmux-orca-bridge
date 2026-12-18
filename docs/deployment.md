@@ -26,6 +26,10 @@ The bridge never deletes a worktree. Orca owns that decision; remove test worktr
 
 `npm run smoke` creates a throwaway Git repository under a temporary directory, registers it with Orca, creates a worktree, launches an agent, sends one prompt, reads the reply, exercises cancel when the surface is `terminal`, and removes the worktree it created. It needs a real Orca runtime and consumes agent quota, so it never runs in CI. Pass `ORCA_BRIDGE_SURFACE=terminal` to cover the cancel path.
 
+The terminal path has one precondition: a brand-new worktree makes the agent CLI ask a person to trust the folder, and Orca refuses to answer that prompt on an agent's behalf (`agent_prompt_blocked`). Accept the trust prompt once in Orca for that worktree, then rerun. The chat path has no such prompt.
+
+The smoke hides its temporary repository when it finishes. Orca keeps the worktree entries of a repository whose folder was deleted, and the public CLI cannot remove those, so stale `smoke-*` entries can be cleared from the Orca sidebar.
+
 ## Operational notes
 
 - State lives in `ORCA_BRIDGE_STATE_DIR`. Back it up together with the botmux session store; without it a `resume` fails closed.

@@ -33,6 +33,10 @@ if (world.calls.length > 500) world.calls.splice(0, world.calls.length - 500);
 try {
   const result = dispatch(args, world);
   saveWorld(world);
+  if (result && result.__error) {
+    process.stdout.write(`${JSON.stringify({ id: randomUUID(), ok: false, error: result.__error })}\n`);
+    process.exit(1);
+  }
   if (result && result.__lostReply) {
     process.stderr.write(result.__lostReply.flag
       ? `${result.__lostReply.message} re-issue with ${result.__lostReply.flag}\n`
@@ -97,6 +101,9 @@ function dispatch(args, world) {
     if (existing) return { repo: existing };
     const repo = { id: randomUUID(), path, kind, displayName: path.split('/').pop() };
     world.repos.push(repo);
+    if (kind === 'git') {
+      world.worktrees.push({ id: `${repo.id}::${path}`, instanceId: randomUUID(), repoId: repo.id, path, branch: 'refs/heads/main', head: 'deadbeef', isMainWorktree: true });
+    }
     return { repo };
   }
   if (group === 'worktree' && action === 'list') {
@@ -113,6 +120,11 @@ function dispatch(args, world) {
     if (retryLaunch && world.operations[retryLaunch]) return world.operations[retryLaunch];
     const repo = world.repos.find((candidate) => candidate.id === repoId);
     if (!repo) fail('repo_not_found', `no repo ${repoId}`);
+    const parentSelector = flag(args, '--parent-worktree');
+    const parent = parentSelector
+      ? (parentSelector.startsWith('path:') ? longestPrefix(world.worktrees, parentSelector.slice(5)) : world.worktrees.find((row) => row.id === parentSelector))
+      : undefined;
+    if (parentSelector && !parent) fail('parent_not_found', `no parent worktree ${parentSelector}`);
     let finalName = name;
     for (let suffix = 2; world.worktrees.some((row) => row.path.endsWith(`/${finalName}`)); suffix += 1) {
       finalName = `${name}-${suffix}`;
@@ -126,12 +138,32 @@ function dispatch(args, world) {
       branch: `refs/heads/bridge/${name}`,
       head: 'deadbeef',
       isMainWorktree: false,
+      ...(parent ? { parentWorktreeId: parent.id } : {}),
     };
     world.worktrees.push(worktree);
+    if (process.env.FAKE_ORCA_LAUNCH_UNKNOWN === '1') {
+      const operationId = retryLaunch ?? `op-${randomUUID()}`;
+      world.operations[operationId] = {
+        worktree: { id: worktree.id, path: worktree.path, branch: worktree.branch },
+        launch: launchFor(createAgent(world, agentName, surface, worktree.id), surface),
+      };
+      return {
+        __error: {
+          code: 'agent_session_operation_unknown',
+          message: 'Orca could not confirm the launch outcome; the agent may already be running.',
+          data: {
+            launchOutcome: 'unknown',
+            retrySafe: true,
+            operationId,
+            recoveryCommand: ['orca', 'worktree', 'create', '--retry-launch', operationId],
+          },
+        },
+      };
+    }
     const agent = createAgent(world, agentName, surface, worktree.id);
     const result = {
       worktree: { id: worktree.id, path: worktree.path, branch: worktree.branch },
-      launch: launchFor(agent, surface),
+      ...launchFor(agent, surface, worktree.id),
     };
     const operationId = retryLaunch ?? `op-${randomUUID()}`;
     world.operations[operationId] = result;
@@ -158,7 +190,7 @@ function dispatch(args, world) {
     const target = worktree ?? world.worktrees.at(-1);
     if (!target) fail('worktree_not_found', `no worktree for ${selector}`);
     const agent = createAgent(world, agentName, surface, target.id);
-    const result = { launch: launchFor(agent, surface) };
+    const result = launchFor(agent, surface, target.id);
     const operationId = retryLaunch ?? `op-${randomUUID()}`;
     world.operations[operationId] = result;
     if (process.env.FAKE_ORCA_LOST_REPLY === 'agent-launch') {
@@ -191,7 +223,7 @@ function dispatch(args, world) {
     if (process.env.FAKE_ORCA_LOST_REPLY === 'agent-send') {
       return lostReply('transport failure after accept', process.env.FAKE_ORCA_LOST_REPLY_SILENT ? '' : `--retry-request ${requestId}`);
     }
-    return { requestId };
+    return { status: 'accepted', receipt: { requestId, orcaSessionId: agent.orcaSessionId }, mutation: { requestId } };
   }
   if (group === 'agent' && action === 'wait') {
     const requestId = positional(rest, ['--timeout'])[0];
@@ -203,7 +235,7 @@ function dispatch(args, world) {
     const override = process.env.FAKE_ORCA_WAIT_OUTCOME;
     const outcome = override ?? (agent.state === 'done' ? 'done' : 'timed_out');
     process.exitCode = outcome === 'done' ? 0 : outcome === 'timed_out' ? 2 : 1;
-    return { outcome };
+    return { requestId, orcaSessionId: agent.orcaSessionId, status: outcome, turn: 'own', outcome: outcome === 'done' ? 'success' : outcome };
   }
   if (group === 'agent' && action === 'read') {
     const id = normalizeSession(positional(rest, ['--limit'])[0]);
@@ -283,10 +315,20 @@ function createAgent(world, agentName, surface, worktreeId) {
   return agent;
 }
 
-function launchFor(agent, surface) {
+function launchFor(agent, surface, worktreeId) {
+  if (surface === 'chat') {
+    return {
+      outcome: { kind: 'structured', sessionId: agent.orcaSessionId, handle: `structured-agent-session-${agent.orcaSessionId}`, tabId: `structured-agent-session-${agent.orcaSessionId}` },
+      worktreeId,
+      receipt: { mode: 'structured', preferred: 'structured', reason: 'requested', detail: 'Started a structured chat session, as requested.' },
+      operationId: `op-${randomUUID()}`,
+    };
+  }
   return {
-    outcome: { kind: surface, handle: surface === 'chat' ? agent.orcaSessionId : agent.terminalHandle },
-    receipt: { detail: 'fake orca launch' },
+    outcome: { kind: 'terminal', handle: agent.terminalHandle, paneKey: randomUUID() },
+    worktreeId,
+    receipt: { mode: 'terminal', preferred: 'terminal', reason: 'requested', detail: 'Started a terminal agent, as requested.' },
+    operationId: `op-${randomUUID()}`,
   };
 }
 
