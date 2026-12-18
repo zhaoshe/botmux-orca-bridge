@@ -21,6 +21,10 @@ const execFileAsync = promisify(execFile);
 
 interface ActiveTurn {
   turnId: string;
+  /** Set before the close attempt so the turn ends as cancelled even if the
+   * close races the in-flight send or wait. The wait itself is not aborted
+   * until the close receipt proves the stop. */
+  cancelIntent: boolean;
   cancelled: boolean;
   abandoned: boolean;
   abort: AbortController;
@@ -400,7 +404,7 @@ export class SessionController {
   private async resumeRecoveredTurn(state: SessionState): Promise<void> {
     const turn = state.lastTurn;
     if (!turn?.requestId) return;
-    const active: ActiveTurn = { turnId: turn.turnId, cancelled: false, abandoned: false, abort: new AbortController(), done: Promise.resolve() };
+    const active: ActiveTurn = { turnId: turn.turnId, cancelIntent: false, cancelled: false, abandoned: false, abort: new AbortController(), done: Promise.resolve() };
     active.done = this.runTurn(active, turn.turnId, turn.requestId, true);
     this.activeTurn = active;
   }
@@ -475,7 +479,7 @@ export class SessionController {
     this.save(state);
     // The busy ACK is only sent once the turn is durably recorded.
     this.deps.emit(statusEvent(requestId, 'busy', this.toBackendState(state)));
-    const active: ActiveTurn = { turnId, cancelled: false, abandoned: false, abort: new AbortController(), done: Promise.resolve() };
+    const active: ActiveTurn = { turnId, cancelIntent: false, cancelled: false, abandoned: false, abort: new AbortController(), done: Promise.resolve() };
     this.activeTurn = active;
     const rewait = pending && pending.turnId === turnId && pending.phase === 'waiting' ? pending.requestId : undefined;
     active.done = this.runTurn(active, turnId, rewait, false, rewait ? undefined : content);
@@ -497,6 +501,15 @@ export class SessionController {
       this.save(state);
       this.deps.emit(finalEvent(turnId, reply, this.toBackendState(state)));
     } catch (error) {
+      if (active.cancelIntent) {
+        // The close raced this turn's in-flight call, or the abort ended it;
+        // either way the user asked to cancel, so the turn ends as cancelled.
+        delete state.lastTurn;
+        this.save(state);
+        if (this.activeTurn === active) this.activeTurn = undefined;
+        this.fail({ turnId, code: 'cancelled', message: 'turn cancelled', status: 'cancelled' });
+        return;
+      }
       if (active.cancelled || active.abandoned) return;
       const pending = state.lastTurn;
       const definitive = error instanceof BridgeError && (error.code === ErrorCodes.turn_fenced || error.code === ErrorCodes.turn_refused);
@@ -660,10 +673,12 @@ export class SessionController {
       return;
     }
     try {
-      // Nothing is aborted until the close receipt proves the stop, so a
-      // refused close leaves the turn waiting normally.
+      // Record the intent first so a turn that ends during the close still
+      // reports cancelled; nothing is aborted until the receipt proves it.
+      if (active) active.cancelIntent = true;
       const closed = await this.deps.adapter.terminalClose(state.orcaTerminalHandle);
       if (!terminalStopped(closed)) {
+        if (active) active.cancelIntent = false;
         throw new BridgeError(ErrorCodes.cancel_unproven, `terminal close did not prove a stop (ptyKilled=${String(closed.ptyKilled)}${closed.ptyStopVerdict ? `, verdict=${closed.ptyStopVerdict}` : ''})`, { status: 'ambiguous' });
       }
       if (active && this.activeTurn === active) {
@@ -682,7 +697,8 @@ export class SessionController {
       state.remoteGone = true;
       delete state.lastTurn;
       this.save(state);
-      if (active && this.activeTurn === active) this.fail({ turnId: active.turnId, code: 'cancelled', message: 'turn cancelled', status: 'cancelled' });
+      // The turn itself emits the cancelled terminal event once its in-flight
+      // call settles; cancel only proves the stop and closes the session.
       this.deps.emit(statusEvent(requestId, 'closed', this.toBackendState(state)));
     } catch (error) {
       this.failFrom(error, requestId);
