@@ -96,6 +96,10 @@ test('terminal path: send, wait idle, read transcript, close and verify', async 
   const agents = await adapter.listAgents(launched.worktreeId);
   const terminalAgent = agents.find((agent) => agent.terminalHandle === launched.handle);
   assert.ok(terminalAgent?.orcaSessionId);
+  const terminals = await adapter.listAgents(launched.worktreeId).then(() => adapter.listTerminals(launched.worktreeId));
+  assert.equal(terminals.length, 1);
+  assert.equal(terminals[0]?.handle, launched.handle);
+  assert.equal(terminals[0]?.connected, true);
   const read = await adapter.agentRead(terminalAgent.orcaSessionId, 5);
   assert.equal(read.entries.at(-1)?.text, 'Echo: run tests');
   const closed = await adapter.terminalClose(launched.handle);

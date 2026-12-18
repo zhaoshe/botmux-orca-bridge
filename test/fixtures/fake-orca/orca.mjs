@@ -284,6 +284,16 @@ function dispatch(args, world) {
     }
     return { terminal: { handle: terminal.handle, connected: terminal.status !== 'exited', writable: terminal.status !== 'exited', orphaned: terminal.status === 'exited', ...(terminal.status === 'exited' ? { exitCause: { kind: 'operator_close' } } : {}) } };
   }
+  if (group === 'terminal' && action === 'list') {
+    const selector = flag(args, '--worktree');
+    const agents = world.agents.filter((agent) => agent.terminalHandle && (!selector || matchesWorktree(world, agent.worktreeId, selector)));
+    return {
+      terminals: agents.map((agent) => {
+        const terminal = world.terminals.find((candidate) => candidate.handle === agent.terminalHandle);
+        return { handle: agent.terminalHandle, worktreeId: agent.worktreeId, connected: terminal?.status !== 'exited', writable: terminal?.status !== 'exited', title: 'fake' };
+      }),
+    };
+  }
   if (group === 'terminal' && action === 'close') {
     const handle = flag(args, '--terminal');
     const terminal = world.terminals.find((candidate) => candidate.handle === handle);

@@ -38,7 +38,15 @@ try {
   logger.info('repo registered', { repoId: repo.id });
   const name = `smoke-${Date.now()}`;
   let launched;
-  if (process.env.ORCA_SMOKE_TRUST === '1') {
+  const reuse = process.env.ORCA_SMOKE_WORKTREE;
+  if (reuse) {
+    // Reuse a worktree a person has already answered the prompt for.
+    const terminals = await adapter.listTerminals(reuse);
+    const live = terminals.find((row) => row.connected && row.writable);
+    if (!live) throw new Error(`no connected terminal in ${reuse}; open its terminal in Orca first`);
+    launched = { outcomeKind: 'terminal', handle: live.handle, worktreeId: live.worktreeId, worktreePath: undefined };
+    logger.info('reusing worktree', { worktree: reuse, handle: live.handle });
+  } else if (process.env.ORCA_SMOKE_TRUST === '1') {
     // Trust the folder before the agent CLI starts, so it never shows the prompt.
     const bare = await adapter.createBareWorktree({ repoId: repo.id, name });
     worktreeId = bare.worktreeId;
@@ -58,7 +66,7 @@ try {
       launched = await adapter.createWorktree({ repoId: repo.id, name, retryLaunch });
     }
   }
-  worktreeId = launched.worktreeId;
+  worktreeId = reuse ? undefined : launched.worktreeId;
   logger.info('worktree created', { worktreeId, path: launched.worktreePath, surface: launched.outcomeKind });
   if (launched.outcomeKind === 'chat') {
     const sessionId = launched.handle.startsWith('orca_session_id:') ? launched.handle : `orca_session_id:${launched.handle}`;

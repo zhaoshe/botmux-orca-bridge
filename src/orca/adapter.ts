@@ -389,6 +389,26 @@ export class OrcaAdapter {
     };
   }
 
+  async listTerminals(worktreeSelector?: string): Promise<Array<{ handle: string; worktreeId?: string; connected?: boolean; writable?: boolean; title?: string }>> {
+    const args = worktreeSelector ? ['terminal', 'list', '--worktree', worktreeSelector] : ['terminal', 'list'];
+    const result = expectOk(await this.cli.run(args), ErrorCodes.reconcile_failed, 'terminal list');
+    const rows = Array.isArray(result.terminals) ? result.terminals : [];
+    return rows.flatMap((raw) => {
+      if (!isRecord(raw)) return [];
+      const handle = pickString(raw, ['handle']);
+      if (!handle) return [];
+      const worktreeId = pickString(raw, ['worktreeId']);
+      const title = pickString(raw, ['title']);
+      return [{
+        handle,
+        ...(worktreeId ? { worktreeId } : {}),
+        ...(typeof raw.connected === 'boolean' ? { connected: raw.connected } : {}),
+        ...(typeof raw.writable === 'boolean' ? { writable: raw.writable } : {}),
+        ...(title ? { title } : {}),
+      }];
+    });
+  }
+
   async terminalClose(handle: string): Promise<TerminalInfo> {
     const result = expectOk(await this.cli.run(['terminal', 'close', '--terminal', handle]), ErrorCodes.cancel_unproven, 'terminal close');
     const close = isRecord(result.close) ? result.close : result;
