@@ -168,7 +168,7 @@ function dispatch(args, world) {
     const operationId = retryLaunch ?? `op-${randomUUID()}`;
     world.operations[operationId] = result;
     if (process.env.FAKE_ORCA_LOST_REPLY === 'worktree-create') {
-      return { __lostReply: { message: 'runtime_timeout: reply lost', flag: `--retry-launch ${operationId}` } };
+      return lostReply('runtime_timeout: reply lost', process.env.FAKE_ORCA_LOST_REPLY_SILENT ? '' : `--retry-launch ${operationId}`);
     }
     return result;
   }
@@ -194,7 +194,7 @@ function dispatch(args, world) {
     const operationId = retryLaunch ?? `op-${randomUUID()}`;
     world.operations[operationId] = result;
     if (process.env.FAKE_ORCA_LOST_REPLY === 'agent-launch') {
-      return { __lostReply: { message: 'runtime_timeout: reply lost', flag: `--retry-launch ${operationId}` } };
+      return lostReply('runtime_timeout: reply lost', process.env.FAKE_ORCA_LOST_REPLY_SILENT ? '' : `--retry-launch ${operationId}`);
     }
     return result;
   }

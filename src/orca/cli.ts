@@ -35,7 +35,7 @@ function clip(text: string, max = 2000): string {
 export class OrcaCli {
   constructor(private readonly options: OrcaCliOptions) {}
 
-  async run(args: string[], options?: { cwd?: string; timeoutMs?: number }): Promise<OrcaJsonResult> {
+  async run(args: string[], options?: { cwd?: string; timeoutMs?: number; signal?: AbortSignal }): Promise<OrcaJsonResult> {
     const fullArgs = args.includes('--json') ? [...args] : [...args, '--json'];
     const timeoutMs = options?.timeoutMs ?? this.options.timeoutMs;
     this.options.logger.debug('orca cli start', { args: redact(fullArgs) });
@@ -45,6 +45,14 @@ export class OrcaCli {
         env: { ...(this.options.env ?? process.env) },
         stdio: ['ignore', 'pipe', 'pipe'],
       });
+      const onAbort = () => {
+        child.kill('SIGTERM');
+        setTimeout(() => child.kill('SIGKILL'), 2000).unref();
+      };
+      if (options?.signal) {
+        if (options.signal.aborted) onAbort();
+        else options.signal.addEventListener('abort', onAbort, { once: true });
+      }
       let stdout = '';
       let stderr = '';
       let settled = false;
@@ -66,6 +74,7 @@ export class OrcaCli {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        options?.signal?.removeEventListener('abort', onAbort);
         reject(new BridgeError(ErrorCodes.orca_cli_failed, `failed to start ${this.options.bin}: ${error.message}`, { cause: error }));
       });
       child.on('close', (exitCode) => {

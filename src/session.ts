@@ -23,6 +23,7 @@ interface ActiveTurn {
   turnId: string;
   cancelled: boolean;
   abandoned: boolean;
+  abort: AbortController;
   done: Promise<void>;
 }
 
@@ -197,12 +198,17 @@ export class SessionController {
       return;
     }
     // The previous launch reply was lost. Adopt by name before creating anything.
-    if (state.repoKind === 'git' && state.worktreeMode === 'per-session') {
+    if (state.repoKind === 'git' && (state.worktreeMode === 'per-session' || state.worktreeMode === 'child')) {
       const adopted = await this.adoptWorktreeByName(state);
       if (adopted) {
         this.deps.emit(readyEvent(requestId, this.toBackendState(state)));
         return;
       }
+    }
+    if (state.worktreeMode === 'existing' && !state.launchOperationId) {
+      // No name to adopt by and no receipt to replay: a second launch could
+      // duplicate the session, so refuse and let a person inspect Orca.
+      throw new BridgeError(ErrorCodes.reconcile_failed, 'the previous launch reply was lost without a retry id; inspect the Orca workspace and session before starting again', { status: 'ambiguous' });
     }
     await this.launchAndReady(requestId, state, Boolean(state.launchOperationId));
   }
@@ -394,7 +400,7 @@ export class SessionController {
   private async resumeRecoveredTurn(state: SessionState): Promise<void> {
     const turn = state.lastTurn;
     if (!turn?.requestId) return;
-    const active: ActiveTurn = { turnId: turn.turnId, cancelled: false, abandoned: false, done: Promise.resolve() };
+    const active: ActiveTurn = { turnId: turn.turnId, cancelled: false, abandoned: false, abort: new AbortController(), done: Promise.resolve() };
     active.done = this.runTurn(active, turn.turnId, turn.requestId, true);
     this.activeTurn = active;
   }
@@ -469,7 +475,7 @@ export class SessionController {
     this.save(state);
     // The busy ACK is only sent once the turn is durably recorded.
     this.deps.emit(statusEvent(requestId, 'busy', this.toBackendState(state)));
-    const active: ActiveTurn = { turnId, cancelled: false, abandoned: false, done: Promise.resolve() };
+    const active: ActiveTurn = { turnId, cancelled: false, abandoned: false, abort: new AbortController(), done: Promise.resolve() };
     this.activeTurn = active;
     const rewait = pending && pending.turnId === turnId && pending.phase === 'waiting' ? pending.requestId : undefined;
     active.done = this.runTurn(active, turnId, rewait, false, rewait ? undefined : content);
@@ -484,7 +490,7 @@ export class SessionController {
         if (content === undefined) throw new BridgeError(ErrorCodes.internal_error, 'turn content missing');
         requestId = await this.submitTurn(state, turnId, content);
       }
-      const reply = await this.awaitReply(state, requestId);
+      const reply = await this.awaitReply(state, requestId, active.abort.signal);
       if (active.cancelled || active.abandoned) return;
       delete state.lastTurn;
       state.status = 'ready';
@@ -575,7 +581,7 @@ export class SessionController {
     }
   }
 
-  private async awaitReply(state: SessionState, requestId: string): Promise<string> {
+  private async awaitReply(state: SessionState, requestId: string, signal: AbortSignal): Promise<string> {
     const maxWaitMs = this.deps.config.maxTurnWaitS * 1000;
     const deadline = Date.now() + maxWaitMs;
     if (state.actualSurface === 'terminal') {
@@ -583,7 +589,7 @@ export class SessionController {
       if (!handle) throw new BridgeError(ErrorCodes.not_ready, 'terminal handle missing');
       let idle = false;
       while (Date.now() < deadline) {
-        const { satisfied, gone } = await this.deps.adapter.terminalWaitIdle(handle, this.deps.config.waitTimeoutS * 1000);
+        const { satisfied, gone } = await this.deps.adapter.terminalWaitIdle(handle, this.deps.config.waitTimeoutS * 1000, signal);
         if (gone) throw new BridgeError(ErrorCodes.remote_gone, 'the terminal disappeared before the turn finished', { status: 'ambiguous' });
         if (satisfied) {
           idle = true;
@@ -600,7 +606,7 @@ export class SessionController {
     }
     let waitedMs = 0;
     for (;;) {
-      const wait = await this.deps.adapter.agentWait(requestId, this.deps.config.waitTimeoutS);
+      const wait = await this.deps.adapter.agentWait(requestId, this.deps.config.waitTimeoutS, signal);
       if (wait.outcome === 'done') break;
       if (wait.outcome === 'timed_out') {
         waitedMs += this.deps.config.waitTimeoutS * 1000;
@@ -652,7 +658,10 @@ export class SessionController {
       return;
     }
     try {
-      if (active) active.cancelled = true;
+      if (active) {
+        active.cancelled = true;
+        active.abort.abort();
+      }
       const closed = await this.deps.adapter.terminalClose(state.orcaTerminalHandle);
       if (!terminalStopped(closed)) {
         if (active) active.cancelled = false;
@@ -688,9 +697,10 @@ export class SessionController {
     if (active) {
       await Promise.race([active.done, sleep(this.deps.config.drainTimeoutS * 1000)]);
       if (this.activeTurn === active) {
+        active.abort.abort();
         active.abandoned = true;
         this.activeTurn = undefined;
-        this.deps.logger.warn('detach drain timed out; the in-flight turn will not report a final', { turnId: active.turnId });
+        this.deps.logger.warn('detach drain timed out; the local wait was aborted and the in-flight turn will not report a final', { turnId: active.turnId });
       }
     }
     state.status = 'detached';

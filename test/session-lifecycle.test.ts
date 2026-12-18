@@ -510,6 +510,63 @@ test('cancel fails closed when the close receipt does not prove a stop', async (
   }
 });
 
+test('child mode adopts a lost launch by name instead of creating a second child', async () => {
+  const h = new Harness({ parentFromRepo: true, env: { FAKE_ORCA_LOST_REPLY: 'worktree-create' } });
+  try {
+    h.send(hello('h1'));
+    await h.next((event) => event.type === 'hello');
+    h.send(start('s1', h.repoDir));
+    await h.next((event) => event.type === 'failure');
+    assert.equal(h.world().worktrees.filter((row) => !row.isMainWorktree).length, 1);
+    h.send(start('s2', h.repoDir));
+    const ready = await h.next((event) => event.type === 'ready');
+    assert.equal(ready.type, 'ready');
+    const world = h.world();
+    assert.equal(world.worktrees.filter((row) => !row.isMainWorktree).length, 1, 'the second start adopted the child worktree');
+    assert.equal(world.calls.filter((call) => call.args[0] === 'worktree' && call.args[1] === 'create').length, 1);
+  } finally {
+    await h.close();
+  }
+});
+
+test('existing mode fails closed when a lost launch left no retry id', async () => {
+  const h = new Harness({ env: { ORCA_BRIDGE_WORKTREE_MODE: 'existing', FAKE_ORCA_LOST_REPLY: 'agent-launch', FAKE_ORCA_LOST_REPLY_SILENT: '1' } });
+  try {
+    h.send(hello('h1'));
+    await h.next((event) => event.type === 'hello');
+    h.send(start('s1', h.repoDir));
+    await h.next((event) => event.type === 'failure');
+    assert.equal(h.world().agents.length, 1);
+    h.send(start('s2', h.repoDir));
+    const failure = await h.next((event) => event.type === 'failure' && event.requestId === 's2');
+    if (failure.type === 'failure') assert.equal(failure.code, 'reconcile_failed');
+    assert.equal(h.world().calls.filter((call) => call.args[0] === 'agent' && call.args[1] === 'launch').length, 1, 'no second session was launched');
+    assert.equal(h.world().agents.length, 1);
+  } finally {
+    await h.close();
+  }
+});
+
+test('detach aborts the local wait of an in-flight turn', async () => {
+  const h = new Harness({ env: { FAKE_ORCA_TURN_DELAY_MS: '60000', ORCA_BRIDGE_MAX_TURN_WAIT_S: '6', ORCA_BRIDGE_WAIT_TIMEOUT_S: '1' } });
+  try {
+    h.send(hello('h1'));
+    await h.next((event) => event.type === 'hello');
+    h.send(start('s1', h.repoDir));
+    await h.next((event) => event.type === 'ready');
+    h.send(turn('t1', 'turn-1', 'long running'));
+    await h.next((event) => event.type === 'status' && event.status === 'busy');
+    h.send({ type: 'detach', requestId: 'd1' });
+    await h.next((event) => event.type === 'status' && event.status === 'detached');
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    const waits = h.world().calls.filter((call) => call.args[0] === 'agent' && call.args[1] === 'wait').length;
+    assert.equal(waits, 1, 'no further wait calls were issued after detach');
+    assert.equal(h.events.some((event) => event.type === 'final'), false, 'an abandoned turn reports no final');
+  } finally {
+    await h.close();
+  }
+});
+
 function sends(h: Harness): Array<{ args: string[] }> {
   return h.world().calls.filter((call) => call.args[0] === 'agent' && call.args[1] === 'send');
 }

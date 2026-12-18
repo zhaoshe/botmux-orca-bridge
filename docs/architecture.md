@@ -17,6 +17,8 @@ src/config.ts           environment parsing with range checks
 
 Commands are processed in arrival order through a promise queue. A `turn` returns after its `busy` acknowledgement and continues in the background, so `cancel` and `detach` can run while the turn is in flight.
 
+Each in-flight turn owns an `AbortController`. `detach` waits for the turn up to `ORCA_BRIDGE_DRAIN_TIMEOUT_S`, then aborts the controller, which stops the local `orca agent wait` or `orca terminal wait` process; the abandoned turn reports no `final`. `cancel` aborts it before closing the terminal.
+
 ## State mapping
 
 | botmux state | Orca object |
@@ -30,7 +32,7 @@ Commands are processed in arrival order through a promise queue. A `turn` return
 
 ## Exactly-once rules
 
-- Launch: the state file is written with `status: starting` before Orca is called. If the reply is lost, the error's `--retry-launch` id is persisted and the next attempt replays it. Without an id, a per-session worktree is adopted by its deterministic name before anything new is created.
+- Launch: the state file is written with `status: starting` before Orca is called. If the reply is lost, the error's `--retry-launch` id is persisted and the next attempt replays it. Without an id, a per-session or child worktree is adopted by its deterministic name before anything new is created; `existing` mode has no name to adopt by, so it fails closed with `reconcile_failed` and asks a person to inspect Orca instead of launching a second session.
 - Send: the turn is persisted before the `busy` acknowledgement. A lost `agent send` or `terminal send` reply keeps the turn pending; a retry of the same `turnId` replays it with the `--retry-request` id from the error. When the CLI gives no retry id the outcome is unknown, so the retry is refused with `send_failed` and the user must send a new message. Only a structured refusal from Orca, which proves nothing was accepted, discards the turn.
 - Wait: `orca agent wait` is idempotent for a request id. A turn that times out, reads as `shared` or `unproven`, or cannot be read stays pending with its request id, and a retry of the same `turnId` re-waits on that id instead of sending again. Only `fenced` and `refused`, which prove the turn never ran, discard it.
 

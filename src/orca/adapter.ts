@@ -296,8 +296,8 @@ export class OrcaAdapter {
     return { requestId, raw: result };
   }
 
-  async agentWait(requestId: string, timeoutS: number): Promise<WaitResult> {
-    const result = await this.cli.run(['agent', 'wait', requestId, '--timeout', String(timeoutS)], { timeoutMs: (timeoutS + 30) * 1000 });
+  async agentWait(requestId: string, timeoutS: number, signal?: AbortSignal): Promise<WaitResult> {
+    const result = await this.cli.run(['agent', 'wait', requestId, '--timeout', String(timeoutS)], { timeoutMs: (timeoutS + 30) * 1000, ...(signal ? { signal } : {}) });
     const body = isRecord(result.result) ? result.result : {};
     // `status` carries the documented wait outcome; `outcome` is the turn result.
     const rawOutcome = pickString(body, ['status', 'outcome']);
@@ -349,8 +349,8 @@ export class OrcaAdapter {
     return { ...(requestId ? { requestId } : {}), raw: result };
   }
 
-  async terminalWaitIdle(handle: string, timeoutMs: number): Promise<{ satisfied: boolean; gone: boolean; raw: unknown }> {
-    const result = await this.cli.run(['terminal', 'wait', '--terminal', handle, '--for', 'tui-idle', '--timeout-ms', String(timeoutMs)], { timeoutMs: timeoutMs + 30_000 });
+  async terminalWaitIdle(handle: string, timeoutMs: number, signal?: AbortSignal): Promise<{ satisfied: boolean; gone: boolean; raw: unknown }> {
+    const result = await this.cli.run(['terminal', 'wait', '--terminal', handle, '--for', 'tui-idle', '--timeout-ms', String(timeoutMs)], { timeoutMs: timeoutMs + 30_000, ...(signal ? { signal } : {}) });
     const body = isRecord(result.result) ? result.result : {};
     const wait = isRecord(body.wait) ? body.wait : body;
     const satisfied = wait.satisfied === true;
