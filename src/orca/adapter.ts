@@ -250,6 +250,23 @@ export class OrcaAdapter {
     return this.parseLaunch(result, ErrorCodes.agent_launch_failed);
   }
 
+  /** Create a worktree without starting an agent, for callers that must prepare it first. */
+  async createBareWorktree(input: { repoId: string; name: string; parentWorktree?: string }): Promise<{ worktreeId: string; worktreePath: string; branch?: string }> {
+    const args = [
+      'worktree', 'create',
+      '--repo', `id:${input.repoId}`,
+      '--name', input.name,
+      ...(input.parentWorktree ? ['--parent-worktree', input.parentWorktree] : ['--no-parent']),
+    ];
+    const result = expectOk(await this.cli.run(args), ErrorCodes.worktree_create_failed, 'worktree create');
+    const worktree = isRecord(result.worktree) ? result.worktree : result;
+    const worktreeId = pickString(worktree, ['id', 'worktreeId']);
+    const worktreePath = pickString(worktree, ['path', 'worktreePath']);
+    if (!worktreeId || !worktreePath) throw new BridgeError(ErrorCodes.worktree_create_failed, 'worktree create returned no worktree id or path');
+    const branch = pickString(worktree, ['branch']);
+    return { worktreeId, worktreePath, ...(branch ? { branch } : {}) };
+  }
+
   private parseLaunch(result: Record<string, unknown>, code: (typeof ErrorCodes)[keyof typeof ErrorCodes]): LaunchResult {
     const launch = isRecord(result.launch) ? result.launch : undefined;
     // `worktree create` nests the launch under result.launch; `agent launch`

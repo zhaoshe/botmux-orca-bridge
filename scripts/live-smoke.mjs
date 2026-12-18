@@ -3,8 +3,9 @@
 // It creates one worktree and one agent session, sends one prompt, reads the
 // reply, optionally exercises cancel, then removes the worktree it created.
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, copyFileSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { Logger } from '../dist/log.js';
 import { OrcaAdapter } from '../dist/orca/adapter.js';
@@ -27,19 +28,35 @@ execFileSync('git', ['-C', repoDir, '-c', 'user.name=smoke', '-c', 'user.email=s
 
 let worktreeId;
 let repoId;
+const trustPath = join(homedir(), '.codex', 'config.toml');
+const trustMarker = '# botmux-orca-bridge smoke trust (temporary)';
+let trustEntry;
+let trustBackup;
 try {
   const repo = await adapter.addRepo(repoDir, 'git');
   repoId = repo.id;
   logger.info('repo registered', { repoId: repo.id });
   const name = `smoke-${Date.now()}`;
   let launched;
-  try {
-    launched = await adapter.createWorktree({ repoId: repo.id, name });
-  } catch (error) {
-    const retryLaunch = error instanceof BridgeError && error.retryable ? /--retry-launch ([A-Za-z0-9][A-Za-z0-9._:-]{0,127})/.exec(error.message)?.[1] : undefined;
-    if (!retryLaunch) throw error;
-    logger.warn('launch outcome unknown; replaying with --retry-launch', { retryLaunch });
-    launched = await adapter.createWorktree({ repoId: repo.id, name, retryLaunch });
+  if (process.env.ORCA_SMOKE_TRUST === '1') {
+    // Trust the folder before the agent CLI starts, so it never shows the prompt.
+    const bare = await adapter.createBareWorktree({ repoId: repo.id, name });
+    worktreeId = bare.worktreeId;
+    trustBackup = `${trustPath}.botmux-smoke-backup`;
+    copyFileSync(trustPath, trustBackup);
+    trustEntry = bare.worktreePath;
+    appendFileSync(trustPath, `\n${trustMarker}\n[projects."${trustEntry}"]\ntrust_level = "trusted"\n`);
+    logger.info('temporary trust added', { path: trustEntry });
+    launched = await adapter.launchAgent({ worktreeSelector: `id:${bare.worktreeId}` });
+  } else {
+    try {
+      launched = await adapter.createWorktree({ repoId: repo.id, name });
+    } catch (error) {
+      const retryLaunch = error instanceof BridgeError && error.retryable ? /--retry-launch ([A-Za-z0-9][A-Za-z0-9._:-]{0,127})/.exec(error.message)?.[1] : undefined;
+      if (!retryLaunch) throw error;
+      logger.warn('launch outcome unknown; replaying with --retry-launch', { retryLaunch });
+      launched = await adapter.createWorktree({ repoId: repo.id, name, retryLaunch });
+    }
   }
   worktreeId = launched.worktreeId;
   logger.info('worktree created', { worktreeId, path: launched.worktreePath, surface: launched.outcomeKind });
@@ -55,13 +72,15 @@ try {
   } else {
     try {
       await adapter.terminalSend(launched.handle, 'Reply with the single word: pong', { waitSubmitS: 10 });
-      const idle = await adapter.terminalWaitIdle(launched.handle, 120_000);
-      logger.info('terminal idle', { satisfied: idle.satisfied });
+      const idle = await adapter.terminalWaitIdle(launched.handle, 90_000);
+      const waitRaw = idle.raw && typeof idle.raw === 'object' ? idle.raw : {};
+      logger.info('terminal idle', { satisfied: idle.satisfied, blockedReason: waitRaw.wait?.blockedReason ?? null });
       const agents = await adapter.listAgents(launched.worktreeId);
       const agent = agents.find((row) => row.terminalHandle === launched.handle);
+      logger.info('terminal agent lookup', { agents: agents.length, matched: Boolean(agent), hasSessionId: Boolean(agent?.orcaSessionId) });
       if (agent?.orcaSessionId) {
         const read = await adapter.agentRead(agent.orcaSessionId, 5);
-        logger.info('reply', { text: read.entries.at(-1)?.text?.slice(0, 200) });
+        logger.info('reply', { state: read.state, entries: read.entries.length, text: read.entries.at(-1)?.text?.slice(0, 200) });
       }
     } catch (error) {
       // A fresh worktree makes the agent CLI ask a person to trust the folder;
@@ -74,6 +93,18 @@ try {
     logger.info('terminal closed', { status: closed.status });
   }
 } finally {
+  if (trustEntry && existsSync(trustPath)) {
+    const text = readFileSync(trustPath, 'utf8');
+    const block = `\n${trustMarker}\n[projects."${trustEntry}"]\ntrust_level = "trusted"\n`;
+    if (text.includes(block)) {
+      writeFileSync(trustPath, text.replace(block, ''));
+      logger.info('temporary trust removed', { path: trustEntry });
+    } else {
+      logger.warn('temporary trust block not found; restoring the backup', { path: trustEntry });
+      copyFileSync(trustBackup, trustPath);
+    }
+  }
+  if (trustBackup && existsSync(trustBackup)) rmSync(trustBackup, { force: true });
   if (worktreeId) {
     let removed = spawnSync(orcaBin, ['worktree', 'rm', '--worktree', `id:${worktreeId}`, '--json'], { encoding: 'utf8' });
     if (removed.status !== 0) {
