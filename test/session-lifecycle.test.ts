@@ -193,6 +193,10 @@ test('cancel stops a terminal turn and is verified as exited', async () => {
     const closed = await h.next((event) => event.type === 'status' && event.status === 'closed');
     assert.equal(closed.type, 'status');
     assert.equal(h.world().terminals[0]?.status, 'exited');
+    const waitsAtClose = terminalWaits(h).length;
+    await new Promise((resolve) => setTimeout(resolve, 1200));
+    assert.equal(terminalWaits(h).length, waitsAtClose, 'no further terminal wait was issued after cancel');
+    assert.equal(h.events.some((event) => event.type === 'final'), false, 'a cancelled turn reports no final');
   } finally {
     await h.close();
   }
@@ -505,6 +509,9 @@ test('cancel fails closed when the close receipt does not prove a stop', async (
     const failure = await h.next((event) => event.type === 'failure' && event.requestId === 'c1');
     if (failure.type === 'failure') assert.equal(failure.code, 'cancel_unproven');
     assert.equal(h.events.some((event) => event.type === 'status' && event.status === 'closed'), false, 'cancel never claimed closed');
+    const timeout = await h.next((event) => event.type === 'failure' && event.code === 'turn_timeout');
+    assert.equal(timeout.type, 'failure', 'the turn kept waiting normally and reached its own timeout');
+    assert.ok(terminalWaits(h).length >= 2, 'waits continued after the refused cancel');
   } finally {
     await h.close();
   }
@@ -567,8 +574,32 @@ test('detach aborts the local wait of an in-flight turn', async () => {
   }
 });
 
+test('detach stops the terminal wait loop of an in-flight turn', async () => {
+  const h = new Harness({ surface: 'terminal', env: { FAKE_ORCA_TURN_DELAY_MS: '60000', ORCA_BRIDGE_MAX_TURN_WAIT_S: '6', ORCA_BRIDGE_WAIT_TIMEOUT_S: '1' } });
+  try {
+    h.send(hello('h1'));
+    await h.next((event) => event.type === 'hello');
+    h.send(start('s1', h.repoDir));
+    await h.next((event) => event.type === 'ready');
+    h.send(turn('t1', 'turn-1', 'long terminal job'));
+    await h.next((event) => event.type === 'status' && event.status === 'busy');
+    h.send({ type: 'detach', requestId: 'd1' });
+    await h.next((event) => event.type === 'status' && event.status === 'detached');
+    const waitsAtDetach = terminalWaits(h).length;
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    assert.equal(terminalWaits(h).length, waitsAtDetach, 'no further terminal wait was issued after detach');
+    assert.equal(h.events.some((event) => event.type === 'final'), false, 'an abandoned terminal turn reports no final');
+  } finally {
+    await h.close();
+  }
+});
+
 function sends(h: Harness): Array<{ args: string[] }> {
   return h.world().calls.filter((call) => call.args[0] === 'agent' && call.args[1] === 'send');
+}
+
+function terminalWaits(h: Harness): Array<{ args: string[] }> {
+  return h.world().calls.filter((call) => call.args[0] === 'terminal' && call.args[1] === 'wait');
 }
 
 test('child mode creates a child worktree under the configured parent', async () => {

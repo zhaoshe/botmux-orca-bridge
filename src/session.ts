@@ -589,6 +589,7 @@ export class SessionController {
       if (!handle) throw new BridgeError(ErrorCodes.not_ready, 'terminal handle missing');
       let idle = false;
       while (Date.now() < deadline) {
+        if (signal.aborted) throw new BridgeError(ErrorCodes.cancelled, 'the wait was aborted', { status: 'cancelled' });
         const { satisfied, gone } = await this.deps.adapter.terminalWaitIdle(handle, this.deps.config.waitTimeoutS * 1000, signal);
         if (gone) throw new BridgeError(ErrorCodes.remote_gone, 'the terminal disappeared before the turn finished', { status: 'ambiguous' });
         if (satisfied) {
@@ -606,6 +607,7 @@ export class SessionController {
     }
     let waitedMs = 0;
     for (;;) {
+      if (signal.aborted) throw new BridgeError(ErrorCodes.cancelled, 'the wait was aborted', { status: 'cancelled' });
       const wait = await this.deps.adapter.agentWait(requestId, this.deps.config.waitTimeoutS, signal);
       if (wait.outcome === 'done') break;
       if (wait.outcome === 'timed_out') {
@@ -658,14 +660,16 @@ export class SessionController {
       return;
     }
     try {
-      if (active) {
-        active.cancelled = true;
-        active.abort.abort();
-      }
+      // Nothing is aborted until the close receipt proves the stop, so a
+      // refused close leaves the turn waiting normally.
       const closed = await this.deps.adapter.terminalClose(state.orcaTerminalHandle);
       if (!terminalStopped(closed)) {
-        if (active) active.cancelled = false;
         throw new BridgeError(ErrorCodes.cancel_unproven, `terminal close did not prove a stop (ptyKilled=${String(closed.ptyKilled)}${closed.ptyStopVerdict ? `, verdict=${closed.ptyStopVerdict}` : ''})`, { status: 'ambiguous' });
+      }
+      if (active && this.activeTurn === active) {
+        active.cancelled = true;
+        active.abandoned = true;
+        active.abort.abort();
       }
       // Auxiliary only: the close receipt above is the stop evidence.
       try {
@@ -678,7 +682,7 @@ export class SessionController {
       state.remoteGone = true;
       delete state.lastTurn;
       this.save(state);
-      if (active) this.fail({ turnId: active.turnId, code: 'cancelled', message: 'turn cancelled', status: 'cancelled' });
+      if (active && this.activeTurn === active) this.fail({ turnId: active.turnId, code: 'cancelled', message: 'turn cancelled', status: 'cancelled' });
       this.deps.emit(statusEvent(requestId, 'closed', this.toBackendState(state)));
     } catch (error) {
       this.failFrom(error, requestId);

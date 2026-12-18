@@ -17,7 +17,7 @@ src/config.ts           environment parsing with range checks
 
 Commands are processed in arrival order through a promise queue. A `turn` returns after its `busy` acknowledgement and continues in the background, so `cancel` and `detach` can run while the turn is in flight.
 
-Each in-flight turn owns an `AbortController`. `detach` waits for the turn up to `ORCA_BRIDGE_DRAIN_TIMEOUT_S`, then aborts the controller, which stops the local `orca agent wait` or `orca terminal wait` process; the abandoned turn reports no `final`. `cancel` aborts it before closing the terminal.
+Each in-flight turn owns an `AbortController`, and both wait loops check it before every call. `detach` waits for the turn up to `ORCA_BRIDGE_DRAIN_TIMEOUT_S`, then aborts the controller, which stops the local `orca agent wait` or `orca terminal wait` process; the abandoned turn reports no `final`. `cancel` aborts only after the close receipt proves the stop, so a refused close leaves the turn waiting normally instead of spinning on an aborted signal.
 
 ## State mapping
 

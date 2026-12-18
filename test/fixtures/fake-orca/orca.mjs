@@ -289,8 +289,6 @@ function dispatch(args, world) {
     const terminal = world.terminals.find((candidate) => candidate.handle === handle);
     if (!terminal) fail('not_found', `no terminal ${handle}`);
     terminal.status = 'exited';
-    const agent = world.agents.find((candidate) => candidate.terminalHandle === handle);
-    if (agent) agent.state = 'done';
     if (process.env.FAKE_ORCA_CLOSE_UNPROVEN === '1') {
       terminal.status = 'running';
       return { close: { handle: terminal.handle, tabId: 'tab-1', ptyKilled: false, ptyStopVerdict: 'unverifiable' } };
