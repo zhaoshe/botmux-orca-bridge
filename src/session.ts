@@ -5,7 +5,7 @@ import { promisify } from 'node:util';
 import { BridgeError, ErrorCodes } from './errors.js';
 import type { Config } from './config.js';
 import type { Logger } from './log.js';
-import type { OrcaAdapter, LaunchResult } from './orca/adapter.js';
+import { terminalStopped, type OrcaAdapter, type LaunchResult } from './orca/adapter.js';
 import {
   failureEvent,
   finalEvent,
@@ -412,7 +412,7 @@ export class SessionController {
       if (shown.places.length === 0) return { ok: false, detail: `Orca session ${state.orcaSessionId} is closed` };
     } else if (state.orcaTerminalHandle) {
       const info = await this.deps.adapter.terminalShow(state.orcaTerminalHandle);
-      if (info.status === 'exited') return { ok: false, detail: `terminal ${state.orcaTerminalHandle} has exited` };
+      if (terminalStopped(info)) return { ok: false, detail: `terminal ${state.orcaTerminalHandle} has exited` };
     } else {
       return { ok: false, detail: 'state names neither an Orca session nor a terminal' };
     }
@@ -541,13 +541,14 @@ export class SessionController {
     this.save(state);
     try {
       if (state.actualSurface === 'terminal' && state.orcaTerminalHandle) {
-        await this.deps.adapter.terminalSend(state.orcaTerminalHandle, content, {
+      const sent = await this.deps.adapter.terminalSend(state.orcaTerminalHandle, content, {
           waitSubmitS: Math.min(10, this.deps.config.waitTimeoutS),
           ...(turn.retryRequestId ? { retryRequest: turn.retryRequestId } : {}),
         });
+      if (sent.requestId) turn.requestId = sent.requestId;
         turn.phase = 'waiting';
         this.save(state);
-        return 'terminal';
+      return turn.requestId ?? 'terminal';
       }
       if (!state.orcaSessionId) throw new BridgeError(ErrorCodes.not_ready, 'session has no Orca chat id');
       const receipt = await this.deps.adapter.agentSend(state.orcaSessionId, content, turn.retryRequestId);
@@ -576,14 +577,21 @@ export class SessionController {
   private async awaitReply(state: SessionState, requestId: string): Promise<string> {
     const maxWaitMs = this.deps.config.maxTurnWaitS * 1000;
     const deadline = Date.now() + maxWaitMs;
-    if (requestId === 'terminal') {
+    if (state.actualSurface === 'terminal') {
       const handle = state.orcaTerminalHandle;
       if (!handle) throw new BridgeError(ErrorCodes.not_ready, 'terminal handle missing');
+      let idle = false;
       while (Date.now() < deadline) {
         const { satisfied, gone } = await this.deps.adapter.terminalWaitIdle(handle, this.deps.config.waitTimeoutS * 1000);
         if (gone) throw new BridgeError(ErrorCodes.remote_gone, 'the terminal disappeared before the turn finished', { status: 'ambiguous' });
-        if (satisfied) break;
+        if (satisfied) {
+          idle = true;
+          break;
+        }
         await sleep(this.deps.config.pollMs);
+      }
+      if (!idle) {
+        throw new BridgeError(ErrorCodes.turn_timeout, 'the terminal never became idle before the wait budget ran out', { status: 'ambiguous', retryable: true });
       }
       const sessionId = await this.resolveTerminalSessionId(state);
       if (!sessionId) throw new BridgeError(ErrorCodes.no_reply, 'terminal agent has not reported a transcript to Orca');
@@ -646,9 +654,9 @@ export class SessionController {
       if (active) active.cancelled = true;
       await this.deps.adapter.terminalClose(state.orcaTerminalHandle);
       const shown = await this.deps.adapter.terminalShow(state.orcaTerminalHandle);
-      if (shown.status !== 'exited') {
+      if (!terminalStopped(shown)) {
         if (active) active.cancelled = false;
-        throw new BridgeError(ErrorCodes.cancel_unproven, `terminal close was accepted but Orca reports status ${shown.status ?? 'unknown'}`, { status: 'ambiguous' });
+        throw new BridgeError(ErrorCodes.cancel_unproven, `terminal close was accepted but Orca still reports connected=${String(shown.connected)} writable=${String(shown.writable)}`, { status: 'ambiguous' });
       }
       state.status = 'closed';
       state.remoteGone = true;

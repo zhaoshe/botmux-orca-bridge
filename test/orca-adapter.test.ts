@@ -99,7 +99,8 @@ test('terminal path: send, wait idle, read transcript, close and verify', async 
   const read = await adapter.agentRead(terminalAgent.orcaSessionId, 5);
   assert.equal(read.entries.at(-1)?.text, 'Echo: run tests');
   const closed = await adapter.terminalClose(launched.handle);
-  assert.equal(closed.status, 'exited');
+  assert.equal(closed.ptyKilled, true);
   const shown = await adapter.terminalShow(launched.handle);
-  assert.equal(shown.status, 'exited');
+  assert.equal(shown.connected, false);
+  assert.equal(shown.writable, false);
 });

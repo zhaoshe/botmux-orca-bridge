@@ -63,8 +63,18 @@ export interface ReadResult {
 
 export interface TerminalInfo {
   handle: string;
-  status?: string;
+  connected?: boolean;
+  writable?: boolean;
+  orphaned?: boolean;
+  ptyKilled?: boolean;
+  exitCause?: string;
   raw: unknown;
+}
+
+/** Orca proves a terminal stopped with ptyKilled, then a disconnected, read-only show. */
+export function terminalStopped(info: TerminalInfo): boolean {
+  if (info.ptyKilled === true) return true;
+  return info.connected === false && info.writable === false;
 }
 
 export interface AdapterOptions {
@@ -318,7 +328,7 @@ export class OrcaAdapter {
     return { entries: parsed, ...(state ? { state } : {}), raw: result };
   }
 
-  async terminalSend(handle: string, text: string, options?: { waitSubmitS?: number; retryRequest?: string }): Promise<Record<string, unknown>> {
+  async terminalSend(handle: string, text: string, options?: { waitSubmitS?: number; retryRequest?: string }): Promise<{ requestId?: string; raw: Record<string, unknown> }> {
     const args = [
       'terminal', 'send',
       '--terminal', handle,
@@ -327,28 +337,45 @@ export class OrcaAdapter {
       ...(options?.waitSubmitS ? ['--wait-submit', String(options.waitSubmitS)] : []),
       ...(options?.retryRequest ? ['--retry-request', options.retryRequest] : []),
     ];
-    return expectOk(await this.cli.run(args), ErrorCodes.send_failed, 'terminal send');
+    const result = expectOk(await this.cli.run(args), ErrorCodes.send_failed, 'terminal send');
+    const send = isRecord(result.send) ? result.send : undefined;
+    const prompt = send && isRecord(send.prompt) ? send.prompt : undefined;
+    const requestId = (prompt ? pickString(prompt, ['requestId']) : undefined)
+      ?? pickString(result, ['requestId'])
+      ?? (isRecord(result.receipt) ? pickString(result.receipt, ['requestId']) : undefined);
+    return { ...(requestId ? { requestId } : {}), raw: result };
   }
 
   async terminalWaitIdle(handle: string, timeoutMs: number): Promise<{ satisfied: boolean; gone: boolean; raw: unknown }> {
     const result = await this.cli.run(['terminal', 'wait', '--terminal', handle, '--for', 'tui-idle', '--timeout-ms', String(timeoutMs)], { timeoutMs: timeoutMs + 30_000 });
     const body = isRecord(result.result) ? result.result : {};
-    const satisfied = body.satisfied === true;
-    const gone = !result.ok && /not_found|no terminal|exited/i.test(result.errorText);
+    const wait = isRecord(body.wait) ? body.wait : body;
+    const satisfied = wait.satisfied === true;
+    const gone = !result.ok && /not_found|no terminal|terminal_exited|exited/i.test(result.errorText);
     return { satisfied, gone, raw: result.result };
   }
 
   async terminalShow(handle: string): Promise<TerminalInfo> {
     const result = expectOk(await this.cli.run(['terminal', 'show', '--terminal', handle]), ErrorCodes.reconcile_failed, 'terminal show');
     const terminal = isRecord(result.terminal) ? result.terminal : result;
-    const status = pickString(terminal, ['status']);
-    return { handle: pickString(terminal, ['handle']) ?? handle, ...(status ? { status } : {}), raw: result };
+    const exitCause = isRecord(terminal.exitCause) ? pickString(terminal.exitCause, ['kind']) : undefined;
+    return {
+      handle: pickString(terminal, ['handle']) ?? handle,
+      ...(typeof terminal.connected === 'boolean' ? { connected: terminal.connected } : {}),
+      ...(typeof terminal.writable === 'boolean' ? { writable: terminal.writable } : {}),
+      ...(typeof terminal.orphaned === 'boolean' ? { orphaned: terminal.orphaned } : {}),
+      ...(exitCause ? { exitCause } : {}),
+      raw: result,
+    };
   }
 
   async terminalClose(handle: string): Promise<TerminalInfo> {
     const result = expectOk(await this.cli.run(['terminal', 'close', '--terminal', handle]), ErrorCodes.cancel_unproven, 'terminal close');
-    const terminal = isRecord(result.terminal) ? result.terminal : result;
-    const status = pickString(terminal, ['status']);
-    return { handle: pickString(terminal, ['handle']) ?? handle, ...(status ? { status } : {}), raw: result };
+    const close = isRecord(result.close) ? result.close : result;
+    return {
+      handle: pickString(close, ['handle']) ?? handle,
+      ...(typeof close.ptyKilled === 'boolean' ? { ptyKilled: close.ptyKilled } : {}),
+      raw: result,
+    };
   }
 }

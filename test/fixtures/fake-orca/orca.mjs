@@ -261,24 +261,25 @@ function dispatch(args, world) {
     if (process.env.FAKE_ORCA_LOST_REPLY === 'terminal-send') {
       return lostReply('transport failure after accept', process.env.FAKE_ORCA_LOST_REPLY_SILENT ? '' : `--retry-request ${requestId}`);
     }
-    return { handle, submission: { kind: 'submitted' } };
+    return { handle, send: { prompt: { requestId } } };
   }
   if (group === 'terminal' && action === 'wait') {
     const handle = flag(args, '--terminal');
     const terminal = world.terminals.find((candidate) => candidate.handle === handle);
     if (!terminal) fail('not_found', `no terminal ${handle}`);
+    if (terminal.status === 'exited') fail('terminal_exited', 'terminal_exited');
     const agent = world.agents.find((candidate) => candidate.terminalHandle === handle);
     waitWithinBudget(world, agent, Number(flag(args, '--timeout-ms') ?? 0));
     if (agent) settleIfDue(world, agent);
     const satisfied = process.env.FAKE_ORCA_IDLE !== 'false' && (!agent || agent.state === 'done');
     process.exitCode = satisfied ? 0 : 2;
-    return { handle, condition: 'tui-idle', satisfied, status: terminal.status, exitCode: null };
+    return { wait: { handle, condition: 'tui-idle', satisfied, status: terminal.status, exitCode: null, ...(satisfied ? {} : { blockedReason: 'agent-update-prompt' }) } };
   }
   if (group === 'terminal' && action === 'show') {
     const handle = flag(args, '--terminal');
     const terminal = world.terminals.find((candidate) => candidate.handle === handle);
     if (!terminal) fail('not_found', `no terminal ${handle}`);
-    return { terminal: { handle: terminal.handle, status: terminal.status } };
+    return { terminal: { handle: terminal.handle, connected: terminal.status !== 'exited', writable: terminal.status !== 'exited', orphaned: terminal.status === 'exited', ...(terminal.status === 'exited' ? { exitCause: { kind: 'operator_close' } } : {}) } };
   }
   if (group === 'terminal' && action === 'close') {
     const handle = flag(args, '--terminal');
@@ -287,7 +288,7 @@ function dispatch(args, world) {
     terminal.status = 'exited';
     const agent = world.agents.find((candidate) => candidate.terminalHandle === handle);
     if (agent) agent.state = 'done';
-    return { terminal: { handle: terminal.handle, status: 'exited' } };
+    return { close: { handle: terminal.handle, tabId: 'tab-1', ptyKilled: true } };
   }
   if (group === 'terminal' && action === 'read') {
     const handle = flag(args, '--terminal');

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -444,6 +444,31 @@ test('a shared wait outcome is re-waited on retry, never sent again', async () =
     if (second.type === 'failure') assert.equal(second.code, 'turn_shared');
     assert.equal(sends(h).length, 1, 'retry re-waited instead of sending again');
     assert.equal(userEntries(h).length, 1);
+  } finally {
+    await h.close();
+  }
+});
+
+test('a timed-out terminal turn keeps its prompt request id and re-waits on retry', async () => {
+  const h = new Harness({ surface: 'terminal', env: { FAKE_ORCA_TURN_DELAY_MS: '2500', ORCA_BRIDGE_MAX_TURN_WAIT_S: '2', ORCA_BRIDGE_WAIT_TIMEOUT_S: '1' } });
+  try {
+    h.send(hello('h1'));
+    await h.next((event) => event.type === 'hello');
+    h.send(start('s1', h.repoDir));
+    await h.next((event) => event.type === 'ready');
+    h.send(turn('t1', 'turn-1', 'slow terminal'));
+    await h.next((event) => event.type === 'status' && event.status === 'busy');
+    const timeout = await h.next((event) => event.type === 'failure');
+    if (timeout.type === 'failure') assert.equal(timeout.code, 'turn_timeout');
+    const stateFile = readFileSync(join(h.dir, 'state', readdirSync(join(h.dir, 'state'))[0] ?? ''), 'utf8');
+    const saved = JSON.parse(stateFile) as { lastTurn?: { requestId?: string; phase: string } };
+    assert.equal(saved.lastTurn?.phase, 'waiting');
+    assert.match(saved.lastTurn?.requestId ?? '', /^req-[a-f0-9-]+$/, 'the real prompt request id was persisted');
+    h.send(turn('t1b', 'turn-1', 'slow terminal'));
+    await h.next((event) => event.type === 'status' && event.status === 'busy');
+    const final = await h.next((event) => event.type === 'final');
+    if (final.type === 'final') assert.equal(final.content, 'Echo: slow terminal');
+    assert.equal(h.world().calls.filter((call) => call.args[0] === 'terminal' && call.args[1] === 'send').length, 1, 'retry re-waited instead of typing again');
   } finally {
     await h.close();
   }
