@@ -412,7 +412,8 @@ export class SessionController {
       if (shown.places.length === 0) return { ok: false, detail: `Orca session ${state.orcaSessionId} is closed` };
     } else if (state.orcaTerminalHandle) {
       const info = await this.deps.adapter.terminalShow(state.orcaTerminalHandle);
-      if (terminalStopped(info)) return { ok: false, detail: `terminal ${state.orcaTerminalHandle} has exited` };
+      // A sleeping terminal is still resumable; only an orphaned one is gone.
+      if (info.orphaned === true) return { ok: false, detail: `terminal ${state.orcaTerminalHandle} is orphaned` };
     } else {
       return { ok: false, detail: 'state names neither an Orca session nor a terminal' };
     }
@@ -652,11 +653,17 @@ export class SessionController {
     }
     try {
       if (active) active.cancelled = true;
-      await this.deps.adapter.terminalClose(state.orcaTerminalHandle);
-      const shown = await this.deps.adapter.terminalShow(state.orcaTerminalHandle);
-      if (!terminalStopped(shown)) {
+      const closed = await this.deps.adapter.terminalClose(state.orcaTerminalHandle);
+      if (!terminalStopped(closed)) {
         if (active) active.cancelled = false;
-        throw new BridgeError(ErrorCodes.cancel_unproven, `terminal close was accepted but Orca still reports connected=${String(shown.connected)} writable=${String(shown.writable)}`, { status: 'ambiguous' });
+        throw new BridgeError(ErrorCodes.cancel_unproven, `terminal close did not prove a stop (ptyKilled=${String(closed.ptyKilled)}${closed.ptyStopVerdict ? `, verdict=${closed.ptyStopVerdict}` : ''})`, { status: 'ambiguous' });
+      }
+      // Auxiliary only: the close receipt above is the stop evidence.
+      try {
+        const shown = await this.deps.adapter.terminalShow(state.orcaTerminalHandle);
+        this.deps.logger.info('terminal show after close', { connected: shown.connected, writable: shown.writable, orphaned: shown.orphaned });
+      } catch (error) {
+        this.deps.logger.warn('terminal show after close failed; close receipt already proved the stop', { message: error instanceof Error ? error.message : String(error) });
       }
       state.status = 'closed';
       state.remoteGone = true;

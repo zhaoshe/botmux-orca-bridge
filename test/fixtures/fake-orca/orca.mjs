@@ -279,6 +279,9 @@ function dispatch(args, world) {
     const handle = flag(args, '--terminal');
     const terminal = world.terminals.find((candidate) => candidate.handle === handle);
     if (!terminal) fail('not_found', `no terminal ${handle}`);
+    if (process.env.FAKE_ORCA_SLEEPING === '1') {
+      return { terminal: { handle: terminal.handle, ptyId: null, connected: false, writable: false, orphaned: false } };
+    }
     return { terminal: { handle: terminal.handle, connected: terminal.status !== 'exited', writable: terminal.status !== 'exited', orphaned: terminal.status === 'exited', ...(terminal.status === 'exited' ? { exitCause: { kind: 'operator_close' } } : {}) } };
   }
   if (group === 'terminal' && action === 'close') {
@@ -288,6 +291,10 @@ function dispatch(args, world) {
     terminal.status = 'exited';
     const agent = world.agents.find((candidate) => candidate.terminalHandle === handle);
     if (agent) agent.state = 'done';
+    if (process.env.FAKE_ORCA_CLOSE_UNPROVEN === '1') {
+      terminal.status = 'running';
+      return { close: { handle: terminal.handle, tabId: 'tab-1', ptyKilled: false, ptyStopVerdict: 'unverifiable' } };
+    }
     return { close: { handle: terminal.handle, tabId: 'tab-1', ptyKilled: true } };
   }
   if (group === 'terminal' && action === 'read') {

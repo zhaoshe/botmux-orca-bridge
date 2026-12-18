@@ -474,6 +474,42 @@ test('a timed-out terminal turn keeps its prompt request id and re-waits on retr
   }
 });
 
+test('reattach accepts a sleeping terminal and only treats an orphaned one as gone', async () => {
+  const h = new Harness({ surface: 'terminal', env: { FAKE_ORCA_SLEEPING: '1' } });
+  try {
+    h.send(hello('h1'));
+    await h.next((event) => event.type === 'hello');
+    h.send(start('s1', h.repoDir));
+    await h.next((event) => event.type === 'ready');
+    h.send({ type: 'detach', requestId: 'd1' });
+    await h.next((event) => event.type === 'status' && event.status === 'detached');
+    h.send({ type: 'reattach', requestId: 'r1' });
+    const ready = await h.next((event) => event.type === 'status' && event.status === 'ready');
+    assert.equal(ready.type, 'status');
+    assert.equal(h.events.some((event) => event.type === 'failure' && event.code === 'remote_gone'), false, 'a sleeping terminal is not remote_gone');
+  } finally {
+    await h.close();
+  }
+});
+
+test('cancel fails closed when the close receipt does not prove a stop', async () => {
+  const h = new Harness({ surface: 'terminal', env: { FAKE_ORCA_CLOSE_UNPROVEN: '1', FAKE_ORCA_TURN_DELAY_MS: '60000' } });
+  try {
+    h.send(hello('h1'));
+    await h.next((event) => event.type === 'hello');
+    h.send(start('s1', h.repoDir));
+    await h.next((event) => event.type === 'ready');
+    h.send(turn('t1', 'turn-1', 'long job'));
+    await h.next((event) => event.type === 'status' && event.status === 'busy');
+    h.send({ type: 'cancel', requestId: 'c1' });
+    const failure = await h.next((event) => event.type === 'failure' && event.requestId === 'c1');
+    if (failure.type === 'failure') assert.equal(failure.code, 'cancel_unproven');
+    assert.equal(h.events.some((event) => event.type === 'status' && event.status === 'closed'), false, 'cancel never claimed closed');
+  } finally {
+    await h.close();
+  }
+});
+
 function sends(h: Harness): Array<{ args: string[] }> {
   return h.world().calls.filter((call) => call.args[0] === 'agent' && call.args[1] === 'send');
 }

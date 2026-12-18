@@ -67,14 +67,17 @@ export interface TerminalInfo {
   writable?: boolean;
   orphaned?: boolean;
   ptyKilled?: boolean;
+  ptyStopVerdict?: string;
   exitCause?: string;
   raw: unknown;
 }
 
-/** Orca proves a terminal stopped with ptyKilled, then a disconnected, read-only show. */
+/**
+ * Only the close receipt proves a stop. A sleeping terminal also reports
+ * connected:false and writable:false, so `terminal show` is auxiliary.
+ */
 export function terminalStopped(info: TerminalInfo): boolean {
-  if (info.ptyKilled === true) return true;
-  return info.connected === false && info.writable === false;
+  return info.ptyKilled === true;
 }
 
 export interface AdapterOptions {
@@ -372,9 +375,11 @@ export class OrcaAdapter {
   async terminalClose(handle: string): Promise<TerminalInfo> {
     const result = expectOk(await this.cli.run(['terminal', 'close', '--terminal', handle]), ErrorCodes.cancel_unproven, 'terminal close');
     const close = isRecord(result.close) ? result.close : result;
+    const ptyStopVerdict = pickString(close, ['ptyStopVerdict']);
     return {
       handle: pickString(close, ['handle']) ?? handle,
       ...(typeof close.ptyKilled === 'boolean' ? { ptyKilled: close.ptyKilled } : {}),
+      ...(ptyStopVerdict ? { ptyStopVerdict } : {}),
       raw: result,
     };
   }
