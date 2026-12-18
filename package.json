@@ -1,0 +1,36 @@
+{
+  "name": "botmux-orca-bridge",
+  "version": "0.1.0",
+  "description": "botmux remote-runner provider for Orca worktrees and sessions",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "bin": {
+    "botmux-orca-provider": "./bin/botmux-orca-provider"
+  },
+  "files": [
+    "bin",
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "npm run build && tsc -p tsconfig.test.json && node --test dist-test/test/*.test.js",
+    "smoke": "node scripts/live-smoke.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^20.17.0",
+    "typescript": "^5.6.0"
+  },
+  "keywords": [
+    "botmux",
+    "orca",
+    "remote-runner",
+    "bridge",
+    "cli"
+  ]
+}

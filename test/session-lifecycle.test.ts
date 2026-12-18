@@ -1,0 +1,316 @@
+import assert from 'node:assert/strict';
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import type { Event } from '../src/protocol/types.js';
+
+const providerBin = fileURLToPath(new URL('../../bin/botmux-orca-provider', import.meta.url));
+const fakeOrca = fileURLToPath(new URL('../../test/fixtures/fake-orca/orca.mjs', import.meta.url));
+
+interface HarnessOptions {
+  surface?: 'chat' | 'terminal';
+  env?: NodeJS.ProcessEnv;
+}
+
+class Harness {
+  readonly child: ChildProcess;
+  readonly events: Event[] = [];
+  readonly dir: string;
+  readonly worldPath: string;
+  readonly repoDir: string;
+  stderr = '';
+  private readonly waiters: Array<{ predicate: (event: Event) => boolean; resolve: (event: Event) => void; reject: (error: Error) => void; timer: NodeJS.Timeout }> = [];
+
+  constructor(options: HarnessOptions = {}) {
+    this.dir = mkdtempSync(join(tmpdir(), 'bridge-lifecycle-'));
+    this.worldPath = join(this.dir, 'world.json');
+    this.repoDir = join(this.dir, 'repo');
+    mkdirSync(this.repoDir, { recursive: true });
+    execFileSync('git', ['init', '-q', this.repoDir]);
+    this.child = spawn(process.execPath, [providerBin], {
+      env: {
+        ...process.env,
+        ORCA_BIN: fakeOrca,
+        ORCA_BRIDGE_STATE_DIR: join(this.dir, 'state'),
+        ORCA_BRIDGE_SURFACE: options.surface ?? 'chat',
+        ORCA_BRIDGE_WAIT_TIMEOUT_S: '2',
+        ORCA_BRIDGE_MAX_TURN_WAIT_S: '6',
+        ORCA_BRIDGE_POLL_MS: '50',
+        ORCA_BRIDGE_DRAIN_TIMEOUT_S: '2',
+        ORCA_BRIDGE_LOG_LEVEL: 'debug',
+        FAKE_ORCA_WORLD: this.worldPath,
+        ...(options.env ?? {}),
+      },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    let buffer = '';
+    const stdout = this.child.stdout!;
+    const stderr = this.child.stderr!;
+    stdout.on('data', (chunk: Buffer) => {
+      buffer += chunk.toString('utf8');
+      let index = buffer.indexOf('\n');
+      while (index !== -1) {
+        const line = buffer.slice(0, index);
+        buffer = buffer.slice(index + 1);
+        if (line.trim()) this.receive(JSON.parse(line) as Event);
+        index = buffer.indexOf('\n');
+      }
+    });
+    stderr.on('data', (chunk: Buffer) => {
+      this.stderr += chunk.toString('utf8');
+    });
+    this.child.on('exit', (code, signal) => {
+      for (const waiter of this.waiters.splice(0)) {
+        clearTimeout(waiter.timer);
+        waiter.reject(new Error(`provider exited (code ${code}, signal ${signal}) before the expected event; stderr: ${this.stderr}`));
+      }
+    });
+  }
+
+  private receive(event: Event): void {
+    this.events.push(event);
+    for (const waiter of [...this.waiters]) {
+      if (waiter.predicate(event)) {
+        clearTimeout(waiter.timer);
+        this.waiters.splice(this.waiters.indexOf(waiter), 1);
+        waiter.resolve(event);
+      }
+    }
+  }
+
+  send(command: Record<string, unknown>): void {
+    this.child.stdin!.write(`${JSON.stringify({ protocol: 'botmux.remote-runner', version: 1, ...command })}\n`);
+  }
+
+  next(predicate: (event: Event) => boolean, timeoutMs = 8000): Promise<Event> {
+    const existing = this.events.find(predicate);
+    if (existing) return Promise.resolve(existing);
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        const index = this.waiters.indexOf(waiter);
+        if (index !== -1) this.waiters.splice(index, 1);
+        reject(new Error(`timed out waiting for event; got: ${JSON.stringify(this.events)}\nstderr: ${this.stderr}`));
+      }, timeoutMs);
+      const waiter = { predicate, resolve, reject, timer };
+      this.waiters.push(waiter);
+    });
+  }
+
+  world(): { worktrees: unknown[]; agents: Array<{ entries: unknown[] }>; terminals: Array<{ status: string }>; calls: Array<{ args: string[] }> } {
+    try {
+      return JSON.parse(readFileSync(this.worldPath, 'utf8'));
+    } catch {
+      return { worktrees: [], agents: [], terminals: [], calls: [] };
+    }
+  }
+
+  async close(): Promise<void> {
+    this.child.stdin!.end();
+    await new Promise((resolve) => this.child.on('exit', resolve));
+  }
+}
+
+const hello = (requestId: string) => ({ type: 'hello', requestId, sessionId: 's1', requiredCapabilities: ['start', 'resume', 'turn', 'cancel', 'detach', 'reattach', 'status'] });
+const start = (requestId: string, cwd: string) => ({ type: 'start', requestId, sessionId: 's1', cwd });
+const turn = (requestId: string, turnId: string, content: string) => ({ type: 'turn', requestId, turnId, content });
+
+test('handshake, start and turn complete with one worktree and one session', async () => {
+  const h = new Harness();
+  try {
+    h.send(hello('h1'));
+    const helloEvent = await h.next((event) => event.type === 'hello');
+    assert.equal(helloEvent.type, 'hello');
+    if (helloEvent.type === 'hello') {
+      assert.equal(helloEvent.provider, 'orca');
+      assert.ok(!helloEvent.capabilities.includes('cancel'), 'chat surface must not advertise cancel');
+    }
+    h.send(start('s1', h.repoDir));
+    const ready = await h.next((event) => event.type === 'ready');
+    assert.equal(ready.type, 'ready');
+    if (ready.type === 'ready') {
+      assert.equal(ready.state.generation, 1);
+      assert.equal(ready.state.provider, 'orca');
+      assert.ok(ready.state.remoteSessionId);
+      assert.ok(ready.state.agentThreadId);
+    }
+    h.send(turn('t1', 'turn-1', 'hello there'));
+    const busy = await h.next((event) => event.type === 'status' && event.status === 'busy');
+    assert.equal(busy.type, 'status');
+    const final = await h.next((event) => event.type === 'final');
+    assert.equal(final.type, 'final');
+    if (final.type === 'final') {
+      assert.equal(final.turnId, 'turn-1');
+      assert.equal(final.content, 'Echo: hello there');
+    }
+    const world = h.world();
+    assert.equal(world.worktrees.length, 1);
+    assert.equal(world.agents.length, 1);
+    assert.equal(world.agents[0]?.entries.filter((entry) => (entry as { role: string }).role === 'user').length, 1);
+  } finally {
+    await h.close();
+  }
+});
+
+test('a lost start reply is reconciled by name on the next start, never duplicated', async () => {
+  const h = new Harness({ env: { FAKE_ORCA_LOST_REPLY: 'worktree-create' } });
+  try {
+    h.send(hello('h1'));
+    await h.next((event) => event.type === 'hello');
+    h.send(start('s1', h.repoDir));
+    const failure = await h.next((event) => event.type === 'failure');
+    assert.equal(failure.type, 'failure');
+    assert.equal(h.world().worktrees.length, 1, 'side effect happened exactly once');
+    delete process.env.FAKE_ORCA_LOST_REPLY;
+    h.send(start('s2', h.repoDir));
+    const ready = await h.next((event) => event.type === 'ready');
+    if (ready.type === 'ready') assert.equal(ready.state.generation, 1);
+    const world = h.world();
+    assert.equal(world.worktrees.length, 1, 'reconcile adopted the existing worktree');
+    assert.equal(world.calls.filter((call) => call.args.includes('create')).length, 1, 'create was issued once');
+  } finally {
+    await h.close();
+  }
+});
+
+test('cancel stops a terminal turn and is verified as exited', async () => {
+  const h = new Harness({ surface: 'terminal', env: { FAKE_ORCA_TURN_DELAY_MS: '60000' } });
+  try {
+    h.send(hello('h1'));
+    const helloEvent = await h.next((event) => event.type === 'hello');
+    if (helloEvent.type === 'hello') assert.ok(helloEvent.capabilities.includes('cancel'));
+    h.send(start('s1', h.repoDir));
+    await h.next((event) => event.type === 'ready');
+    h.send(turn('t1', 'turn-1', 'long job'));
+    await h.next((event) => event.type === 'status' && event.status === 'busy');
+    h.send({ type: 'cancel', requestId: 'c1' });
+    const cancelled = await h.next((event) => event.type === 'failure' && event.status === 'cancelled');
+    if (cancelled.type === 'failure') assert.equal(cancelled.turnId, 'turn-1');
+    const closed = await h.next((event) => event.type === 'status' && event.status === 'closed');
+    assert.equal(closed.type, 'status');
+    assert.equal(h.world().terminals[0]?.status, 'exited');
+  } finally {
+    await h.close();
+  }
+});
+
+test('cancel is refused honestly for a chat session', async () => {
+  const h = new Harness({ surface: 'chat' });
+  try {
+    h.send(hello('h1'));
+    await h.next((event) => event.type === 'hello');
+    h.send(start('s1', h.repoDir));
+    await h.next((event) => event.type === 'ready');
+    h.send({ type: 'cancel', requestId: 'c1' });
+    const failure = await h.next((event) => event.type === 'failure');
+    if (failure.type === 'failure') assert.equal(failure.code, 'cancel_unsupported');
+  } finally {
+    await h.close();
+  }
+});
+
+test('detach and reattach keep the same generation', async () => {
+  const h = new Harness();
+  try {
+    h.send(hello('h1'));
+    await h.next((event) => event.type === 'hello');
+    h.send(start('s1', h.repoDir));
+    const ready = await h.next((event) => event.type === 'ready');
+    h.send({ type: 'detach', requestId: 'd1' });
+    const detached = await h.next((event) => event.type === 'status' && event.status === 'detached');
+    if (detached.type === 'status') assert.equal(detached.state?.generation, 1);
+    h.send({ type: 'reattach', requestId: 'r1' });
+    const reattached = await h.next((event) => event.type === 'status' && event.status === 'ready');
+    if (reattached.type === 'status') assert.equal(reattached.state?.generation, 1);
+    if (ready.type === 'ready') assert.equal(reattached.type === 'status' ? reattached.state?.remoteSessionId : undefined, ready.state.remoteSessionId);
+  } finally {
+    await h.close();
+  }
+});
+
+test('resume rebuild advances the generation and creates a new worktree', async () => {
+  const h = new Harness();
+  try {
+    h.send(hello('h1'));
+    await h.next((event) => event.type === 'hello');
+    h.send(start('s1', h.repoDir));
+    const ready = await h.next((event) => event.type === 'ready');
+    if (ready.type !== 'ready') return;
+    h.send({ type: 'resume', requestId: 'rs1', sessionId: 's1', cwd: h.repoDir, state: ready.state, resumeMode: 'rebuild' });
+    const rebuilt = await h.next((event) => event.type === 'ready' && event.state.generation === 2);
+    assert.equal(rebuilt.type, 'ready');
+    assert.equal(h.world().worktrees.length, 2);
+  } finally {
+    await h.close();
+  }
+});
+
+test('resume with a mismatched generation fails closed', async () => {
+  const h = new Harness();
+  try {
+    h.send(hello('h1'));
+    await h.next((event) => event.type === 'hello');
+    h.send(start('s1', h.repoDir));
+    const ready = await h.next((event) => event.type === 'ready');
+    if (ready.type !== 'ready') return;
+    h.send({ type: 'resume', requestId: 'rs1', sessionId: 's1', cwd: h.repoDir, state: { ...ready.state, generation: 7 } });
+    const failure = await h.next((event) => event.type === 'failure');
+    if (failure.type === 'failure') assert.equal(failure.code, 'state_mismatch');
+  } finally {
+    await h.close();
+  }
+});
+
+test('close-control resume refuses new turns', async () => {
+  const h = new Harness();
+  try {
+    h.send(hello('h1'));
+    await h.next((event) => event.type === 'hello');
+    h.send(start('s1', h.repoDir));
+    const ready = await h.next((event) => event.type === 'ready');
+    if (ready.type !== 'ready') return;
+    h.send({ type: 'resume', requestId: 'rs1', sessionId: 's1', cwd: h.repoDir, state: ready.state, resumeMode: 'close-control' });
+    await h.next((event) => event.type === 'ready');
+    h.send(turn('t9', 'turn-9', 'should not run'));
+    const failure = await h.next((event) => event.type === 'failure');
+    if (failure.type === 'failure') assert.equal(failure.code, 'close_control');
+  } finally {
+    await h.close();
+  }
+});
+
+test('invalid and unknown commands fail without touching Orca', async () => {
+  const h = new Harness();
+  try {
+    h.child.stdin!.write('this is not json\n');
+    h.send({ type: 'teleport', requestId: 'u1' });
+    const failure = await h.next((event) => event.type === 'failure');
+    if (failure.type === 'failure') assert.equal(failure.code, 'unknown_command');
+    assert.equal(h.world().calls.length, 0);
+  } finally {
+    await h.close();
+  }
+});
+
+test('a shared wait outcome is reported as ambiguous, never as a final', async () => {
+  const h = new Harness({ env: { FAKE_ORCA_WAIT_OUTCOME: 'shared' } });
+  try {
+    h.send(hello('h1'));
+    await h.next((event) => event.type === 'hello');
+    h.send(start('s1', h.repoDir));
+    await h.next((event) => event.type === 'ready');
+    h.send(turn('t1', 'turn-1', 'x'));
+    await h.next((event) => event.type === 'status' && event.status === 'busy');
+    const failure = await h.next((event) => event.type === 'failure');
+    if (failure.type === 'failure') {
+      assert.equal(failure.code, 'turn_shared');
+      assert.equal(failure.status, 'ambiguous');
+      assert.equal(failure.turnId, 'turn-1');
+    }
+    assert.equal(h.events.some((event) => event.type === 'final'), false);
+  } finally {
+    await h.close();
+  }
+});

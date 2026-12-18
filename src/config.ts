@@ -1,0 +1,70 @@
+import { BridgeError, ErrorCodes } from './errors.js';
+
+export type WorktreeMode = 'per-session' | 'existing' | 'child';
+export type Surface = 'chat' | 'terminal';
+export type LogLevel = 'debug' | 'info' | 'warn' | 'error';
+
+export interface Config {
+  orcaBin: string;
+  environment: string;
+  stateDir: string;
+  agent: string;
+  surface: Surface;
+  worktreeMode: WorktreeMode;
+  parentWorktree?: string;
+  baseBranch?: string;
+  waitTimeoutS: number;
+  maxTurnWaitS: number;
+  pollMs: number;
+  drainTimeoutS: number;
+  logLevel: LogLevel;
+  cliTimeoutMs: number;
+}
+
+const LOG_LEVELS: readonly LogLevel[] = ['debug', 'info', 'warn', 'error'];
+
+function intFromEnv(env: NodeJS.ProcessEnv, key: string, fallback: number, min: number, max: number): number {
+  const raw = env[key];
+  if (raw === undefined || raw === '') return fallback;
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < min || value > max) {
+    throw new BridgeError(ErrorCodes.config_invalid, `${key} must be an integer between ${min} and ${max}`);
+  }
+  return value;
+}
+
+function enumFromEnv<T extends string>(env: NodeJS.ProcessEnv, key: string, allowed: readonly T[], fallback: T): T {
+  const raw = env[key];
+  if (raw === undefined || raw === '') return fallback;
+  if (!(allowed as readonly string[]).includes(raw)) {
+    throw new BridgeError(ErrorCodes.config_invalid, `${key} must be one of ${allowed.join(', ')}`);
+  }
+  return raw as T;
+}
+
+export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
+  const home = env.HOME ?? '';
+  const defaultStateDir = home ? `${home}/.local/state/botmux-orca-bridge` : '.botmux-orca-bridge-state';
+  const parentWorktree = env.ORCA_BRIDGE_PARENT_WORKTREE?.trim() || undefined;
+  const baseBranch = env.ORCA_BRIDGE_BASE_BRANCH?.trim() || undefined;
+  const worktreeMode = enumFromEnv(env, 'ORCA_BRIDGE_WORKTREE_MODE', ['per-session', 'existing', 'child'] as const, 'per-session');
+  if (worktreeMode === 'child' && !parentWorktree) {
+    throw new BridgeError(ErrorCodes.config_invalid, 'ORCA_BRIDGE_PARENT_WORKTREE is required when ORCA_BRIDGE_WORKTREE_MODE=child');
+  }
+  return {
+    orcaBin: env.ORCA_BIN?.trim() || 'orca',
+    environment: env.ORCA_ENVIRONMENT?.trim() || 'local',
+    stateDir: env.ORCA_BRIDGE_STATE_DIR?.trim() || defaultStateDir,
+    agent: env.ORCA_BRIDGE_AGENT?.trim() || 'codex',
+    surface: enumFromEnv(env, 'ORCA_BRIDGE_SURFACE', ['chat', 'terminal'] as const, 'chat'),
+    worktreeMode,
+    ...(parentWorktree ? { parentWorktree } : {}),
+    ...(baseBranch ? { baseBranch } : {}),
+    waitTimeoutS: intFromEnv(env, 'ORCA_BRIDGE_WAIT_TIMEOUT_S', 60, 1, 600),
+    maxTurnWaitS: intFromEnv(env, 'ORCA_BRIDGE_MAX_TURN_WAIT_S', 1800, 1, 86400),
+    pollMs: intFromEnv(env, 'ORCA_BRIDGE_POLL_MS', 1000, 50, 60000),
+    drainTimeoutS: intFromEnv(env, 'ORCA_BRIDGE_DRAIN_TIMEOUT_S', 12, 1, 3600),
+    logLevel: enumFromEnv(env, 'ORCA_BRIDGE_LOG_LEVEL', LOG_LEVELS, 'info'),
+    cliTimeoutMs: intFromEnv(env, 'ORCA_BRIDGE_CLI_TIMEOUT_MS', 120000, 1000, 600000),
+  };
+}

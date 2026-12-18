@@ -1,0 +1,177 @@
+/**
+ * Wire types for botmux.remote-runner v1.
+ *
+ * Shape source: the public botmux protocol document and its published
+ * TypeScript protocol file. Only the subset this provider implements is
+ * modelled; every other command is rejected as unknown.
+ */
+
+export const PROTOCOL = 'botmux.remote-runner' as const;
+export const PROTOCOL_VERSION = 1 as const;
+export const PROVIDER = 'orca' as const;
+
+export const MAX_LINE_BYTES = 4 * 1024 * 1024;
+export const MAX_STATE_BYTES = 64 * 1024;
+
+/** Capabilities this provider can honestly advertise. */
+export const BASE_CAPABILITIES = [
+  'start',
+  'resume',
+  'turn',
+  'cancel',
+  'detach',
+  'reattach',
+  'status',
+] as const;
+
+export type BaseCapability = (typeof BASE_CAPABILITIES)[number];
+
+export type JsonPrimitive = string | number | boolean | null;
+export type JsonValue = JsonPrimitive | JsonValue[] | { [key: string]: JsonValue };
+export type JsonObject = { [key: string]: JsonValue };
+
+/** Provider-neutral state that botmux persists on our behalf. */
+export interface BackendState {
+  version: 1;
+  provider: typeof PROVIDER;
+  generation: number;
+  remoteSessionId?: string;
+  agentThreadId?: string;
+  providerState?: JsonObject;
+}
+
+export interface RecoveredTurn {
+  turnId: string;
+  generation: number;
+}
+
+interface CommandBase {
+  protocol: typeof PROTOCOL;
+  version: typeof PROTOCOL_VERSION;
+  requestId: string;
+}
+
+export interface HelloCommand extends CommandBase {
+  type: 'hello';
+  sessionId: string;
+  requiredCapabilities: string[];
+  optionalCapabilities?: string[];
+}
+
+export interface StartCommand extends CommandBase {
+  type: 'start';
+  sessionId: string;
+  cwd: string;
+  model?: string;
+  modelBackendVariant?: 'standard' | 'max';
+  reasoningEffort?: string;
+}
+
+export type ResumeMode = 'reattach' | 'rebuild' | 'close-control' | 'orphan-reconcile';
+
+export interface ResumeCommand extends CommandBase {
+  type: 'resume';
+  sessionId: string;
+  cwd: string;
+  state: BackendState;
+  resumeMode?: ResumeMode;
+  model?: string;
+  modelBackendVariant?: 'standard' | 'max';
+  reasoningEffort?: string;
+}
+
+export interface TurnCommand extends CommandBase {
+  type: 'turn';
+  turnId: string;
+  content: string;
+  dispatchAttempt?: number;
+}
+
+export interface CancelCommand extends CommandBase {
+  type: 'cancel';
+}
+
+export interface DetachCommand extends CommandBase {
+  type: 'detach';
+}
+
+export interface ReattachCommand extends CommandBase {
+  type: 'reattach';
+}
+
+export interface StatusCommand extends CommandBase {
+  type: 'status';
+}
+
+export type Command =
+  | HelloCommand
+  | StartCommand
+  | ResumeCommand
+  | TurnCommand
+  | CancelCommand
+  | DetachCommand
+  | ReattachCommand
+  | StatusCommand;
+
+export type CommandType = Command['type'];
+
+interface EventBase {
+  protocol: typeof PROTOCOL;
+  version: typeof PROTOCOL_VERSION;
+}
+
+export interface HelloEvent extends EventBase {
+  type: 'hello';
+  requestId: string;
+  provider: typeof PROVIDER;
+  capabilities: string[];
+}
+
+export interface ReadyEvent extends EventBase {
+  type: 'ready';
+  requestId: string;
+  state: BackendState;
+  recoveredTurn?: RecoveredTurn;
+}
+
+export interface ProgressEvent extends EventBase {
+  type: 'progress';
+  turnId: string;
+  content: string;
+}
+
+export interface FinalEvent extends EventBase {
+  type: 'final';
+  turnId: string;
+  content: string;
+  state?: BackendState;
+}
+
+export type FailureStatus = 'failed' | 'ambiguous' | 'cancelled';
+
+export interface FailureEvent extends EventBase {
+  type: 'failure';
+  requestId?: string;
+  turnId?: string;
+  code: string;
+  message: string;
+  status: FailureStatus;
+  retryable: boolean;
+}
+
+export type RunnerStatus = 'starting' | 'ready' | 'busy' | 'closed' | 'detached' | 'error';
+
+export interface StatusEvent extends EventBase {
+  type: 'status';
+  requestId: string;
+  status: RunnerStatus;
+  state?: BackendState;
+}
+
+export type Event =
+  | HelloEvent
+  | ReadyEvent
+  | ProgressEvent
+  | FinalEvent
+  | FailureEvent
+  | StatusEvent;

@@ -1,0 +1,172 @@
+import { createHash } from 'node:crypto';
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { BridgeError, ErrorCodes } from '../errors.js';
+import type { Surface, WorktreeMode } from '../config.js';
+
+export type TurnPhase = 'ack' | 'sending' | 'waiting' | 'reading';
+
+export interface LastTurn {
+  turnId: string;
+  requestId?: string;
+  retryRequestId?: string;
+  phase: TurnPhase;
+  contentHash: string;
+  attempts: number;
+  startedAt: string;
+}
+
+export type SessionStatus = 'starting' | 'ready' | 'busy' | 'closed' | 'detached';
+
+/** Everything the provider needs to reattach after a restart. No prompts, no credentials. */
+export interface SessionState {
+  version: 1;
+  botmuxSessionId: string;
+  cwd: string;
+  repoId?: string;
+  repoKind?: 'git' | 'folder';
+  worktreeMode: WorktreeMode;
+  worktreeId?: string;
+  worktreePath?: string;
+  branch?: string;
+  remoteSessionId?: string;
+  agent: string;
+  surface: Surface;
+  actualSurface?: Surface;
+  orcaSessionId?: string;
+  orcaTerminalHandle?: string;
+  generation: number;
+  launchOperationId?: string;
+  launchAttempts: number;
+  status: SessionStatus;
+  controlOnly?: boolean;
+  remoteGone?: boolean;
+  lastTurn?: LastTurn;
+  updatedAt: string;
+}
+
+export function contentHash(text: string): string {
+  return createHash('sha256').update(text, 'utf8').digest('hex').slice(0, 32);
+}
+
+function fileNameFor(sessionId: string): string {
+  const safe = sessionId.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 96);
+  const digest = createHash('sha256').update(sessionId, 'utf8').digest('hex').slice(0, 12);
+  return `${safe}-${digest}.json`;
+}
+
+/** One JSON file per botmux session, written atomically with owner-only permissions. */
+export class StateStore {
+  constructor(private readonly dir: string) {}
+
+  init(): void {
+    mkdirSync(this.dir, { recursive: true, mode: 0o700 });
+  }
+
+  path(sessionId: string): string {
+    return join(this.dir, fileNameFor(sessionId));
+  }
+
+  load(sessionId: string): SessionState | undefined {
+    let text: string;
+    try {
+      text = readFileSync(this.path(sessionId), 'utf8');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+      throw new BridgeError(ErrorCodes.state_corrupt, `cannot read state for session: ${(error as Error).message}`);
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch (error) {
+      throw new BridgeError(ErrorCodes.state_corrupt, `state file is not valid JSON: ${(error as Error).message}`);
+    }
+    return validateState(parsed);
+  }
+
+  save(state: SessionState): void {
+    this.init();
+    const target = this.path(state.botmuxSessionId);
+    const temp = `${target}.${process.pid}.tmp`;
+    const payload = `${JSON.stringify({ ...state, updatedAt: new Date().toISOString() }, null, 2)}\n`;
+    writeFileSync(temp, payload, { mode: 0o600 });
+    renameSync(temp, target);
+  }
+
+  delete(sessionId: string): void {
+    rmSync(this.path(sessionId), { force: true });
+  }
+}
+
+function validateState(value: unknown): SessionState {
+  if (typeof value !== 'object' || value === null) {
+    throw new BridgeError(ErrorCodes.state_corrupt, 'state is not an object');
+  }
+  const raw = value as Record<string, unknown>;
+  const stringField = (key: string): string | undefined => (typeof raw[key] === 'string' && (raw[key] as string).length > 0 ? (raw[key] as string) : undefined);
+  const botmuxSessionId = stringField('botmuxSessionId');
+  const cwd = stringField('cwd');
+  const agent = stringField('agent');
+  if (raw.version !== 1 || !botmuxSessionId || !cwd || !agent) {
+    throw new BridgeError(ErrorCodes.state_corrupt, 'state is missing required fields');
+  }
+  if (raw.worktreeMode !== 'per-session' && raw.worktreeMode !== 'existing' && raw.worktreeMode !== 'child') {
+    throw new BridgeError(ErrorCodes.state_corrupt, 'state has an invalid worktreeMode');
+  }
+  if (raw.surface !== 'chat' && raw.surface !== 'terminal') {
+    throw new BridgeError(ErrorCodes.state_corrupt, 'state has an invalid surface');
+  }
+  if (!Number.isSafeInteger(raw.generation) || Number(raw.generation) < 1) {
+    throw new BridgeError(ErrorCodes.state_corrupt, 'state has an invalid generation');
+  }
+  const status = raw.status;
+  if (status !== 'starting' && status !== 'ready' && status !== 'busy' && status !== 'closed' && status !== 'detached') {
+    throw new BridgeError(ErrorCodes.state_corrupt, 'state has an invalid status');
+  }
+  const lastTurnRaw = raw.lastTurn;
+  let lastTurn: LastTurn | undefined;
+  if (lastTurnRaw !== undefined) {
+    if (typeof lastTurnRaw !== 'object' || lastTurnRaw === null) throw new BridgeError(ErrorCodes.state_corrupt, 'lastTurn is invalid');
+    const turn = lastTurnRaw as Record<string, unknown>;
+    if (typeof turn.turnId !== 'string' || typeof turn.contentHash !== 'string' || typeof turn.startedAt !== 'string'
+      || !Number.isSafeInteger(turn.attempts) || Number(turn.attempts) < 0) {
+      throw new BridgeError(ErrorCodes.state_corrupt, 'lastTurn is invalid');
+    }
+    const phase = turn.phase;
+    if (phase !== 'ack' && phase !== 'sending' && phase !== 'waiting' && phase !== 'reading') {
+      throw new BridgeError(ErrorCodes.state_corrupt, 'lastTurn has an invalid phase');
+    }
+    lastTurn = {
+      turnId: turn.turnId,
+      phase,
+      contentHash: turn.contentHash,
+      attempts: Number(turn.attempts),
+      startedAt: turn.startedAt,
+      ...(typeof turn.requestId === 'string' ? { requestId: turn.requestId } : {}),
+      ...(typeof turn.retryRequestId === 'string' ? { retryRequestId: turn.retryRequestId } : {}),
+    };
+  }
+  const state: SessionState = {
+    version: 1,
+    botmuxSessionId,
+    cwd,
+    worktreeMode: raw.worktreeMode,
+    agent,
+    surface: raw.surface,
+    generation: Number(raw.generation),
+    launchAttempts: Number.isSafeInteger(raw.launchAttempts) ? Number(raw.launchAttempts) : 0,
+    status,
+    updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : new Date(0).toISOString(),
+  };
+  const optionalString = (key: string): void => {
+    const value = stringField(key);
+    if (value !== undefined) (state as unknown as Record<string, unknown>)[key] = value;
+  };
+  for (const key of ['repoId', 'worktreeId', 'worktreePath', 'branch', 'remoteSessionId', 'orcaSessionId', 'orcaTerminalHandle', 'launchOperationId']) optionalString(key);
+  if (raw.repoKind === 'git' || raw.repoKind === 'folder') state.repoKind = raw.repoKind;
+  if (raw.actualSurface === 'chat' || raw.actualSurface === 'terminal') state.actualSurface = raw.actualSurface;
+  if (raw.controlOnly === true) state.controlOnly = true;
+  if (raw.remoteGone === true) state.remoteGone = true;
+  if (lastTurn) state.lastTurn = lastTurn;
+  return state;
+}

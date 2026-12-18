@@ -1,0 +1,307 @@
+#!/usr/bin/env node
+// A deterministic stand-in for the public Orca CLI, used only by the tests.
+// State lives in one JSON file so separate invocations share a world and every
+// call is recorded for exactly-once assertions.
+import { randomUUID } from 'node:crypto';
+import { readFileSync, writeFileSync } from 'node:fs';
+
+const worldPath = process.env.FAKE_ORCA_WORLD;
+if (!worldPath) {
+  fail('fake_orca_misconfigured', 'FAKE_ORCA_WORLD is not set');
+}
+
+const args = process.argv.slice(2).filter((arg) => arg !== '--json');
+const world = loadWorld();
+world.calls.push({ args });
+if (world.calls.length > 500) world.calls.splice(0, world.calls.length - 500);
+
+try {
+  const result = dispatch(args, world);
+  saveWorld(world);
+  if (result && result.__lostReply) {
+    process.stderr.write(`${result.__lostReply.message} re-issue with ${result.__lostReply.flag}\n`);
+    process.exit(1);
+  }
+  process.stdout.write(`${JSON.stringify({ id: randomUUID(), ok: true, result })}\n`);
+} catch (error) {
+  saveWorld(world);
+  const code = error && typeof error === 'object' && 'code' in error ? error.code : 'fake_orca_error';
+  const message = error instanceof Error ? error.message : String(error);
+  process.stdout.write(`${JSON.stringify({ id: randomUUID(), ok: false, error: { code, message } })}\n`);
+  process.exit(1);
+}
+
+function loadWorld() {
+  try {
+    return JSON.parse(readFileSync(worldPath, 'utf8'));
+  } catch {
+    return { repos: [], worktrees: [], agents: [], terminals: [], operations: {}, receipts: {}, calls: [] };
+  }
+}
+
+function saveWorld(world) {
+  writeFileSync(worldPath, JSON.stringify(world, null, 2));
+}
+
+function fail(code, message) {
+  const error = new Error(message);
+  error.code = code;
+  throw error;
+}
+
+function flag(args, name) {
+  const index = args.indexOf(name);
+  return index === -1 ? undefined : args[index + 1];
+}
+
+function has(args, name) {
+  return args.includes(name);
+}
+
+function positional(args, flags) {
+  return args.filter((arg, index) => !arg.startsWith('--') && !flags.includes(args[index - 1] ?? ''));
+}
+
+function dispatch(args, world) {
+  const [group, action, ...rest] = args;
+  if (group === 'repo' && action === 'list') return { repos: world.repos };
+  if (group === 'repo' && action === 'add') {
+    const path = flag(args, '--path');
+    const kind = flag(args, '--kind') ?? 'git';
+    const existing = world.repos.find((repo) => repo.path === path);
+    if (existing) return { repo: existing };
+    const repo = { id: randomUUID(), path, kind, displayName: path.split('/').pop() };
+    world.repos.push(repo);
+    return { repo };
+  }
+  if (group === 'worktree' && action === 'list') {
+    const repo = flag(args, '--repo');
+    const repoId = repo?.startsWith('id:') ? repo.slice(3) : undefined;
+    return { worktrees: repoId ? world.worktrees.filter((row) => row.repoId === repoId) : world.worktrees };
+  }
+  if (group === 'worktree' && action === 'create') {
+    const repoId = (flag(args, '--repo') ?? '').replace(/^id:/, '');
+    let name = flag(args, '--name');
+    const agentName = flag(args, '--agent');
+    const surface = flag(args, '--surface') ?? 'chat';
+    const retryLaunch = flag(args, '--retry-launch');
+    if (retryLaunch && world.operations[retryLaunch]) return world.operations[retryLaunch];
+    const repo = world.repos.find((candidate) => candidate.id === repoId);
+    if (!repo) fail('repo_not_found', `no repo ${repoId}`);
+    let finalName = name;
+    for (let suffix = 2; world.worktrees.some((row) => row.path.endsWith(`/${finalName}`)); suffix += 1) {
+      finalName = `${name}-${suffix}`;
+    }
+    name = finalName;
+    const worktree = {
+      id: `${repo.id}::${repo.path}/.wt/${name}`,
+      instanceId: randomUUID(),
+      repoId: repo.id,
+      path: `${repo.path}/.wt/${name}`,
+      branch: `refs/heads/bridge/${name}`,
+      head: 'deadbeef',
+      isMainWorktree: false,
+    };
+    world.worktrees.push(worktree);
+    const agent = createAgent(world, agentName, surface, worktree.id);
+    const result = {
+      worktree: { id: worktree.id, path: worktree.path, branch: worktree.branch },
+      launch: launchFor(agent, surface),
+    };
+    const operationId = retryLaunch ?? `op-${randomUUID()}`;
+    world.operations[operationId] = result;
+    if (process.env.FAKE_ORCA_LOST_REPLY === 'worktree-create') {
+      return { __lostReply: { message: 'runtime_timeout: reply lost', flag: `--retry-launch ${operationId}` } };
+    }
+    return result;
+  }
+  if (group === 'agent' && action === 'launch') {
+    const agentName = flag(args, '--agent');
+    const surface = flag(args, '--surface') ?? 'chat';
+    const selector = flag(args, '--worktree') ?? '';
+    const retryLaunch = flag(args, '--retry-launch');
+    if (retryLaunch && world.operations[retryLaunch]) return world.operations[retryLaunch];
+    const worktree = selector.startsWith('path:')
+      ? longestPrefix(world.worktrees, selector.slice(5))
+      : world.worktrees.find((row) => row.id === selector);
+    const folderRepo = !worktree && selector.startsWith('path:')
+      ? longestPrefix(world.repos.filter((repo) => repo.kind === 'folder'), selector.slice(5))
+      : undefined;
+    if (!worktree && folderRepo) {
+      world.worktrees.push({ id: `${folderRepo.id}::${folderRepo.path}`, instanceId: randomUUID(), repoId: folderRepo.id, path: folderRepo.path, isMainWorktree: true });
+    }
+    const target = worktree ?? world.worktrees.at(-1);
+    if (!target) fail('worktree_not_found', `no worktree for ${selector}`);
+    const agent = createAgent(world, agentName, surface, target.id);
+    const result = { launch: launchFor(agent, surface) };
+    const operationId = retryLaunch ?? `op-${randomUUID()}`;
+    world.operations[operationId] = result;
+    if (process.env.FAKE_ORCA_LOST_REPLY === 'agent-launch') {
+      return { __lostReply: { message: 'runtime_timeout: reply lost', flag: `--retry-launch ${operationId}` } };
+    }
+    return result;
+  }
+  if (group === 'agent' && action === 'list') {
+    const selector = flag(args, '--worktree');
+    const agents = selector ? world.agents.filter((agent) => matchesWorktree(world, agent.worktreeId, selector)) : world.agents;
+    return { agents };
+  }
+  if (group === 'agent' && action === 'show') {
+    const id = normalizeSession(positional(rest, [])[0]);
+    const agent = world.agents.find((candidate) => candidate.orcaSessionId === id);
+    if (!agent) fail('not_found', `no agent ${id}`);
+    return { orcaSessionId: agent.orcaSessionId, places: [agent] };
+  }
+  if (group === 'agent' && action === 'send') {
+    const retryRequest = flag(args, '--retry-request');
+    if (retryRequest && world.receipts[retryRequest]) return { requestId: retryRequest };
+    const id = normalizeSession(positional(rest, ['--retry-request'])[0]);
+    const text = positional(rest, ['--retry-request'])[1];
+    const agent = world.agents.find((candidate) => candidate.orcaSessionId === id);
+    if (!agent) fail('not_found', `no agent ${id}`);
+    if (agent.kind !== 'chat') fail('terminal_refused', 'terminal agents are refused');
+    const requestId = `req-${randomUUID()}`;
+    world.receipts[requestId] = { agentId: agent.orcaSessionId, text };
+    startTurn(world, agent, text);
+    if (process.env.FAKE_ORCA_LOST_REPLY === 'agent-send') {
+      return { __lostReply: { message: 'transport failure after accept', flag: `--retry-request ${requestId}` } };
+    }
+    return { requestId };
+  }
+  if (group === 'agent' && action === 'wait') {
+    const requestId = positional(rest, ['--timeout'])[0];
+    const receipt = world.receipts[requestId];
+    if (!receipt) fail('not_found', `no receipt ${requestId}`);
+    const agent = world.agents.find((candidate) => candidate.orcaSessionId === receipt.agentId);
+    settleIfDue(world, agent);
+    const override = process.env.FAKE_ORCA_WAIT_OUTCOME;
+    const outcome = override ?? (agent.state === 'done' ? 'done' : 'timed_out');
+    process.exitCode = outcome === 'done' ? 0 : outcome === 'timed_out' ? 2 : 1;
+    return { outcome };
+  }
+  if (group === 'agent' && action === 'read') {
+    const id = normalizeSession(positional(rest, ['--limit'])[0]);
+    const limit = Number(flag(args, '--limit') ?? 20);
+    const agent = world.agents.find((candidate) => candidate.orcaSessionId === id);
+    if (!agent) fail('not_found', `no agent ${id}`);
+    settleIfDue(world, agent);
+    return { orcaSessionId: agent.orcaSessionId, entries: agent.entries.slice(-limit), state: agent.state };
+  }
+  if (group === 'terminal' && action === 'send') {
+    const retryRequest = flag(args, '--retry-request');
+    if (retryRequest && world.receipts[retryRequest]) return { handle: flag(args, '--terminal'), submission: { kind: 'submitted' } };
+    const handle = flag(args, '--terminal');
+    const text = flag(args, '--text');
+    const terminal = world.terminals.find((candidate) => candidate.handle === handle);
+    if (!terminal) fail('not_found', `no terminal ${handle}`);
+    if (terminal.status === 'exited') fail('terminal_exited', `terminal ${handle} exited`);
+    const requestId = `req-${randomUUID()}`;
+    world.receipts[requestId] = { terminalHandle: handle, text };
+    terminal.tail.push(`$ ${text}`);
+    const agent = world.agents.find((candidate) => candidate.terminalHandle === handle);
+    if (agent) startTurn(world, agent, text);
+    if (process.env.FAKE_ORCA_LOST_REPLY === 'terminal-send') {
+      return { __lostReply: { message: 'transport failure after accept', flag: `--retry-request ${requestId}` } };
+    }
+    return { handle, submission: { kind: 'submitted' } };
+  }
+  if (group === 'terminal' && action === 'wait') {
+    const handle = flag(args, '--terminal');
+    const terminal = world.terminals.find((candidate) => candidate.handle === handle);
+    if (!terminal) fail('not_found', `no terminal ${handle}`);
+    const agent = world.agents.find((candidate) => candidate.terminalHandle === handle);
+    if (agent) settleIfDue(world, agent);
+    const satisfied = process.env.FAKE_ORCA_IDLE !== 'false' && (!agent || agent.state === 'done');
+    process.exitCode = satisfied ? 0 : 2;
+    return { handle, condition: 'tui-idle', satisfied, status: terminal.status, exitCode: null };
+  }
+  if (group === 'terminal' && action === 'show') {
+    const handle = flag(args, '--terminal');
+    const terminal = world.terminals.find((candidate) => candidate.handle === handle);
+    if (!terminal) fail('not_found', `no terminal ${handle}`);
+    return { terminal: { handle: terminal.handle, status: terminal.status } };
+  }
+  if (group === 'terminal' && action === 'close') {
+    const handle = flag(args, '--terminal');
+    const terminal = world.terminals.find((candidate) => candidate.handle === handle);
+    if (!terminal) fail('not_found', `no terminal ${handle}`);
+    terminal.status = 'exited';
+    const agent = world.agents.find((candidate) => candidate.terminalHandle === handle);
+    if (agent) agent.state = 'done';
+    return { terminal: { handle: terminal.handle, status: 'exited' } };
+  }
+  if (group === 'terminal' && action === 'read') {
+    const handle = flag(args, '--terminal');
+    const terminal = world.terminals.find((candidate) => candidate.handle === handle);
+    if (!terminal) fail('not_found', `no terminal ${handle}`);
+    return { terminal: { handle, status: terminal.status, tail: terminal.tail, nextCursor: null } };
+  }
+  fail('unknown_command', `fake orca does not implement ${args.join(' ')}`);
+}
+
+function createAgent(world, agentName, surface, worktreeId) {
+  const orcaSessionId = randomUUID();
+  const terminalHandle = surface === 'terminal' ? `term_${randomUUID().slice(0, 8)}` : undefined;
+  const agent = {
+    orcaSessionId,
+    kind: surface,
+    agent: agentName,
+    state: 'done',
+    worktreeId,
+    ...(terminalHandle ? { terminalHandle } : {}),
+    entries: [],
+  };
+  world.agents.push(agent);
+  if (terminalHandle) world.terminals.push({ handle: terminalHandle, status: 'running', tail: [] });
+  return agent;
+}
+
+function launchFor(agent, surface) {
+  return {
+    outcome: { kind: surface, handle: surface === 'chat' ? agent.orcaSessionId : agent.terminalHandle },
+    receipt: { detail: 'fake orca launch' },
+  };
+}
+
+function startTurn(world, agent, text) {
+  agent.entries.push({ kind: 'message', role: 'user', text });
+  agent.state = 'working';
+  const delay = Number(process.env.FAKE_ORCA_TURN_DELAY_MS ?? 0);
+  agent.pendingUntil = Date.now() + delay;
+  agent.pendingReply = `Echo: ${text}`;
+  if (delay === 0) settle(world, agent);
+}
+
+function settleIfDue(world, agent) {
+  if (agent && agent.state === 'working' && Date.now() >= (agent.pendingUntil ?? 0)) settle(world, agent);
+}
+
+function settle(world, agent) {
+  agent.entries.push({ kind: 'message', role: 'assistant', text: agent.pendingReply ?? 'done' });
+  agent.state = 'done';
+  delete agent.pendingReply;
+  delete agent.pendingUntil;
+}
+
+function normalizeSession(id) {
+  return id?.replace(/^orca_session_id:/, '');
+}
+
+function matchesWorktree(world, worktreeId, selector) {
+  if (selector.startsWith('path:')) {
+    const row = longestPrefix(world.worktrees, selector.slice(5));
+    return row ? row.id === worktreeId : false;
+  }
+  if (selector.startsWith('id:')) return selector.slice(3) === worktreeId;
+  return selector === worktreeId;
+}
+
+function longestPrefix(rows, target) {
+  let best;
+  for (const row of rows) {
+    if (target === row.path || target.startsWith(`${row.path}/`)) {
+      if (!best || row.path.length > best.path.length) best = row;
+    }
+  }
+  return best;
+}

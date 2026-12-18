@@ -1,0 +1,52 @@
+# Architecture
+
+## Process model
+
+botmux spawns one provider process per botmux session and talks JSONL over stdin and stdout. The provider handles one session per process; a second `sessionId` is refused with `session_conflict` so two sessions can never share one Orca lineage by accident.
+
+```text
+src/index.ts            JSONL loop, command queue, stdout writer
+src/protocol/           wire types, command validation, event builders
+src/orca/cli.ts         spawns `orca ... --json`, parses the envelope, enforces timeouts
+src/orca/adapter.ts     typed repo / worktree / agent / terminal operations
+src/state/store.ts      one atomic JSON file per session
+src/session.ts          lifecycle: start, resume, turn, cancel, detach, reattach, status
+src/errors.ts           structured error codes
+src/config.ts           environment parsing with range checks
+```
+
+Commands are processed in arrival order through a promise queue. A `turn` returns after its `busy` acknowledgement and continues in the background, so `cancel` and `detach` can run while the turn is in flight.
+
+## State mapping
+
+| botmux state | Orca object |
+|---|---|
+| `generation` | increments on `rebuild`; never on `reattach` |
+| `remoteSessionId` | Orca worktree `instanceId`, falling back to the worktree id |
+| `agentThreadId` | Orca session id (`orca_session_id:<uuid>`) |
+| `providerState` | worktree id and path, branch, surface, agent, terminal handle |
+
+`providerState` carries no prompt text and no credentials. The local state file additionally keeps the last turn's id, request id, phase, attempt count and a 32-character content hash so a restart can decide whether a send was accepted.
+
+## Exactly-once rules
+
+- Launch: the state file is written with `status: starting` before Orca is called. If the reply is lost, the error's `--retry-launch` id is persisted and the next attempt replays it. Without an id, a per-session worktree is adopted by its deterministic name before anything new is created.
+- Send: the turn is persisted before the `busy` acknowledgement. A lost `agent send` reply is replayed with the `--retry-request` id from the error. Without that id the provider cannot prove whether the prompt was accepted and fails with `send_failed` instead of sending twice.
+- Wait: `orca agent wait` is idempotent for a request id, so a recovered turn re-waits on the same id and never resends.
+
+## Turn outcomes
+
+| Orca wait outcome | Provider result |
+|---|---|
+| `done` | read transcript, emit `final` |
+| `shared` | `failure turn_shared`, status `ambiguous` |
+| `timed_out` | keep waiting within `ORCA_BRIDGE_MAX_TURN_WAIT_S`, then `failure turn_timeout`, status `ambiguous`, retryable |
+| `unproven` | `failure turn_unproven`, status `ambiguous` |
+| `fenced` | `failure turn_fenced` |
+| `refused` | `failure turn_refused` |
+
+Terminal sessions wait for `tui-idle`, then read the agent transcript. Idle alone is never treated as completion.
+
+## Verified and unverified CLI shapes
+
+Verified against Orca CLI 1.4.313 on the development machine: `repo list`, `worktree list`, `agent list`, `agent show`, `agent read` JSON output, and the `terminal wait` result field `satisfied` (read from the shipped backend). Taken from the CLI's own `agent-context` notes and parsed tolerantly: `launch.outcome.kind` and `handle`, `agent send` request id, `agent wait` outcome names and exit codes. The live smoke script exists to confirm the latter against a real runtime.
