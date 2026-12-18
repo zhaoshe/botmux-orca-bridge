@@ -198,6 +198,7 @@ function dispatch(args, world) {
     const receipt = world.receipts[requestId];
     if (!receipt) fail('not_found', `no receipt ${requestId}`);
     const agent = world.agents.find((candidate) => candidate.orcaSessionId === receipt.agentId);
+    waitWithinBudget(world, agent, Number(flag(args, '--timeout') ?? 60) * 1000);
     settleIfDue(world, agent);
     const override = process.env.FAKE_ORCA_WAIT_OUTCOME;
     const outcome = override ?? (agent.state === 'done' ? 'done' : 'timed_out');
@@ -235,6 +236,7 @@ function dispatch(args, world) {
     const terminal = world.terminals.find((candidate) => candidate.handle === handle);
     if (!terminal) fail('not_found', `no terminal ${handle}`);
     const agent = world.agents.find((candidate) => candidate.terminalHandle === handle);
+    waitWithinBudget(world, agent, Number(flag(args, '--timeout-ms') ?? 0));
     if (agent) settleIfDue(world, agent);
     const satisfied = process.env.FAKE_ORCA_IDLE !== 'false' && (!agent || agent.state === 'done');
     process.exitCode = satisfied ? 0 : 2;
@@ -299,6 +301,14 @@ function startTurn(world, agent, text) {
 
 function settleIfDue(world, agent) {
   if (agent && agent.state === 'working' && Date.now() >= (agent.pendingUntil ?? 0)) settle(world, agent);
+}
+
+// Mirror the real CLI: block for up to the caller's budget while the turn is
+// still running, so a caller that re-waits later can observe completion.
+function waitWithinBudget(world, agent, budgetMs) {
+  if (!agent || agent.state !== 'working') return;
+  const remaining = (agent.pendingUntil ?? 0) - Date.now();
+  if (remaining > 0 && budgetMs > 0) sleepSync(Math.min(remaining, budgetMs));
 }
 
 function settle(world, agent) {

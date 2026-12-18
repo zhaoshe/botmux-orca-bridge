@@ -397,3 +397,56 @@ test('a lost reply without a retry id refuses to resend the same turn', async ()
 function userEntries(h: Harness): unknown[] {
   return (h.world().agents[0]?.entries ?? []).filter((entry) => (entry as { role: string }).role === 'user');
 }
+
+test('a timed-out turn is re-waited on retry, never sent again', async () => {
+  const h = new Harness({ env: { FAKE_ORCA_TURN_DELAY_MS: '2500', ORCA_BRIDGE_MAX_TURN_WAIT_S: '2', ORCA_BRIDGE_WAIT_TIMEOUT_S: '1' } });
+  try {
+    h.send(hello('h1'));
+    await h.next((event) => event.type === 'hello');
+    h.send(start('s1', h.repoDir));
+    await h.next((event) => event.type === 'ready');
+    h.send(turn('t1', 'turn-1', 'slow reply'));
+    await h.next((event) => event.type === 'status' && event.status === 'busy');
+    const timeout = await h.next((event) => event.type === 'failure');
+    if (timeout.type === 'failure') {
+      assert.equal(timeout.code, 'turn_timeout');
+      assert.equal(timeout.retryable, true);
+    }
+    assert.equal(sends(h).length, 1);
+    h.send(turn('t1b', 'turn-1', 'slow reply'));
+    await h.next((event) => event.type === 'status' && event.status === 'busy');
+    const final = await h.next((event) => event.type === 'final');
+    if (final.type === 'final') assert.equal(final.content, 'Echo: slow reply');
+    assert.equal(sends(h).length, 1, 'retry re-waited instead of sending again');
+    assert.equal(userEntries(h).length, 1);
+    assert.ok(h.world().calls.filter((call) => call.args[0] === 'agent' && call.args[1] === 'wait').length >= 3);
+  } finally {
+    await h.close();
+  }
+});
+
+test('a shared wait outcome is re-waited on retry, never sent again', async () => {
+  const h = new Harness({ env: { FAKE_ORCA_WAIT_OUTCOME: 'shared' } });
+  try {
+    h.send(hello('h1'));
+    await h.next((event) => event.type === 'hello');
+    h.send(start('s1', h.repoDir));
+    await h.next((event) => event.type === 'ready');
+    h.send(turn('t1', 'turn-1', 'x'));
+    await h.next((event) => event.type === 'status' && event.status === 'busy');
+    const first = await h.next((event) => event.type === 'failure');
+    if (first.type === 'failure') assert.equal(first.retryable, true);
+    h.send(turn('t1b', 'turn-1', 'x'));
+    await h.next((event) => event.type === 'status' && event.status === 'busy');
+    const second = await h.next((event) => event.type === 'failure' && event.requestId === undefined);
+    if (second.type === 'failure') assert.equal(second.code, 'turn_shared');
+    assert.equal(sends(h).length, 1, 'retry re-waited instead of sending again');
+    assert.equal(userEntries(h).length, 1);
+  } finally {
+    await h.close();
+  }
+});
+
+function sends(h: Harness): Array<{ args: string[] }> {
+  return h.world().calls.filter((call) => call.args[0] === 'agent' && call.args[1] === 'send');
+}

@@ -439,8 +439,13 @@ export class SessionController {
     const pending = state.lastTurn;
     const hash = contentHash(content);
     if (pending && pending.turnId === turnId) {
-      // A retry of the same turn must replay the earlier send, never send again.
-      if (pending.phase !== 'sending' || !pending.retryRequestId) {
+      if (pending.contentHash !== hash) {
+        this.fail({ requestId, turnId, code: 'state_mismatch', message: 'a retried turn must carry the same content', status: 'ambiguous' });
+        return;
+      }
+      // A retry of the same turn either replays the send or re-waits on the
+      // saved request; it never sends again.
+      if (pending.phase === 'sending' && !pending.retryRequestId) {
         this.fail({
           requestId,
           turnId,
@@ -450,8 +455,8 @@ export class SessionController {
         });
         return;
       }
-      if (pending.contentHash !== hash) {
-        this.fail({ requestId, turnId, code: 'state_mismatch', message: 'a retried turn must carry the same content', status: 'ambiguous' });
+      if (pending.phase !== 'sending' && !(pending.phase === 'waiting' && pending.requestId)) {
+        this.fail({ requestId, turnId, code: 'busy', message: 'the previous attempt of this turn has not settled yet', status: 'ambiguous' });
         return;
       }
     } else {
@@ -466,7 +471,8 @@ export class SessionController {
     this.deps.emit(statusEvent(requestId, 'busy', this.toBackendState(state)));
     const active: ActiveTurn = { turnId, cancelled: false, abandoned: false, done: Promise.resolve() };
     this.activeTurn = active;
-    active.done = this.runTurn(active, turnId, undefined, false, content);
+    const rewait = pending && pending.turnId === turnId && pending.phase === 'waiting' ? pending.requestId : undefined;
+    active.done = this.runTurn(active, turnId, rewait, false, rewait ? undefined : content);
   }
 
   private async runTurn(active: ActiveTurn, turnId: string, knownRequestId: string | undefined, recovered: boolean, content?: string): Promise<void> {
@@ -487,20 +493,36 @@ export class SessionController {
     } catch (error) {
       if (active.cancelled || active.abandoned) return;
       const pending = state.lastTurn;
-      if (pending && pending.turnId === turnId && pending.phase === 'sending') {
+      const definitive = error instanceof BridgeError && (error.code === ErrorCodes.turn_fenced || error.code === ErrorCodes.turn_refused);
+      const sendingRetry = pending && pending.turnId === turnId && pending.phase === 'sending';
+      const waitingRetry = pending && pending.turnId === turnId && pending.phase === 'waiting' && pending.requestId && !definitive;
+      if (sendingRetry || waitingRetry) {
         // The prompt may already be accepted. Keep the turn so a retry either
-        // replays it with the retry id or is refused, never sent again.
+        // replays it with the retry id, re-waits on the saved request, or is
+        // refused; it is never sent again.
         state.status = 'ready';
         this.save(state);
-        this.fail({
-          turnId,
-          code: 'send_failed',
-          message: pending.retryRequestId
-            ? 'Orca accepted the send but the reply was lost; retry this turn to replay it with --retry-request'
-            : 'the send outcome is unknown and Orca gave no retry id; send a new message instead of retrying this turn',
-          status: 'ambiguous',
-          retryable: Boolean(pending.retryRequestId),
-        });
+        if (sendingRetry) {
+          this.fail({
+            turnId,
+            code: 'send_failed',
+            message: pending?.retryRequestId
+              ? 'Orca accepted the send but the reply was lost; retry this turn to replay it with --retry-request'
+              : 'the send outcome is unknown and Orca gave no retry id; send a new message instead of retrying this turn',
+            status: 'ambiguous',
+            retryable: Boolean(pending?.retryRequestId),
+          });
+        } else if (error instanceof BridgeError) {
+          this.fail({
+            turnId,
+            code: error.code as keyof typeof ErrorCodes,
+            message: `${error.message}; retry this turn to keep waiting on the saved request instead of sending again`,
+            status: error.failureStatus,
+            retryable: true,
+          });
+        } else {
+          this.failFrom(error, undefined, turnId);
+        }
         return;
       }
       delete state.lastTurn;

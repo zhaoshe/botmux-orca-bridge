@@ -32,7 +32,7 @@ Commands are processed in arrival order through a promise queue. A `turn` return
 
 - Launch: the state file is written with `status: starting` before Orca is called. If the reply is lost, the error's `--retry-launch` id is persisted and the next attempt replays it. Without an id, a per-session worktree is adopted by its deterministic name before anything new is created.
 - Send: the turn is persisted before the `busy` acknowledgement. A lost `agent send` or `terminal send` reply keeps the turn pending; a retry of the same `turnId` replays it with the `--retry-request` id from the error. When the CLI gives no retry id the outcome is unknown, so the retry is refused with `send_failed` and the user must send a new message. Only a structured refusal from Orca, which proves nothing was accepted, discards the turn.
-- Wait: `orca agent wait` is idempotent for a request id, so a recovered turn re-waits on the same id and never resends.
+- Wait: `orca agent wait` is idempotent for a request id. A turn that times out, reads as `shared` or `unproven`, or cannot be read stays pending with its request id, and a retry of the same `turnId` re-waits on that id instead of sending again. Only `fenced` and `refused`, which prove the turn never ran, discard it.
 
 ## Turn outcomes
 
