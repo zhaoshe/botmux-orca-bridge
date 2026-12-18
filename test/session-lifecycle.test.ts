@@ -478,6 +478,22 @@ test('a timed-out terminal turn keeps its prompt request id and re-waits on retr
   }
 });
 
+test('a terminal turn resolves the transcript when agent rows carry no terminal handle', async () => {
+  const h = new Harness({ surface: 'terminal', env: { FAKE_ORCA_NO_TERMINAL_HANDLE: '1' } });
+  try {
+    h.send(hello('h1'));
+    await h.next((event) => event.type === 'hello');
+    h.send(start('s1', h.repoDir));
+    await h.next((event) => event.type === 'ready');
+    h.send(turn('t1', 'turn-1', 'pong please'));
+    await h.next((event) => event.type === 'status' && event.status === 'busy');
+    const final = await h.next((event) => event.type === 'final');
+    if (final.type === 'final') assert.equal(final.content, 'Echo: pong please');
+  } finally {
+    await h.close();
+  }
+});
+
 test('reattach accepts a sleeping terminal and only treats an orphaned one as gone', async () => {
   const h = new Harness({ surface: 'terminal', env: { FAKE_ORCA_SLEEPING: '1' } });
   try {

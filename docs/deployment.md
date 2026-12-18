@@ -26,9 +26,9 @@ The bridge never deletes a worktree. Orca owns that decision; remove test worktr
 
 `npm run smoke` creates a throwaway Git repository under a temporary directory, registers it with Orca, creates a worktree, launches an agent, sends one prompt, reads the reply, exercises cancel when the surface is `terminal`, and removes the worktree it created. It needs a real Orca runtime and consumes agent quota, so it never runs in CI. Pass `ORCA_BRIDGE_SURFACE=terminal` to cover the cancel path.
 
-The terminal path has one precondition: a brand-new worktree makes the agent CLI ask a person to trust the folder, and Orca refuses to answer that prompt on an agent's behalf (`agent_prompt_blocked`). Accept the trust prompt once in Orca for that worktree, then rerun. The chat path has no such prompt.
+The terminal path has one precondition: the agent CLI may show an interactive notice, and Orca refuses to answer it on an agent's behalf (`agent_prompt_blocked`). On the development machine that notice was the Codex CLI update prompt (`0.177.4 → 0.179.0`), not a folder trust prompt; choosing "Skip until next version" once, or setting `check_for_update_on_startup = false` for the run, removes it. The chat path has no such prompt.
 
-Pre-trusting the worktree path in `~/.codex/config.toml` before the agent starts was tried and did not remove the prompt on Orca 1.4.313, so the smoke's `ORCA_SMOKE_TRUST=1` mode is not a substitute for answering it in Orca. The mode adds and removes a temporary `[projects]` entry and restores the file byte for byte, but the terminal turn still needs a person the first time.
+`ORCA_SMOKE_TRUST=1` adds and removes a temporary `[projects]` trust entry and restores the file byte for byte, but it does not remove the update notice. `ORCA_SMOKE_WORKTREE=id:<worktree>` reuses a worktree whose terminal a person has already cleared, so the terminal turn can be rerun without creating a new worktree. A terminal agent reports its session id to Orca only after its first turn, so the bridge polls `agent list` for it before reading the transcript.
 
 The smoke hides its temporary repository when it finishes. Orca keeps the worktree entries of a repository whose folder was deleted, and the public CLI cannot remove those, so stale `smoke-*` entries can be cleared from the Orca sidebar.
 

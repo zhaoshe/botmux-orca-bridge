@@ -83,9 +83,13 @@ try {
       const idle = await adapter.terminalWaitIdle(launched.handle, 90_000);
       const waitRaw = idle.raw && typeof idle.raw === 'object' ? idle.raw : {};
       logger.info('terminal idle', { satisfied: idle.satisfied, blockedReason: waitRaw.wait?.blockedReason ?? null });
-      const agents = await adapter.listAgents(launched.worktreeId);
-      const agent = agents.find((row) => row.terminalHandle === launched.handle);
-      logger.info('terminal agent lookup', { agents: agents.length, matched: Boolean(agent), hasSessionId: Boolean(agent?.orcaSessionId) });
+      let agent;
+      for (let i = 0; i < 10 && !agent?.orcaSessionId; i += 1) {
+        const agents = await adapter.listAgents(launched.worktreeId);
+        agent = agents.find((row) => row.kind === 'terminal' && row.orcaSessionId);
+        if (!agent?.orcaSessionId) await new Promise((resolve) => setTimeout(resolve, 1000));
+      }
+      logger.info('terminal agent lookup', { matched: Boolean(agent), hasSessionId: Boolean(agent?.orcaSessionId) });
       if (agent?.orcaSessionId) {
         const read = await adapter.agentRead(agent.orcaSessionId, 5);
         logger.info('reply', { state: read.state, entries: read.entries.length, text: read.entries.at(-1)?.text?.slice(0, 200) });

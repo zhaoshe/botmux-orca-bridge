@@ -201,7 +201,8 @@ function dispatch(args, world) {
   if (group === 'agent' && action === 'list') {
     const selector = flag(args, '--worktree');
     const agents = selector ? world.agents.filter((agent) => matchesWorktree(world, agent.worktreeId, selector)) : world.agents;
-    return { agents };
+    // Real Orca agent rows carry no terminal handle; mirror that on request.
+    return { agents: agents.map((agent) => (process.env.FAKE_ORCA_NO_TERMINAL_HANDLE === '1' ? { ...agent, terminalHandle: undefined } : agent)) };
   }
   if (group === 'agent' && action === 'show') {
     const id = normalizeSession(positional(rest, [])[0]);

@@ -639,14 +639,22 @@ export class SessionController {
   private async resolveTerminalSessionId(state: SessionState): Promise<string | undefined> {
     if (state.orcaSessionId) return state.orcaSessionId;
     if (!state.worktreeId) return undefined;
-    const agents = await this.deps.adapter.listAgents(state.worktreeId);
-    const match = agents.find((agent) => agent.kind === 'terminal' && (!state.orcaTerminalHandle || agent.terminalHandle === state.orcaTerminalHandle) && agent.orcaSessionId);
-    if (match?.orcaSessionId) {
-      state.orcaSessionId = match.orcaSessionId;
-      this.save(state);
-      return match.orcaSessionId;
+    // A terminal agent only reports its session id to Orca after its turn,
+    // and the agent row carries no terminal handle, so match by kind within
+    // the worktree and poll briefly for the report.
+    const deadline = Date.now() + Math.max(10_000, this.deps.config.pollMs * 10);
+    for (;;) {
+      const agents = await this.deps.adapter.listAgents(state.worktreeId);
+      const match = agents.find((agent) => agent.kind === 'terminal' && agent.orcaSessionId
+        && (!state.orcaTerminalHandle || !agent.terminalHandle || agent.terminalHandle === state.orcaTerminalHandle));
+      if (match?.orcaSessionId) {
+        state.orcaSessionId = match.orcaSessionId;
+        this.save(state);
+        return match.orcaSessionId;
+      }
+      if (Date.now() >= deadline) return undefined;
+      await sleep(this.deps.config.pollMs);
     }
-    return undefined;
   }
 
   private async readReply(sessionId: string): Promise<string> {
