@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { loadConfig } from '../src/config.js';
 import { capabilitiesFor, failureEvent, normalizeBackendState, parseCommandLine } from '../src/protocol/validate.js';
 
 const base = { protocol: 'botmux.remote-runner', version: 1 };
@@ -56,7 +57,44 @@ test('failure events only carry host-safe codes', () => {
 test('cancel is only advertised where a stop can be proven', () => {
   assert.ok(capabilitiesFor('terminal').includes('cancel'));
   assert.ok(!capabilitiesFor('chat').includes('cancel'));
+  assert.ok(!capabilitiesFor('terminal', 'bot-chat').includes('cancel'));
   for (const capability of ['start', 'resume', 'turn', 'detach', 'reattach', 'status']) {
     assert.ok(capabilitiesFor('chat').includes(capability));
+    assert.ok(capabilitiesFor('terminal', 'bot-chat').includes(capability));
   }
+});
+
+test('turn accepts optional trustedCaller and rejects a malformed one', () => {
+  const ok = parseCommandLine(JSON.stringify({
+    ...base,
+    type: 'turn',
+    requestId: 'r4',
+    turnId: 'turn-4',
+    content: 'hello',
+    trustedCaller: { requestUserOpenId: 'ou_test', senderType: 'user' },
+  }));
+  assert.equal(ok.ok, true);
+  if (ok.ok && ok.command.type === 'turn') {
+    assert.equal(ok.command.trustedCaller?.requestUserOpenId, 'ou_test');
+    assert.equal(ok.command.trustedCaller?.senderType, 'user');
+  }
+  const bad = parseCommandLine(JSON.stringify({
+    ...base,
+    type: 'turn',
+    requestId: 'r5',
+    turnId: 'turn-5',
+    content: 'hello',
+    trustedCaller: { senderType: 'robot' },
+  }));
+  assert.equal(bad.ok, false);
+});
+
+test('bot-chat config requires ORCA_BRIDGE_BOT and keeps agent as the default target', () => {
+  const agent = loadConfig({ HOME: '/tmp/bridge-home' });
+  assert.equal(agent.target, 'agent');
+  assert.equal(agent.botName, undefined);
+  assert.throws(() => loadConfig({ HOME: '/tmp/bridge-home', ORCA_BRIDGE_TARGET: 'bot-chat' }), /ORCA_BRIDGE_BOT is required/);
+  const botChat = loadConfig({ HOME: '/tmp/bridge-home', ORCA_BRIDGE_TARGET: 'bot-chat', ORCA_BRIDGE_BOT: 'test-bot' });
+  assert.equal(botChat.target, 'bot-chat');
+  assert.equal(botChat.botName, 'test-bot');
 });

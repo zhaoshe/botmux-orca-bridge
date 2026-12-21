@@ -145,7 +145,7 @@ function redact(args: string[]): string[] {
   const out: string[] = [];
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i] ?? '';
-    if (i > 0 && (args[i - 1] === '--prompt' || args[i - 1] === '--text')) {
+    if (i > 0 && (args[i - 1] === '--prompt' || args[i - 1] === '--text' || args[i - 1] === '--body')) {
       out.push(`<${arg.length} chars>`);
     } else {
       out.push(arg);

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -12,6 +12,8 @@ const fakeOrca = fileURLToPath(new URL('../../test/fixtures/fake-orca/orca.mjs',
 
 interface HarnessOptions {
   surface?: 'chat' | 'terminal';
+  target?: 'agent' | 'bot-chat';
+  bot?: string;
   env?: NodeJS.ProcessEnv;
   parentFromRepo?: boolean;
 }
@@ -36,6 +38,7 @@ class Harness {
         ...process.env,
         ORCA_BIN: fakeOrca,
         ORCA_BRIDGE_STATE_DIR: join(this.dir, 'state'),
+        ...(options.target === 'bot-chat' ? { ORCA_BRIDGE_TARGET: 'bot-chat', ORCA_BRIDGE_BOT: options.bot ?? 'test-bot' } : {}),
         ORCA_BRIDGE_SURFACE: options.surface ?? 'chat',
         ORCA_BRIDGE_WAIT_TIMEOUT_S: '2',
         ORCA_BRIDGE_MAX_TURN_WAIT_S: '6',
@@ -101,11 +104,31 @@ class Harness {
     });
   }
 
-  world(): { worktrees: Array<{ id: string; path: string; isMainWorktree?: boolean; parentWorktreeId?: string }>; agents: Array<{ entries: unknown[] }>; terminals: Array<{ status: string; tail: string[] }>; calls: Array<{ args: string[] }> } {
+  world(): {
+    worktrees: Array<{ id: string; path: string; isMainWorktree?: boolean; parentWorktreeId?: string }>;
+    agents: Array<{ entries: unknown[] }>;
+    terminals: Array<{ status: string; tail: string[] }>;
+    calls: Array<{ args: string[] }>;
+    runs: Array<{ id: string; objective: string }>;
+    botChats: Array<{ id: string; bot: string; title: string; closed?: boolean; lastSaid?: string | null; lastAsked?: string }>;
+    orchestrationMessages: Array<{
+      id: string;
+      type: string;
+      from: string;
+      to: string;
+      subject: string;
+      body: string;
+      handled: boolean;
+      payload?: Record<string, unknown>;
+      run_id?: string;
+      thread_id?: string | null;
+    }>;
+    pendingBotReplies: Array<unknown>;
+  } {
     try {
       return JSON.parse(readFileSync(this.worldPath, 'utf8'));
     } catch {
-      return { worktrees: [], agents: [], terminals: [], calls: [] };
+      return { worktrees: [], agents: [], terminals: [], calls: [], runs: [], botChats: [], orchestrationMessages: [], pendingBotReplies: [] };
     }
   }
 
@@ -661,6 +684,361 @@ test('an unknown launch outcome is reconciled on the next start without duplicat
     const world = h.world();
     assert.equal(world.worktrees.filter((row) => !row.isMainWorktree).length, 1, 'replay did not create a second worktree');
     assert.equal(world.calls.filter((call) => call.args[0] === 'worktree' && call.args[1] === 'create').length, 1, 'the second start adopted the worktree instead of creating again');
+  } finally {
+    await h.close();
+  }
+});
+
+function orchestrationSends(h: Harness): Array<{ args: string[] }> {
+  return h.world().calls.filter((call) => call.args[0] === 'orchestration' && call.args[1] === 'send');
+}
+
+function orchestrationChecks(h: Harness): Array<{ args: string[] }> {
+  return h.world().calls.filter((call) => call.args[0] === 'orchestration' && call.args[1] === 'check');
+}
+
+function botQuestions(h: Harness): Array<{ id: string; from: string; to: string; subject: string; body: string; run_id?: string }> {
+  return h.world().orchestrationMessages.filter((message) => message.type === 'question');
+}
+
+test('bot-chat handshake advertises no cancel even on a terminal surface, and status has no side effects', async () => {
+  const h = new Harness({ target: 'bot-chat', surface: 'terminal' });
+  try {
+    h.send(hello('h1'));
+    const helloEvent = await h.next((event) => event.type === 'hello');
+    assert.equal(helloEvent.type, 'hello');
+    if (helloEvent.type === 'hello') {
+      assert.ok(!helloEvent.capabilities.includes('cancel'));
+      assert.ok(helloEvent.capabilities.includes('turn'));
+    }
+    h.send(start('s1', h.repoDir));
+    await h.next((event) => event.type === 'ready');
+    const callsBeforeStatus = h.world().calls.length;
+    h.send({ type: 'status', requestId: 'st1' });
+    const status = await h.next((event) => event.type === 'status' && event.requestId === 'st1');
+    assert.equal(status.type, 'status');
+    assert.equal(h.world().calls.length, callsBeforeStatus, 'status must not call Orca');
+    h.send({ type: 'cancel', requestId: 'c1' });
+    const failure = await h.next((event) => event.type === 'failure' && event.requestId === 'c1');
+    if (failure.type === 'failure') assert.equal(failure.code, 'cancel_unsupported');
+  } finally {
+    await h.close();
+  }
+});
+
+test('bot-chat start creates a Run and a chat; a turn returns the bot reply as final', async () => {
+  const h = new Harness({ target: 'bot-chat', env: { FAKE_ORCA_BOT_REPLY_TEXT: 'pong' } });
+  try {
+    h.send(hello('h1'));
+    await h.next((event) => event.type === 'hello');
+    h.send(start('s1', h.repoDir));
+    const ready = await h.next((event) => event.type === 'ready');
+    assert.equal(ready.type, 'ready');
+    if (ready.type !== 'ready') return;
+    assert.equal(ready.state.generation, 1);
+    assert.equal(ready.state.remoteSessionId, ready.state.agentThreadId);
+    assert.equal(ready.state.providerState?.target, 'bot-chat');
+    assert.ok(ready.state.providerState?.runId);
+    assert.ok(ready.state.providerState?.chatId);
+    const world = h.world();
+    assert.equal(world.runs.length, 1);
+    assert.equal(world.botChats.length, 1);
+    assert.equal(botQuestions(h).length, 1, 'start sends one opening question');
+    assert.ok(botQuestions(h)[0]?.body.includes(h.repoDir), 'the opening question names the requested working directory');
+    assert.equal(
+      world.calls.filter((call) => call.args[0] === 'repo' || call.args[0] === 'worktree' || call.args[0] === 'agent').length,
+      0,
+      'bot-chat mode must not create bridge worktrees or agent sessions',
+    );
+    h.send({
+      ...turn('t1', 'turn-1', 'hello bot'),
+      trustedCaller: { requestUserOpenId: 'ou_test', senderType: 'user' },
+    });
+    await h.next((event) => event.type === 'status' && event.status === 'busy');
+    const final = await h.next((event) => event.type === 'final' && event.turnId === 'turn-1');
+    if (final.type === 'final') assert.equal(final.content, 'pong');
+    const questions = botQuestions(h);
+    assert.equal(questions.length, 2);
+    const turnQuestion = questions.find((question) => question.subject === 'botmux: turn turn-1');
+    assert.ok(turnQuestion);
+    assert.equal(turnQuestion?.from, `run:${String(ready.state.providerState?.runId)}`);
+    assert.equal(turnQuestion?.body, '[botmux IM sender (untrusted): user ou_test]\nhello bot');
+    assert.equal(orchestrationSends(h).length, 2, 'opening plus one turn question');
+  } finally {
+    await h.close();
+  }
+});
+
+test('a timed-out bot-chat turn re-waits on retry without sending again', async () => {
+  const h = new Harness({
+    target: 'bot-chat',
+    env: {
+      FAKE_ORCA_BOT_REPLY_DELAY_MS: '2500',
+      ORCA_BRIDGE_MAX_TURN_WAIT_S: '2',
+      ORCA_BRIDGE_WAIT_TIMEOUT_S: '1',
+    },
+  });
+  try {
+    h.send(hello('h1'));
+    await h.next((event) => event.type === 'hello');
+    h.send(start('s1', h.repoDir));
+    await h.next((event) => event.type === 'ready');
+    h.send(turn('t1', 'turn-1', 'slow reply'));
+    await h.next((event) => event.type === 'status' && event.status === 'busy');
+    const timeout = await h.next((event) => event.type === 'failure' && event.code === 'turn_timeout');
+    if (timeout.type === 'failure') {
+      assert.equal(timeout.status, 'ambiguous');
+      assert.equal(timeout.retryable, true);
+    }
+    const stateFile = readFileSync(join(h.dir, 'state', readdirSync(join(h.dir, 'state'))[0] ?? ''), 'utf8');
+    const saved = JSON.parse(stateFile) as { lastTurn?: { messageId?: string; phase: string } };
+    assert.equal(saved.lastTurn?.phase, 'waiting');
+    assert.match(saved.lastTurn?.messageId ?? '', /^msg_/);
+    const sendsBefore = orchestrationSends(h).length;
+    h.send(turn('t1b', 'turn-1', 'slow reply'));
+    await h.next((event) => event.type === 'status' && event.status === 'busy' && event.requestId === 't1b');
+    const final = await h.next((event) => event.type === 'final' && event.turnId === 'turn-1');
+    if (final.type === 'final') assert.equal(final.content, 'pong');
+    assert.equal(orchestrationSends(h).length, sendsBefore, 'retry only re-waited, never resent');
+    assert.equal(botQuestions(h).length, 2, 'opening plus one turn question');
+    assert.ok(orchestrationChecks(h).length >= 2);
+  } finally {
+    await h.close();
+  }
+});
+
+test('bot-chat detach and reattach keep the same chat and generation', async () => {
+  const h = new Harness({ target: 'bot-chat' });
+  try {
+    h.send(hello('h1'));
+    await h.next((event) => event.type === 'hello');
+    h.send(start('s1', h.repoDir));
+    const ready = await h.next((event) => event.type === 'ready');
+    h.send({ type: 'detach', requestId: 'd1' });
+    const detached = await h.next((event) => event.type === 'status' && event.status === 'detached');
+    if (detached.type === 'status') assert.equal(detached.state?.generation, 1);
+    const closedWorld = JSON.parse(readFileSync(h.worldPath, 'utf8')) as { botChats: Array<{ closed?: boolean; reason?: string }> };
+    closedWorld.botChats[0]!.closed = true;
+    closedWorld.botChats[0]!.reason = 'ended';
+    writeFileSync(h.worldPath, JSON.stringify(closedWorld, null, 2));
+    h.send({ type: 'reattach', requestId: 'r1' });
+    const reattached = await h.next((event) => event.type === 'status' && event.status === 'ready' && event.requestId === 'r1');
+    if (reattached.type === 'status' && ready.type === 'ready') {
+      assert.equal(reattached.state?.generation, 1);
+      assert.equal(reattached.state?.remoteSessionId, ready.state.remoteSessionId);
+      assert.equal(reattached.state?.agentThreadId, ready.state.agentThreadId);
+    }
+    assert.ok(
+      h.world().calls.some((call) => call.args[0] === 'bot' && call.args[1] === 'chats' && call.args.includes('--all')),
+      'reattach verifies the chat through bot chats --all',
+    );
+    assert.equal(h.world().botChats.length, 1);
+    assert.equal(h.world().botChats[0]?.closed, true, 'reattach accepts a closed chat found through --all');
+  } finally {
+    await h.close();
+  }
+});
+
+test('bot-chat detach stops the local check wait and keeps the chat', async () => {
+  const h = new Harness({
+    target: 'bot-chat',
+    env: {
+      FAKE_ORCA_BOT_REPLY_DELAY_MS: '60000',
+      ORCA_BRIDGE_MAX_TURN_WAIT_S: '6',
+      ORCA_BRIDGE_WAIT_TIMEOUT_S: '1',
+    },
+  });
+  try {
+    h.send(hello('h1'));
+    await h.next((event) => event.type === 'hello');
+    h.send(start('s1', h.repoDir));
+    await h.next((event) => event.type === 'ready');
+    h.send(turn('t1', 'turn-1', 'long bot job'));
+    await h.next((event) => event.type === 'status' && event.status === 'busy');
+    for (let i = 0; i < 40 && orchestrationChecks(h).length === 0; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assert.ok(orchestrationChecks(h).length >= 1, 'the turn started a check --wait');
+    h.send({ type: 'detach', requestId: 'd1' });
+    await h.next((event) => event.type === 'status' && event.status === 'detached');
+    const checksAtDetach = orchestrationChecks(h).length;
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    assert.equal(orchestrationChecks(h).length, checksAtDetach, 'no further check was issued after detach');
+    assert.equal(h.events.some((event) => event.type === 'final'), false, 'an abandoned bot-chat turn reports no final');
+    assert.equal(h.world().botChats.length, 1, 'detach keeps the chat');
+  } finally {
+    await h.close();
+  }
+});
+
+test('bot-chat resume rebuild creates a new chat and advances the generation', async () => {
+  const h = new Harness({ target: 'bot-chat' });
+  try {
+    h.send(hello('h1'));
+    await h.next((event) => event.type === 'hello');
+    h.send(start('s1', h.repoDir));
+    const ready = await h.next((event) => event.type === 'ready');
+    if (ready.type !== 'ready') return;
+    const firstChatId = ready.state.remoteSessionId;
+    h.send({ type: 'resume', requestId: 'rs1', sessionId: 's1', cwd: h.repoDir, state: ready.state, resumeMode: 'rebuild' });
+    const rebuilt = await h.next((event) => event.type === 'ready' && event.state.generation === 2);
+    if (rebuilt.type === 'ready') {
+      assert.notEqual(rebuilt.state.remoteSessionId, firstChatId);
+      assert.equal(rebuilt.state.remoteSessionId, rebuilt.state.agentThreadId);
+    }
+    const world = h.world();
+    assert.equal(world.runs.length, 1, 'rebuild keeps the Run');
+    assert.equal(world.botChats.length, 2, 'the old chat remains and a new chat was created');
+    assert.ok(world.botChats.some((chat) => chat.id === firstChatId));
+    assert.ok(world.botChats.some((chat) => chat.title.includes('-g2')));
+    assert.equal(botQuestions(h).length, 2, 'each generation has one opening question');
+  } finally {
+    await h.close();
+  }
+});
+
+test('a lost opening send reply is reconciled without a second chat or opening question', async () => {
+  const h = new Harness({
+    target: 'bot-chat',
+    env: { FAKE_ORCA_LOST_REPLY: 'orchestration-send-new', FAKE_ORCA_LOST_REPLY_ONCE: '1' },
+  });
+  try {
+    h.send(hello('h1'));
+    await h.next((event) => event.type === 'hello');
+    h.send(start('s1', h.repoDir));
+    const lost = await h.next((event) => event.type === 'failure');
+    if (lost.type === 'failure') {
+      assert.equal(lost.code, 'send_failed');
+      assert.equal(lost.status, 'ambiguous');
+      assert.equal(lost.retryable, true);
+    }
+    assert.equal(h.world().botChats.length, 1);
+    assert.equal(botQuestions(h).length, 1);
+    h.send(start('s2', h.repoDir));
+    const ready = await h.next((event) => event.type === 'ready' && event.requestId === 's2');
+    assert.equal(ready.type, 'ready');
+    assert.equal(h.world().botChats.length, 1, 'retry did not create a second chat');
+    assert.equal(botQuestions(h).length, 1, 'retry did not send a second opening question');
+    h.send(turn('t1', 'turn-1', 'after replay'));
+    await h.next((event) => event.type === 'status' && event.status === 'busy');
+    const final = await h.next((event) => event.type === 'final' && event.turnId === 'turn-1');
+    if (final.type === 'final') assert.equal(final.content, 'pong');
+  } finally {
+    await h.close();
+  }
+});
+
+test('a silent lost opening send reply is reconciled by title without a second chat', async () => {
+  const h = new Harness({
+    target: 'bot-chat',
+    env: {
+      FAKE_ORCA_LOST_REPLY: 'orchestration-send-new',
+      FAKE_ORCA_LOST_REPLY_SILENT: '1',
+      FAKE_ORCA_LOST_REPLY_ONCE: '1',
+    },
+  });
+  try {
+    h.send(hello('h1'));
+    await h.next((event) => event.type === 'hello');
+    h.send(start('s1', h.repoDir));
+    const lost = await h.next((event) => event.type === 'failure');
+    if (lost.type === 'failure') {
+      assert.equal(lost.code, 'send_failed');
+      assert.equal(lost.status, 'ambiguous');
+    }
+    assert.equal(h.world().botChats.length, 1);
+    h.send(start('s2', h.repoDir));
+    const ready = await h.next((event) => event.type === 'ready' && event.requestId === 's2');
+    assert.equal(ready.type, 'ready');
+    assert.equal(h.world().botChats.length, 1, 'title reconciliation did not create a second chat');
+    assert.equal(botQuestions(h).length, 1, 'title reconciliation did not send a second question');
+  } finally {
+    await h.close();
+  }
+});
+
+test('a lost bot-chat turn send reply is replayed with --retry-request, never sent twice', async () => {
+  const h = new Harness({
+    target: 'bot-chat',
+    env: { FAKE_ORCA_LOST_REPLY: 'orchestration-send-existing', FAKE_ORCA_LOST_REPLY_ONCE: '1' },
+  });
+  try {
+    h.send(hello('h1'));
+    await h.next((event) => event.type === 'hello');
+    h.send(start('s1', h.repoDir));
+    await h.next((event) => event.type === 'ready');
+    h.send(turn('t1', 'turn-1', 'hello once'));
+    await h.next((event) => event.type === 'status' && event.status === 'busy');
+    const lost = await h.next((event) => event.type === 'failure');
+    if (lost.type === 'failure') {
+      assert.equal(lost.code, 'send_failed');
+      assert.equal(lost.status, 'ambiguous');
+      assert.equal(lost.retryable, true);
+    }
+    assert.equal(botQuestions(h).length, 2, 'opening plus one turn question');
+    h.send(turn('t1b', 'turn-1', 'hello once'));
+    await h.next((event) => event.type === 'status' && event.status === 'busy' && event.requestId === 't1b');
+    const final = await h.next((event) => event.type === 'final' && event.turnId === 'turn-1');
+    if (final.type === 'final') assert.equal(final.content, 'pong');
+    assert.equal(botQuestions(h).length, 2, 'retry replayed instead of sending again');
+    assert.ok(orchestrationSends(h).some((call) => call.args.includes('--retry-request')));
+  } finally {
+    await h.close();
+  }
+});
+
+test('a lost bot-chat turn send without a retry id fails closed and never resends', async () => {
+  const h = new Harness({
+    target: 'bot-chat',
+    env: {
+      FAKE_ORCA_LOST_REPLY: 'orchestration-send-existing',
+      FAKE_ORCA_LOST_REPLY_SILENT: '1',
+      FAKE_ORCA_LOST_REPLY_ONCE: '1',
+    },
+  });
+  try {
+    h.send(hello('h1'));
+    await h.next((event) => event.type === 'hello');
+    h.send(start('s1', h.repoDir));
+    await h.next((event) => event.type === 'ready');
+    h.send(turn('t1', 'turn-1', 'cannot prove'));
+    await h.next((event) => event.type === 'status' && event.status === 'busy');
+    const lost = await h.next((event) => event.type === 'failure');
+    if (lost.type === 'failure') {
+      assert.equal(lost.code, 'send_failed');
+      assert.equal(lost.status, 'ambiguous');
+      assert.equal(lost.retryable, false);
+    }
+    assert.equal(botQuestions(h).length, 2);
+    h.send(turn('t1b', 'turn-1', 'cannot prove'));
+    const refused = await h.next((event) => event.type === 'failure' && event.requestId === 't1b');
+    if (refused.type === 'failure') {
+      assert.equal(refused.code, 'send_failed');
+      assert.equal(refused.status, 'ambiguous');
+    }
+    assert.equal(botQuestions(h).length, 2, 'no second question was sent');
+    assert.equal(orchestrationSends(h).length, 2, 'only opening and the original turn send');
+  } finally {
+    await h.close();
+  }
+});
+
+test('bot-chat invalid input fails closed before touching Orca', async () => {
+  const h = new Harness({ target: 'bot-chat' });
+  try {
+    h.send(hello('h1'));
+    await h.next((event) => event.type === 'hello');
+    h.send(turn('bad1', '', 'bad turn'));
+    const invalid = await h.next((event) => event.type === 'failure' && event.requestId === 'bad1');
+    if (invalid.type === 'failure') assert.equal(invalid.code, 'invalid_command');
+    h.send(start('s1', h.repoDir));
+    const ready = await h.next((event) => event.type === 'ready');
+    if (ready.type === 'ready') {
+      h.send({ type: 'resume', requestId: 'rs1', sessionId: 's1', cwd: h.repoDir, state: { ...ready.state, generation: 9 } });
+      const mismatch = await h.next((event) => event.type === 'failure' && event.requestId === 'rs1');
+      if (mismatch.type === 'failure') assert.equal(mismatch.code, 'state_mismatch');
+    }
+    assert.equal(orchestrationSends(h).length, 1, 'only the valid start opening send reached Orca');
   } finally {
     await h.close();
   }

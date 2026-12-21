@@ -15,6 +15,7 @@ import {
   type ProgressEvent,
   type ReadyEvent,
   type StatusEvent,
+  type TrustedCaller,
   type JsonObject,
   type JsonValue,
 } from './types.js';
@@ -93,6 +94,36 @@ function stringArray(value: unknown): string[] | undefined {
     out.push(item);
   }
   return out;
+}
+
+function optionalStringField(raw: Record<string, unknown>, key: string): string | undefined | null {
+  if (raw[key] === undefined) return undefined;
+  return nonEmptyString(raw[key], 256) ?? null;
+}
+
+function parseTrustedCaller(value: unknown): TrustedCaller | undefined {
+  if (!isRecord(value)) return undefined;
+  const requestUserOpenId = optionalStringField(value, 'requestUserOpenId');
+  const requestUserUnionId = optionalStringField(value, 'requestUserUnionId');
+  if (requestUserOpenId === null || requestUserUnionId === null) return undefined;
+  let senderType: TrustedCaller['senderType'];
+  if (value.senderType !== undefined) {
+    if (value.senderType !== 'user' && value.senderType !== 'bot') return undefined;
+    senderType = value.senderType;
+  }
+  let botOwner: TrustedCaller['botOwner'];
+  if (value.botOwner !== undefined) {
+    if (!isRecord(value.botOwner)) return undefined;
+    const openId = optionalStringField(value.botOwner, 'openId');
+    if (openId === null) return undefined;
+    botOwner = { ...(openId !== undefined ? { openId } : {}) };
+  }
+  return {
+    ...(requestUserOpenId !== undefined ? { requestUserOpenId } : {}),
+    ...(requestUserUnionId !== undefined ? { requestUserUnionId } : {}),
+    ...(senderType !== undefined ? { senderType } : {}),
+    ...(botOwner !== undefined ? { botOwner } : {}),
+  };
 }
 
 export function parseCommandLine(line: string): ParseResult {
@@ -201,6 +232,10 @@ export function parseCommandLine(line: string): ParseResult {
       if (!turnId || !ID_RE.test(turnId) || typeof raw.content !== 'string') {
         return { ok: false, code: 'invalid_command', message: 'turn needs turnId and content', requestId: head.requestId };
       }
+      const trustedCaller = raw.trustedCaller === undefined ? undefined : parseTrustedCaller(raw.trustedCaller);
+      if (raw.trustedCaller !== undefined && !trustedCaller) {
+        return { ok: false, code: 'invalid_command', message: 'turn trustedCaller is invalid', requestId: head.requestId };
+      }
       return {
         ok: true,
         command: {
@@ -211,6 +246,7 @@ export function parseCommandLine(line: string): ParseResult {
           turnId,
           content: raw.content,
           ...(Number.isSafeInteger(raw.dispatchAttempt) ? { dispatchAttempt: Number(raw.dispatchAttempt) } : {}),
+          ...(trustedCaller ? { trustedCaller } : {}),
         },
       };
     }
@@ -303,8 +339,9 @@ export function failureEvent(input: {
   };
 }
 
-export function capabilitiesFor(surface: 'chat' | 'terminal'): string[] {
+export function capabilitiesFor(surface: 'chat' | 'terminal', target: 'agent' | 'bot-chat' = 'agent'): string[] {
   // Orca's public CLI can only prove a stop for a terminal process, so cancel
   // is advertised only where it can be honoured.
+  if (target === 'bot-chat') return BASE_CAPABILITIES.filter((capability) => capability !== 'cancel');
   return BASE_CAPABILITIES.filter((capability) => capability !== 'cancel' || surface === 'terminal');
 }

@@ -44,6 +44,56 @@ export interface SendReceipt {
   raw: unknown;
 }
 
+export interface RunCreateResult {
+  runId: string;
+  raw: unknown;
+}
+
+export interface OrchestrationSendReceipt {
+  messageId: string;
+  raw: unknown;
+}
+
+export interface OrchestrationMail {
+  id: string;
+  type?: string;
+  from?: string;
+  to?: string;
+  subject?: string;
+  body?: string;
+  handled?: boolean;
+  payload?: Record<string, unknown>;
+  threadId?: string;
+  raw: Record<string, unknown>;
+}
+
+export interface OrchestrationCheckResult {
+  messages: OrchestrationMail[];
+  timedOut: boolean;
+  raw: unknown;
+}
+
+export interface BotChatRow {
+  id: string;
+  title?: string;
+  lastActivityAt?: number;
+  lastAsked?: string;
+  lastSaid?: string | null;
+  home?: boolean;
+  homeOf?: string;
+  self?: boolean;
+  closed?: boolean;
+  reason?: string;
+  raw: Record<string, unknown>;
+}
+
+export interface BotChatOpenResult {
+  chatId?: string;
+  title?: string;
+  focused?: boolean;
+  raw: unknown;
+}
+
 export interface WaitResult {
   outcome: WaitOutcome;
   raw: unknown;
@@ -102,6 +152,114 @@ function pickString(record: Record<string, unknown>, keys: string[]): string | u
   return undefined;
 }
 
+function pickBoolean(record: Record<string, unknown>, keys: string[]): boolean | undefined {
+  for (const key of keys) {
+    const value = record[key];
+    if (typeof value === 'boolean') return value;
+  }
+  return undefined;
+}
+
+function pickNumber(record: Record<string, unknown>, keys: string[]): number | undefined {
+  for (const key of keys) {
+    const value = record[key];
+    if (typeof value === 'number' && Number.isFinite(value)) return value;
+  }
+  return undefined;
+}
+
+/** Strip the address prefixes Orca accepts around a chat id. */
+export function normalizeChatId(value: string): string {
+  return value.replace(/^chat:/, '').replace(/^orca_session_id:/, '');
+}
+
+/** Strip the run: address prefix; `--run` takes the bare id. */
+export function normalizeRunId(value: string): string {
+  return value.replace(/^run:/, '');
+}
+
+function parsePayload(value: unknown): Record<string, unknown> | undefined {
+  if (isRecord(value)) return value;
+  if (typeof value !== 'string' || value.length === 0) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(value);
+    return isRecord(parsed) ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function parseMail(raw: unknown): OrchestrationMail | undefined {
+  if (!isRecord(raw)) return undefined;
+  const id = pickString(raw, ['id', 'messageId']);
+  if (!id) return undefined;
+  const from = pickString(raw, ['from', 'from_handle', 'fromHandle']);
+  const to = pickString(raw, ['to', 'to_handle', 'toHandle']);
+  const type = pickString(raw, ['type']);
+  const subject = pickString(raw, ['subject']);
+  const body = typeof raw.body === 'string' ? raw.body : undefined;
+  const threadId = pickString(raw, ['thread_id', 'threadId']);
+  const payload = parsePayload(raw.payload);
+  let handled: boolean | undefined;
+  if (typeof raw.handled === 'boolean') handled = raw.handled;
+  else if (typeof raw.read === 'number') handled = raw.read === 1;
+  return {
+    id,
+    ...(type ? { type } : {}),
+    ...(from ? { from } : {}),
+    ...(to ? { to } : {}),
+    ...(subject ? { subject } : {}),
+    ...(body !== undefined ? { body } : {}),
+    ...(handled !== undefined ? { handled } : {}),
+    ...(payload ? { payload } : {}),
+    ...(threadId ? { threadId } : {}),
+    raw,
+  };
+}
+
+function parseMailArray(value: unknown): OrchestrationMail[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((raw) => {
+    const mail = parseMail(raw);
+    return mail ? [mail] : [];
+  });
+}
+
+function expectOkValue(result: OrcaJsonResult, code: (typeof ErrorCodes)[keyof typeof ErrorCodes], what: string): unknown {
+  if (result.ok && result.result !== undefined) return result.result;
+  throw new BridgeError(code, `${what} failed: ${result.errorText || `exit ${result.exitCode}`}`, {
+    status: result.transportFailure ? 'ambiguous' : 'failed',
+  });
+}
+
+/**
+ * Mutating orchestration calls have their own recovery id. Keep the CLI's
+ * retry id in the error text so the session can persist and replay it; a
+ * structured refusal stays definitive, while a missing envelope is ambiguous.
+ */
+function expectMutationOk(result: OrcaJsonResult, code: (typeof ErrorCodes)[keyof typeof ErrorCodes], what: string): Record<string, unknown> {
+  if (result.ok && isRecord(result.result)) return result.result;
+  if (result.ok) {
+    throw new BridgeError(code, `${what} returned no JSON object`, { status: 'ambiguous' });
+  }
+  const data = result.errorData;
+  const retryId = (data ? pickString(data, ['orchestrationRequestId', 'retryRequestId', 'requestId']) : undefined)
+    ?? /--retry-request\s+([A-Za-z0-9][A-Za-z0-9._:-]{0,127})/.exec(result.errorText)?.[1]
+    ?? /Orchestration mutation request ID:\s*([A-Za-z0-9][A-Za-z0-9._:-]{0,127})/.exec(result.errorText)?.[1];
+  const definitive = data?.effectsApplied === false || data?.requestSent === false;
+  const ambiguous = !definitive && (
+    result.transportFailure
+    || data?.retrySafe === true
+    || /operation_unknown|outcome_unknown|runtime_unavailable|runtime_timeout|timed out after|transport failure/i.test(result.errorText)
+  );
+  const base = `${what} failed: ${result.errorText || `exit ${result.exitCode}`}`;
+  const message = retryId && ambiguous ? `${base}; re-issue with --retry-request ${retryId}` : base;
+  throw new BridgeError(code, message, {
+    status: ambiguous ? 'ambiguous' : 'failed',
+    retryable: ambiguous && Boolean(retryId),
+  });
+}
+
 function expectOk(result: OrcaJsonResult, code: (typeof ErrorCodes)[keyof typeof ErrorCodes], what: string): Record<string, unknown> {
   if (!result.ok || !isRecord(result.result)) {
     const unknown = result.errorData?.launchOutcome === 'unknown' || /agent_session_operation_unknown/.test(result.errorText);
@@ -118,6 +276,163 @@ function expectOk(result: OrcaJsonResult, code: (typeof ErrorCodes)[keyof typeof
 /** Thin, typed wrapper over the public Orca CLI. No Orca internals are used. */
 export class OrcaAdapter {
   constructor(private readonly cli: OrcaCli, private readonly options: AdapterOptions) {}
+
+  // ------------------------------------------------------- bot-chat / Run
+
+  async runCreate(objective: string, retryRequest?: string): Promise<RunCreateResult> {
+    const args = [
+      'orchestration', 'run-create',
+      '--objective', objective,
+      ...(retryRequest ? ['--retry-request', retryRequest] : []),
+    ];
+    const result = await this.cli.run(args);
+    const body = expectMutationOk(result, ErrorCodes.reconcile_failed, 'orchestration run-create');
+    const run = isRecord(body.run) ? body.run : body;
+    const rawRunId = pickString(run, ['runId', 'id']);
+    if (!rawRunId) {
+      throw new BridgeError(ErrorCodes.reconcile_failed, 'orchestration run-create returned no runId', { status: 'ambiguous' });
+    }
+    return { runId: normalizeRunId(rawRunId), raw: body };
+  }
+
+  /**
+   * Send a question to a bot chat. Replies are addressed to the sender, so a
+   * bridge process sends as its Run (`--from run:<id>`); otherwise the reply
+   * lands on the terminal mailbox and `check --run` cannot see it.
+   */
+  async orchestrationSend(input: {
+    bot: string;
+    chat: string | 'new';
+    subject: string;
+    body: string;
+    run: string;
+    retryRequest?: string;
+    from?: string;
+  }): Promise<OrchestrationSendReceipt> {
+    const runId = normalizeRunId(input.run);
+    const from = input.from ?? `run:${runId}`;
+    const args = [
+      'orchestration', 'send',
+      '--to', `bot:${input.bot}`,
+      '--chat', input.chat,
+      '--type', 'question',
+      '--subject', input.subject,
+      '--body', input.body,
+      '--run', runId,
+      '--from', from,
+      ...(input.retryRequest ? ['--retry-request', input.retryRequest] : []),
+    ];
+    const result = await this.cli.run(args);
+    const body = expectMutationOk(result, ErrorCodes.send_failed, 'orchestration send');
+    const message = isRecord(body.message) ? body.message : undefined;
+    const receipt = isRecord(body.receipt) ? body.receipt : undefined;
+    const messageId = pickString(body, ['messageId', 'id'])
+      ?? (message ? pickString(message, ['id', 'messageId']) : undefined)
+      ?? (receipt ? pickString(receipt, ['messageId']) : undefined);
+    if (!messageId) {
+      throw new BridgeError(ErrorCodes.send_failed, 'orchestration send returned no messageId', { status: 'ambiguous' });
+    }
+    return { messageId, raw: body };
+  }
+
+  async orchestrationCheck(run: string, wait: boolean, timeoutMs: number, signal?: AbortSignal): Promise<OrchestrationCheckResult> {
+    const runId = normalizeRunId(run);
+    const args = [
+      'orchestration', 'check',
+      '--run', runId,
+      ...(wait ? ['--wait', '--timeout-ms', String(timeoutMs)] : []),
+    ];
+    const result = await this.cli.run(args, {
+      ...(wait ? { timeoutMs: timeoutMs + 30_000 } : {}),
+      ...(signal ? { signal } : {}),
+    });
+    if (result.ok) {
+      const body = isRecord(result.result) ? result.result : {};
+      return {
+        messages: parseMailArray(body.messages),
+        timedOut: body.timedOut === true || body.timed_out === true,
+        raw: result.result,
+      };
+    }
+    if (result.exitCode === 2 || /timed[_ -]?out/i.test(result.errorText)) {
+      return { messages: [], timedOut: true, raw: result.result };
+    }
+    if (/consumer_fenced/i.test(result.errorText)) {
+      throw new BridgeError(ErrorCodes.turn_fenced, `orchestration check lost the Run consumer: ${result.errorText}`);
+    }
+    const code = /run_not_found|dispatch_inactive/i.test(result.errorText) ? ErrorCodes.remote_gone : ErrorCodes.read_failed;
+    throw new BridgeError(code, `orchestration check failed: ${result.errorText || `exit ${result.exitCode}`}`, {
+      status: result.transportFailure ? 'ambiguous' : 'failed',
+    });
+  }
+
+  async orchestrationInbox(run: string, limit?: number): Promise<OrchestrationMail[]> {
+    const args = [
+      'orchestration', 'inbox',
+      '--run', normalizeRunId(run),
+      ...(limit ? ['--limit', String(limit)] : []),
+    ];
+    const result = await this.cli.run(args);
+    const body = expectOkValue(result, ErrorCodes.reconcile_failed, 'orchestration inbox');
+    if (isRecord(body)) return parseMailArray(body.messages);
+    return [];
+  }
+
+  async botChats(bot: string, all = false): Promise<BotChatRow[]> {
+    const args = ['bot', 'chats', '--bot', bot, ...(all ? ['--all'] : [])];
+    const result = await this.cli.run(args);
+    const body = expectOkValue(result, ErrorCodes.reconcile_failed, 'bot chats');
+    const rows = Array.isArray(body)
+      ? body
+      : isRecord(body) && Array.isArray(body.chats)
+        ? body.chats
+        : isRecord(body) && Array.isArray(body.botChats)
+          ? body.botChats
+          : [];
+    return rows.flatMap((raw) => {
+      if (!isRecord(raw)) return [];
+      const id = pickString(raw, ['id', 'chatId']);
+      if (!id) return [];
+      const title = pickString(raw, ['title']);
+      const lastActivityAt = pickNumber(raw, ['lastActivityAt', 'last_activity_at']);
+      const lastAsked = pickString(raw, ['lastAsked', 'last_asked']);
+      const lastSaid = typeof raw.lastSaid === 'string' ? raw.lastSaid : raw.lastSaid === null ? null : undefined;
+      const home = pickBoolean(raw, ['home']);
+      const homeOf = pickString(raw, ['homeOf', 'home_of']);
+      const self = pickBoolean(raw, ['self']);
+      const closed = pickBoolean(raw, ['closed']);
+      const reason = pickString(raw, ['reason']);
+      return [{
+        id,
+        ...(title ? { title } : {}),
+        ...(lastActivityAt !== undefined ? { lastActivityAt } : {}),
+        ...(lastAsked ? { lastAsked } : {}),
+        ...(lastSaid !== undefined ? { lastSaid } : {}),
+        ...(home !== undefined ? { home } : {}),
+        ...(homeOf ? { homeOf } : {}),
+        ...(self !== undefined ? { self } : {}),
+        ...(closed !== undefined ? { closed } : {}),
+        ...(reason ? { reason } : {}),
+        raw,
+      }];
+    });
+  }
+
+  async botChatOpen(bot: string, chatId: string): Promise<BotChatOpenResult> {
+    const result = await this.cli.run(['bot', 'chats', 'open', chatId, '--bot', bot]);
+    const body = expectOkValue(result, ErrorCodes.reconcile_failed, 'bot chats open');
+    const record = isRecord(body) ? body : {};
+    const chat = isRecord(record.chat) ? record.chat : undefined;
+    const returnedChatId = pickString(record, ['chatId', 'id']) ?? (chat ? pickString(chat, ['id', 'chatId']) : undefined);
+    const title = pickString(record, ['title']) ?? (chat ? pickString(chat, ['title']) : undefined);
+    const focused = pickBoolean(record, ['focused']);
+    return {
+      ...(returnedChatId ? { chatId: normalizeChatId(returnedChatId) } : {}),
+      ...(title ? { title } : {}),
+      ...(focused !== undefined ? { focused } : {}),
+      raw: body,
+    };
+  }
 
   async listRepos(): Promise<RepoRow[]> {
     const result = expectOk(await this.cli.run(['repo', 'list']), ErrorCodes.repo_resolve_failed, 'repo list');

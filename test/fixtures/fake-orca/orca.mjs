@@ -3,7 +3,7 @@
 // State lives in one JSON file so separate invocations share a world and every
 // call is recorded for exactly-once assertions.
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 
 const worldPath = process.env.FAKE_ORCA_WORLD;
 if (!worldPath) {
@@ -14,17 +14,60 @@ const args = process.argv.slice(2).filter((arg) => arg !== '--json');
 // The provider may run a turn and a cancel at the same time, so every
 // invocation takes an exclusive lock around its read-modify-write.
 const lockDir = `${worldPath}.lock`;
-const lockDeadline = Date.now() + 10_000;
-for (;;) {
-  try {
-    mkdirSync(lockDir);
-    break;
-  } catch (error) {
-    if (error.code !== 'EEXIST' || Date.now() > lockDeadline) throw error;
-    sleepSync(5);
+let lockHeld = false;
+function acquireLock() {
+  const deadline = Date.now() + 10_000;
+  for (;;) {
+    try {
+      mkdirSync(lockDir);
+      writeFileSync(`${lockDir}/pid`, String(process.pid));
+      lockHeld = true;
+      return;
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+      let stale = false;
+      try {
+        const pid = Number(readFileSync(`${lockDir}/pid`, 'utf8'));
+        if (Number.isInteger(pid) && pid > 0) {
+          try {
+            process.kill(pid, 0);
+          } catch (killError) {
+            if (killError.code === 'ESRCH') stale = true;
+          }
+        } else {
+          stale = Date.now() - statSync(lockDir).mtimeMs > 10_000;
+        }
+      } catch {
+        try {
+          stale = Date.now() - statSync(lockDir).mtimeMs > 10_000;
+        } catch {
+          stale = true;
+        }
+      }
+      if (stale) {
+        rmSync(lockDir, { recursive: true, force: true });
+        continue;
+      }
+      if (Date.now() > deadline) throw error;
+      sleepSync(5);
+    }
   }
 }
-process.on('exit', () => rmSync(lockDir, { recursive: true, force: true }));
+
+function releaseLock() {
+  if (!lockHeld) return;
+  rmSync(lockDir, { recursive: true, force: true });
+  lockHeld = false;
+}
+
+function refreshWorld(world) {
+  const fresh = loadWorld();
+  for (const key of Object.keys(world)) delete world[key];
+  Object.assign(world, fresh);
+}
+
+acquireLock();
+process.on('exit', releaseLock);
 
 const world = loadWorld();
 world.calls.push({ args });
@@ -53,10 +96,25 @@ try {
 }
 
 function loadWorld() {
+  const empty = {
+    repos: [],
+    worktrees: [],
+    agents: [],
+    terminals: [],
+    operations: {},
+    receipts: {},
+    calls: [],
+    runs: [],
+    botChats: [],
+    orchestrationMessages: [],
+    pendingBotReplies: [],
+    orchestrationRetries: {},
+    lostReplyConsumed: {},
+  };
   try {
-    return JSON.parse(readFileSync(worldPath, 'utf8'));
+    return { ...empty, ...JSON.parse(readFileSync(worldPath, 'utf8')) };
   } catch {
-    return { repos: [], worktrees: [], agents: [], terminals: [], operations: {}, receipts: {}, calls: [] };
+    return empty;
   }
 }
 
@@ -78,6 +136,89 @@ function lostReply(message, flag) {
   return { __lostReply: { message, flag } };
 }
 
+function normalizeChatId(value) {
+  return value.replace(/^chat:/, '').replace(/^orca_session_id:/, '');
+}
+
+function normalizeRunId(value) {
+  return value.replace(/^run:/, '');
+}
+
+function materializeBotReplies(world) {
+  const now = Date.now();
+  const pending = Array.isArray(world.pendingBotReplies) ? world.pendingBotReplies : [];
+  const remaining = [];
+  for (const entry of pending) {
+    if (!entry || typeof entry !== 'object') continue;
+    if (entry.deliverAt > now) {
+      remaining.push(entry);
+      continue;
+    }
+    world.orchestrationMessages.push(entry.message);
+    const chat = world.botChats.find((candidate) => candidate.id === entry.chatId);
+    if (chat) {
+      chat.lastSaid = entry.message.body;
+      chat.lastActivityAt = now;
+    }
+  }
+  world.pendingBotReplies = remaining;
+}
+
+function shouldLoseReply(world, kinds) {
+  const configured = process.env.FAKE_ORCA_LOST_REPLY;
+  if (!configured || !kinds.includes(configured)) return false;
+  if (process.env.FAKE_ORCA_LOST_REPLY_ONCE === '1') {
+    if (world.lostReplyConsumed?.[configured]) return false;
+    world.lostReplyConsumed = { ...(world.lostReplyConsumed ?? {}), [configured]: true };
+  }
+  return true;
+}
+
+function publicCheckMail(message) {
+  return {
+    id: message.id,
+    type: message.type,
+    from: message.from,
+    subject: message.subject,
+    body: message.body,
+    payload: message.payload,
+  };
+}
+
+function publicInboxMail(message, full) {
+  if (!full) {
+    const { botAnswer, ...payload } = message.payload ?? {};
+    return {
+      id: message.id,
+      type: message.type,
+      from: message.from,
+      to: message.to,
+      subject: message.subject,
+      handled: message.handled === true,
+      body: message.body,
+      payload,
+    };
+  }
+  return {
+    id: message.id,
+    run_id: message.run_id,
+    delivery_contract: 'current_delivery',
+    from_handle: message.from,
+    to_handle: message.to,
+    subject: message.subject,
+    body: message.body,
+    type: message.type,
+    priority: 'normal',
+    thread_id: message.thread_id ?? null,
+    payload: JSON.stringify(message.payload ?? {}),
+    read: message.handled === true ? 1 : 0,
+    sequence: message.sequence ?? 0,
+    created_at: message.created_at,
+    delivered_at: null,
+    sender_pane_key: null,
+  };
+}
+
 function flag(args, name) {
   const index = args.indexOf(name);
   return index === -1 ? undefined : args[index + 1];
@@ -93,6 +234,190 @@ function positional(args, flags) {
 
 function dispatch(args, world) {
   const [group, action, ...rest] = args;
+  materializeBotReplies(world);
+  if (group === 'orchestration' && action === 'run-create') {
+    const retryRequest = flag(args, '--retry-request');
+    if (retryRequest) {
+      const replay = world.orchestrationRetries[retryRequest];
+      if (!replay) fail('request_not_found', `no orchestration request ${retryRequest}`);
+      return replay;
+    }
+    const objective = flag(args, '--objective');
+    if (!objective) fail('invalid_argument', 'missing --objective');
+    const runId = `run_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    const result = { runId, objective };
+    world.runs.push({ id: runId, objective });
+    const requestId = `runreq-${randomUUID()}`;
+    world.orchestrationRetries[requestId] = result;
+    if (shouldLoseReply(world, ['run-create'])) {
+      return lostReply('transport failure after Run create', process.env.FAKE_ORCA_LOST_REPLY_SILENT ? '' : `--retry-request ${requestId}`);
+    }
+    return result;
+  }
+  if (group === 'orchestration' && action === 'send') {
+    const retryRequest = flag(args, '--retry-request');
+    if (retryRequest) {
+      const replay = world.orchestrationRetries[retryRequest];
+      if (!replay) fail('request_not_found', `no orchestration request ${retryRequest}`);
+      return replay;
+    }
+    const to = flag(args, '--to') ?? '';
+    const botName = to.startsWith('bot:') ? to.slice(4) : '';
+    if (!botName) fail('invalid_argument', 'send to a bot requires --to bot:<name>');
+    const chatArg = flag(args, '--chat');
+    if (!chatArg) fail('invalid_argument', 'send to a bot requires --chat <id|new>');
+    const runId = normalizeRunId(flag(args, '--run') ?? '');
+    if (!world.runs.some((run) => run.id === runId)) fail('run_not_found', `no Run ${runId}`);
+    const subject = flag(args, '--subject') ?? '';
+    const body = flag(args, '--body') ?? '';
+    const from = flag(args, '--from') ?? 'term_fake';
+    const type = flag(args, '--type') ?? 'question';
+    let chat;
+    if (chatArg === 'new') {
+      chat = {
+        bot: botName,
+        id: randomUUID(),
+        title: `your owner's agent: ${subject}`,
+        lastActivityAt: Date.now(),
+        lastAsked: `From: ${from} (${type}) Subject: ${subject} ${body}`,
+        lastSaid: null,
+        home: false,
+        self: false,
+        closed: false,
+      };
+      world.botChats.push(chat);
+    } else {
+      const wanted = normalizeChatId(chatArg);
+      chat = world.botChats.find((candidate) => candidate.bot === botName && normalizeChatId(candidate.id) === wanted);
+      if (!chat) fail('bot_chat_not_found', `no bot chat ${chatArg}`);
+      if (chat.closed === true) fail('bot_chat_closed', `bot chat ${chatArg} is closed`);
+      chat.lastActivityAt = Date.now();
+      chat.lastAsked = `From: ${from} (${type}) Subject: ${subject} ${body}`;
+    }
+    const messageId = `msg_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    const question = {
+      id: messageId,
+      type,
+      from,
+      to: `orca_session_id:${chat.id}`,
+      subject,
+      body,
+      handled: true,
+      payload: {
+        botRequest: {
+          from: "your owner's agent",
+          for: 'your owner',
+          kind: 'question: answer it; the job stays theirs',
+          answer: `orca orchestration reply --id ${messageId} --body '<your answer>'`,
+        },
+      },
+      run_id: runId,
+      thread_id: null,
+      created_at: new Date().toISOString(),
+      sequence: world.orchestrationMessages.length + 1,
+    };
+    world.orchestrationMessages.push(question);
+    const delay = Number(process.env.FAKE_ORCA_BOT_REPLY_DELAY_MS ?? 0);
+    const replyBody = process.env.FAKE_ORCA_BOT_REPLY_TEXT
+      ?? (process.env.FAKE_ORCA_BOT_REPLY_ECHO === '1' ? `Echo: ${body}` : 'pong');
+    const reply = {
+      id: `msg_${randomUUID().replace(/-/g, '').slice(0, 12)}`,
+      type: 'status',
+      from: `orca_session_id:${chat.id}`,
+      to: from,
+      subject: `Re: ${subject}`,
+      body: replyBody,
+      handled: false,
+      payload: {
+        requestId: messageId,
+        botAnswer: { from: botName, answers: 'your question', next: '...' },
+      },
+      run_id: runId,
+      thread_id: messageId,
+      created_at: new Date().toISOString(),
+      sequence: world.orchestrationMessages.length + 1,
+    };
+    if (delay > 0) {
+      world.pendingBotReplies.push({ chatId: chat.id, message: reply, deliverAt: Date.now() + delay });
+    } else {
+      world.orchestrationMessages.push(reply);
+      chat.lastSaid = replyBody;
+      chat.lastActivityAt = Date.now();
+    }
+    const requestId = `send-${randomUUID()}`;
+    const result = { messageId, next: 'the bot answers by mail in the Run inbox' };
+    world.orchestrationRetries[requestId] = result;
+    const lostKind = chatArg === 'new' ? 'orchestration-send-new' : 'orchestration-send-existing';
+    if (shouldLoseReply(world, ['orchestration-send', lostKind])) {
+      return lostReply('transport failure after accept', process.env.FAKE_ORCA_LOST_REPLY_SILENT ? '' : `--retry-request ${requestId}`);
+    }
+    return result;
+  }
+  if (group === 'orchestration' && action === 'check') {
+    const runId = normalizeRunId(flag(args, '--run') ?? '');
+    if (!world.runs.some((run) => run.id === runId)) fail('run_not_found', `no Run ${runId}`);
+    const wait = has(args, '--wait');
+    const peek = has(args, '--peek');
+    const all = has(args, '--all');
+    const timeoutMs = Number(flag(args, '--timeout-ms') ?? 120_000);
+    const read = () => {
+      if (all) return [...world.orchestrationMessages].filter((message) => message.run_id === runId).reverse();
+      return world.orchestrationMessages.filter((message) => message.run_id === runId && message.to === `run:${runId}` && !message.handled);
+    };
+    if (!wait) {
+      const messages = read();
+      if (!peek) for (const message of messages) message.handled = true;
+      return { messages: messages.map(publicCheckMail) };
+    }
+    const deadline = Date.now() + Math.max(0, timeoutMs);
+    for (;;) {
+      materializeBotReplies(world);
+      const messages = read();
+      if (messages.length > 0) {
+        if (!peek) for (const message of messages) message.handled = true;
+        return { messages: messages.map(publicCheckMail) };
+      }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return { messages: [], timedOut: true };
+      saveWorld(world);
+      releaseLock();
+      sleepSync(Math.min(50, remaining));
+      acquireLock();
+      refreshWorld(world);
+    }
+  }
+  if (group === 'orchestration' && action === 'inbox') {
+    const runId = normalizeRunId(flag(args, '--run') ?? '');
+    if (!world.runs.some((run) => run.id === runId)) fail('run_not_found', `no Run ${runId}`);
+    const limit = Number(flag(args, '--limit') ?? 100);
+    const full = has(args, '--full') || process.env.FAKE_ORCA_INBOX_FULL === '1';
+    const messages = [...world.orchestrationMessages]
+      .filter((message) => message.run_id === runId)
+      .reverse()
+      .slice(0, limit);
+    return { messages: messages.map((message) => publicInboxMail(message, full)), count: messages.length };
+  }
+  if (group === 'bot' && action === 'chats') {
+    if (rest[0] === 'open') {
+      const openArgs = rest.slice(1);
+      const chatIdArg = positional(openArgs, ['--bot'])[0];
+      if (!chatIdArg) fail('invalid_argument', 'Missing <chat-id>');
+      const botName = flag(args, '--bot');
+      const chat = world.botChats.find((candidate) => (!botName || candidate.bot === botName) && normalizeChatId(candidate.id) === normalizeChatId(chatIdArg));
+      if (!chat) fail('bot_chat_not_found', `no bot chat ${chatIdArg}`);
+      chat.closed = false;
+      delete chat.reason;
+      chat.lastActivityAt = Date.now();
+      return { focused: false, title: chat.title, chatId: chat.id, bot: chat.bot };
+    }
+    const botName = flag(args, '--bot');
+    const all = has(args, '--all');
+    const chats = world.botChats
+      .filter((candidate) => (!botName || candidate.bot === botName) && (all || candidate.closed !== true))
+      .sort((a, b) => (b.lastActivityAt ?? 0) - (a.lastActivityAt ?? 0))
+      .map(({ bot, ...chat }) => chat);
+    return { bot: botName ?? null, chats };
+  }
   if (group === 'repo' && action === 'list') return { repos: world.repos };
   if (group === 'repo' && action === 'add') {
     const path = flag(args, '--path');

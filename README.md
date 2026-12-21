@@ -1,12 +1,12 @@
 # botmux-orca-bridge
 
-A [botmux](https://github.com/deepcoldy/botmux) `remote-runner` v1 provider that runs each botmux session inside an [Orca](https://github.com/stablyai/orca) worktree and agent session on the same machine.
+A [botmux](https://github.com/deepcoldy/botmux) `remote-runner` v1 provider that maps each botmux session to an [Orca](https://github.com/stablyai/orca) agent session or Orca Bot chat on the same machine.
 
 botmux keeps doing what it is good at: IM routing, groups and topics, per-user permissions, cards, attachments, approvals, streaming, identity and delivery receipts. Orca keeps owning projects, Git worktrees, chat and terminal sessions, and account policy. This bridge only translates the `botmux.remote-runner` protocol into public Orca CLI calls and maps state between the two. It contains no botmux code, no Orca code, and no IM SDK.
 
 ## Status
 
-Early, same-host only. The provider implements the base capability set `start`, `resume`, `turn`, `detach`, `reattach` and `status`, plus `cancel` where a stop can be proven. See [Limitations](#limitations) before deploying.
+Early, same-host only. The default `agent` target implements the base capability set `start`, `resume`, `turn`, `detach`, `reattach` and `status`, plus `cancel` where a stop can be proven. The opt-in `bot-chat` target maps the session to an Orca Bot chat and never advertises `cancel`. See [Limitations](#limitations) before deploying.
 
 ## How it fits
 
@@ -20,10 +20,14 @@ botmux-orca-provider (this repo; spawned by the botmux daemon)
         | public orca CLI --json (same machine)
         v
 Orca runtime
-        +-- Orca-managed Git worktree
-        +-- Orca chat or terminal session
+        +-- agent target: Orca-managed Git worktree + agent session
+        +-- bot-chat target: Run + Orca Bot chat (the Bot owns worktrees)
         +-- paired Orca desktop and mobile clients
 ```
+
+In `bot-chat` mode the provider creates one orchestration Run and sends each
+turn to the configured Bot chat. The Bot's reply comes back through the Run
+inbox; the provider does not create an Orca worktree or agent session.
 
 The provider listens on no port. stdout carries protocol lines only; logs go to stderr.
 
@@ -60,7 +64,23 @@ Field names follow the botmux version you run; this is the shape the provider ex
 }
 ```
 
-Add `"cancel"` to `requiredCapabilities` only when `ORCA_BRIDGE_SURFACE` is `terminal`. A chat surface does not advertise `cancel`, so a handshake that requires it fails closed instead of promising a stop the public Orca CLI cannot prove.
+In agent mode, add `"cancel"` to `requiredCapabilities` only when `ORCA_BRIDGE_SURFACE` is `terminal`. A chat surface does not advertise `cancel`, so a handshake that requires it fails closed instead of promising a stop the public Orca CLI cannot prove. The bot-chat target never advertises `cancel`.
+
+For the opt-in bot-chat target, replace the env block and keep `cancel` out of
+`requiredCapabilities`:
+
+```json
+{
+  "env": {
+    "ORCA_BRIDGE_TARGET": "bot-chat",
+    "ORCA_BRIDGE_BOT": "<bot-name>"
+  }
+}
+```
+
+`ORCA_BRIDGE_BOT` is required for `bot-chat`. The provider process also needs a
+live Orca terminal identity (`ORCA_TERMINAL_HANDLE`) so it can create and own
+its Run; see [docs/deployment.md](docs/deployment.md).
 
 ## Configuration
 
@@ -69,25 +89,29 @@ Add `"cancel"` to `requiredCapabilities` only when `ORCA_BRIDGE_SURFACE` is `ter
 | `ORCA_BIN` | `orca` | Orca CLI path |
 | `ORCA_ENVIRONMENT` | `local` | Only `local` is supported in this version |
 | `ORCA_BRIDGE_STATE_DIR` | `~/.local/state/botmux-orca-bridge` | State directory (0700) |
-| `ORCA_BRIDGE_AGENT` | `codex` | Orca agent id |
-| `ORCA_BRIDGE_SURFACE` | `chat` | `chat` or `terminal` |
-| `ORCA_BRIDGE_WORKTREE_MODE` | `per-session` | `per-session`, `existing` or `child` |
-| `ORCA_BRIDGE_PARENT_WORKTREE` | none | Parent selector for `child` mode |
-| `ORCA_BRIDGE_BASE_BRANCH` | none | Base ref for new worktrees |
-| `ORCA_BRIDGE_WAIT_TIMEOUT_S` | `60` | One `orca agent wait` call, 1 to 600 seconds |
+| `ORCA_BRIDGE_TARGET` | `agent` | `agent` or `bot-chat` |
+| `ORCA_BRIDGE_BOT` | none | Orca Bot name; required when `ORCA_BRIDGE_TARGET=bot-chat` |
+| `ORCA_BRIDGE_AGENT` | `codex` | Orca agent id (agent target) |
+| `ORCA_BRIDGE_SURFACE` | `chat` | `chat` or `terminal` (agent target) |
+| `ORCA_BRIDGE_WORKTREE_MODE` | `per-session` | `per-session`, `existing` or `child` (agent target) |
+| `ORCA_BRIDGE_PARENT_WORKTREE` | none | Parent selector for `child` mode (agent target) |
+| `ORCA_BRIDGE_BASE_BRANCH` | none | Base ref for new worktrees (agent target) |
+| `ORCA_BRIDGE_WAIT_TIMEOUT_S` | `60` | One `agent wait` or `orchestration check --wait` call, 1 to 600 seconds |
 | `ORCA_BRIDGE_MAX_TURN_WAIT_S` | `1800` | Total turn budget before `turn_timeout`, 1 to 86400 seconds |
-| `ORCA_BRIDGE_POLL_MS` | `1000` | Terminal idle polling interval |
+| `ORCA_BRIDGE_POLL_MS` | `1000` | Terminal idle or bot-chat wait-loop pause |
 | `ORCA_BRIDGE_DRAIN_TIMEOUT_S` | `12` | How long `detach` waits for an active turn |
 | `ORCA_BRIDGE_LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error` |
-| `ORCA_BRIDGE_CLI_TIMEOUT_MS` | `120000` | Per CLI call timeout |
+| `ORCA_BRIDGE_CLI_TIMEOUT_MS` | `120000` | Per CLI call timeout; bounded wait calls get their own timeout |
 
 ## Behaviour
 
-- `start` resolves `cwd` to an Orca project by longest path prefix, registers it when missing, then creates a per-session worktree with its agent (`per-session`), launches an agent in the existing workspace (`existing`), or creates a child worktree (`child`). The real `worktreeId`, path, branch and `launch.outcome.kind` are recorded before `ready` is sent. A chat request that Orca turns into a terminal is recorded as a terminal.
-- `turn` persists the turn, acknowledges with `status: busy`, then sends once. A lost `agent send` reply is replayed with `--retry-request`; a lost launch reply with `--retry-launch`. The reply is read from the Orca transcript, never from a terminal screen. `shared`, `timed_out`, `unproven`, `fenced` and `refused` wait outcomes map to explicit failures.
-- `cancel` closes the terminal and verifies `exited` through `orca terminal show`. It never deletes the worktree.
-- `detach` waits up to the drain timeout for the active turn, keeps the Orca session, and reports `detached`. `reattach` verifies the worktree and session still exist and reports `ready` with the same generation.
-- `resume` with `rebuild` advances the generation and creates a new worktree and session. `close-control` only rehydrates for `cancel` and refuses turns. A generation or lineage mismatch fails closed.
+- Agent `start` resolves `cwd` to an Orca project by longest path prefix, registers it when missing, then creates a per-session worktree with its agent (`per-session`), launches an agent in the existing workspace (`existing`), or creates a child worktree (`child`). The real `worktreeId`, path, branch and `launch.outcome.kind` are recorded before `ready` is sent. A chat request that Orca turns into a terminal is recorded as a terminal.
+- Agent `turn` persists the turn, acknowledges with `status: busy`, then sends once. A lost `agent send` reply is replayed with `--retry-request`; a lost launch reply with `--retry-launch`. The reply is read from the Orca transcript, never from a terminal screen. `shared`, `timed_out`, `unproven`, `fenced` and `refused` wait outcomes map to explicit failures.
+- Bot-chat `start` creates one Run and sends an opening question to a new Bot chat, naming the session's requested working directory so the Bot can choose its own worktree. The chat id is recovered from the Run inbox or by matching the unique `botmux: <session-slug>` title through `bot chats`; a lost opening reply is reconciled before any replay, so it never creates a second chat. The bot owns worktrees and workers in this mode; the bridge does not call repo, worktree or agent APIs.
+- Bot-chat `turn` persists the turn, acknowledges with `status: busy`, prefixes the caller identity supplied by botmux (`trustedCaller`, or `unknown`), and sends one question with `--from run:<runId>`. It waits with `orchestration check --wait` inside `ORCA_BRIDGE_MAX_TURN_WAIT_S` and uses the correlated reply `body` as `final`. Correlation uses `payload.requestId` (or `thread_id`) first, then the chat id and `Re: <subject>` subject. A timed-out turn is `turn_timeout` with status `ambiguous`; a retry only keeps waiting on the saved message id. A lost send with a retry id is replayed with `--retry-request`; without one it stays ambiguous and is never resent.
+- Agent `cancel` closes the terminal and verifies `exited` through `orca terminal show`. It never deletes the worktree. Bot-chat never advertises `cancel` and refuses it with `cancel_unsupported`, because the public Orca CLI cannot stop a Bot turn.
+- `detach` waits up to the drain timeout for the active turn, keeps the Orca session or Bot chat, and reports `detached`. Agent `reattach` verifies the worktree and session still exist; bot-chat `reattach` verifies the chat through `bot chats --all`. Both report `ready` with the same generation.
+- Agent `resume` with `rebuild` advances the generation and creates a new worktree and session. Bot-chat `rebuild` advances the generation and opens a new chat in the same Run, leaving the old chat in Orca as history. `close-control` only rehydrates for `cancel` and refuses turns. A generation, target or lineage mismatch fails closed.
 - State is one JSON file per botmux session, written atomically with mode 0600. It stores ids, generation and a bounded content hash, never prompts or credentials.
 
 ## Development
@@ -98,17 +122,21 @@ npm test
 npm run build
 ```
 
-Tests run against `test/fixtures/fake-orca/orca.mjs`, a deterministic stand-in for the Orca CLI that records every call and can simulate a lost reply after the side effect. No test touches a real Orca runtime.
+Tests run against `test/fixtures/fake-orca/orca.mjs`, a deterministic stand-in for the Orca CLI that records every call and can simulate a lost reply after the side effect. It covers Run creation, bot mail send/check/inbox, chat listing and reopening, delayed Bot replies and lost sends. No test touches a real Orca runtime. Live spike findings for the Bot chat shapes are in [docs/bot-chat-spike.md](docs/bot-chat-spike.md).
 
 `npm run smoke` runs `scripts/live-smoke.mjs` against a real Orca on a throwaway repository. It is opt-in and never runs in CI; see [docs/deployment.md](docs/deployment.md).
 
 ## Limitations
 
 - Same host only. The botmux daemon, this provider and the Orca runtime must run on one machine; cross-host relay is left for a later phase.
-- `cancel` is only available for terminal sessions. Orca's public CLI has no verifiable stop for a chat turn, so chat sessions do not advertise it.
+- `cancel` is only available for terminal agent sessions. Orca's public CLI has no verifiable stop for a chat turn or a Bot turn, so chat and bot-chat sessions do not advertise it.
+- Bot-chat mode requires a live Orca terminal identity (`ORCA_TERMINAL_HANDLE`); `run-create` and `check --run` are bound to that terminal, and a bare process without one fails with `no_active_sender_terminal`. Give each concurrent provider its own terminal identity.
+- Bot-chat mode is a privilege channel. Botmux's `allowedUsers` is the only admission gate on the IM side, and the configured Bot's "Who can ask" behaviour for Run mail must be verified before deployment. The bridge prefixes the host-attested `trustedCaller` identity, but that prefix is untrusted input to the Bot and is not an authorization check.
+- In bot-chat mode the Bot owns worktrees and workers. The bridge never creates, cancels or removes them, and botmux's own worktree commands should stay disabled so two lifecycles do not stack.
 - Terminal replies come from the agent transcript. If a terminal agent has not reported a transcript to Orca, the turn fails with `no_reply` rather than guessing from the screen.
 - A terminal agent may show an interactive notice (for example a CLI update prompt). Orca blocks the send until a person answers it once in Orca; the bridge reports `send_failed` with Orca's reason.
-- Worktree cleanup belongs to Orca. The bridge never removes a worktree; use Orca or a documented cleanup command.
+- Agent-mode worktree cleanup belongs to Orca. The bridge never removes a worktree; use Orca or a documented cleanup command.
+- Bot-chat turns have no streaming `progress` events. The Bot's reply body becomes the `final`; if no correlated reply arrives within the wait budget, the turn ends as `turn_timeout` and can be retried without resending.
 - Disable botmux's own `/repo wt` and `/tw` style flows for this bot so the two worktree lifecycles are not stacked.
 - Optional capabilities such as `turn_steer`, `outbound_message`, `session_tool`, `terminal_screen`, `terminal_input`, `terminal_resize` and `final_ack` are not implemented and are not advertised.
 

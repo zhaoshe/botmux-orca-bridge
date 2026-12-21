@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { BridgeError, ErrorCodes } from '../errors.js';
-import type { Surface, WorktreeMode } from '../config.js';
+import type { Surface, Target, WorktreeMode } from '../config.js';
 
 export type TurnPhase = 'ack' | 'sending' | 'waiting' | 'reading';
 
@@ -10,6 +10,7 @@ export interface LastTurn {
   turnId: string;
   requestId?: string;
   retryRequestId?: string;
+  messageId?: string;
   phase: TurnPhase;
   contentHash: string;
   attempts: number;
@@ -23,6 +24,15 @@ export interface SessionState {
   version: 1;
   botmuxSessionId: string;
   cwd: string;
+  target: Target;
+  botName?: string;
+  runId?: string;
+  runCreateRetryId?: string;
+  chatId?: string;
+  chatTitle?: string;
+  openingMessageId?: string;
+  openingRetryRequestId?: string;
+  openingAttempts?: number;
   repoId?: string;
   repoKind?: 'git' | 'folder';
   worktreeMode: WorktreeMode;
@@ -110,6 +120,14 @@ function validateState(value: unknown): SessionState {
   if (raw.version !== 1 || !botmuxSessionId || !cwd || !agent) {
     throw new BridgeError(ErrorCodes.state_corrupt, 'state is missing required fields');
   }
+  const target = raw.target === undefined ? 'agent' : raw.target;
+  if (target !== 'agent' && target !== 'bot-chat') {
+    throw new BridgeError(ErrorCodes.state_corrupt, 'state has an invalid target');
+  }
+  const botName = stringField('botName');
+  if (target === 'bot-chat' && !botName) {
+    throw new BridgeError(ErrorCodes.state_corrupt, 'bot-chat state is missing botName');
+  }
   if (raw.worktreeMode !== 'per-session' && raw.worktreeMode !== 'existing' && raw.worktreeMode !== 'child') {
     throw new BridgeError(ErrorCodes.state_corrupt, 'state has an invalid worktreeMode');
   }
@@ -144,12 +162,21 @@ function validateState(value: unknown): SessionState {
       startedAt: turn.startedAt,
       ...(typeof turn.requestId === 'string' ? { requestId: turn.requestId } : {}),
       ...(typeof turn.retryRequestId === 'string' ? { retryRequestId: turn.retryRequestId } : {}),
+      ...(typeof turn.messageId === 'string' ? { messageId: turn.messageId } : {}),
     };
+  }
+  let openingAttempts: number | undefined;
+  if (raw.openingAttempts !== undefined) {
+    if (!Number.isSafeInteger(raw.openingAttempts) || Number(raw.openingAttempts) < 0) {
+      throw new BridgeError(ErrorCodes.state_corrupt, 'state has invalid openingAttempts');
+    }
+    openingAttempts = Number(raw.openingAttempts);
   }
   const state: SessionState = {
     version: 1,
     botmuxSessionId,
     cwd,
+    target,
     worktreeMode: raw.worktreeMode,
     agent,
     surface: raw.surface,
@@ -162,7 +189,11 @@ function validateState(value: unknown): SessionState {
     const value = stringField(key);
     if (value !== undefined) (state as unknown as Record<string, unknown>)[key] = value;
   };
-  for (const key of ['repoId', 'worktreeId', 'worktreePath', 'branch', 'remoteSessionId', 'orcaSessionId', 'orcaTerminalHandle', 'launchOperationId']) optionalString(key);
+  for (const key of [
+    'botName', 'runId', 'runCreateRetryId', 'chatId', 'chatTitle', 'openingMessageId', 'openingRetryRequestId',
+    'repoId', 'worktreeId', 'worktreePath', 'branch', 'remoteSessionId', 'orcaSessionId', 'orcaTerminalHandle', 'launchOperationId',
+  ]) optionalString(key);
+  if (openingAttempts !== undefined) state.openingAttempts = openingAttempts;
   if (raw.repoKind === 'git' || raw.repoKind === 'folder') state.repoKind = raw.repoKind;
   if (raw.actualSurface === 'chat' || raw.actualSurface === 'terminal') state.actualSurface = raw.actualSurface;
   if (raw.controlOnly === true) state.controlOnly = true;

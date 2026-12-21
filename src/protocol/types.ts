@@ -69,6 +69,18 @@ export interface StartCommand extends CommandBase {
 
 export type ResumeMode = 'reattach' | 'rebuild' | 'close-control' | 'orphan-reconcile';
 
+/** Host-attested caller metadata from botmux. The bridge only uses the
+ * non-secret identity fields to prefix a bot-chat message; it never stores
+ * this object in state or logs. */
+export interface TrustedCaller {
+  requestUserOpenId?: string;
+  requestUserUnionId?: string;
+  senderType?: 'user' | 'bot';
+  botOwner?: {
+    openId?: string;
+  };
+}
+
 export interface ResumeCommand extends CommandBase {
   type: 'resume';
   sessionId: string;
@@ -85,6 +97,7 @@ export interface TurnCommand extends CommandBase {
   turnId: string;
   content: string;
   dispatchAttempt?: number;
+  trustedCaller?: TrustedCaller;
 }
 
 export interface CancelCommand extends CommandBase {

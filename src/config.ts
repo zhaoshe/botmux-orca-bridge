@@ -3,11 +3,14 @@ import { BridgeError, ErrorCodes } from './errors.js';
 export type WorktreeMode = 'per-session' | 'existing' | 'child';
 export type Surface = 'chat' | 'terminal';
 export type LogLevel = 'debug' | 'info' | 'warn' | 'error';
+export type Target = 'agent' | 'bot-chat';
 
 export interface Config {
   orcaBin: string;
   environment: string;
   stateDir: string;
+  target: Target;
+  botName?: string;
   agent: string;
   surface: Surface;
   worktreeMode: WorktreeMode;
@@ -47,6 +50,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const defaultStateDir = home ? `${home}/.local/state/botmux-orca-bridge` : '.botmux-orca-bridge-state';
   const parentWorktree = env.ORCA_BRIDGE_PARENT_WORKTREE?.trim() || undefined;
   const baseBranch = env.ORCA_BRIDGE_BASE_BRANCH?.trim() || undefined;
+  const target = enumFromEnv(env, 'ORCA_BRIDGE_TARGET', ['agent', 'bot-chat'] as const, 'agent');
+  const botName = env.ORCA_BRIDGE_BOT?.trim() || undefined;
+  if (target === 'bot-chat' && !botName) {
+    throw new BridgeError(ErrorCodes.config_invalid, 'ORCA_BRIDGE_BOT is required when ORCA_BRIDGE_TARGET=bot-chat');
+  }
   const worktreeMode = enumFromEnv(env, 'ORCA_BRIDGE_WORKTREE_MODE', ['per-session', 'existing', 'child'] as const, 'per-session');
   if (worktreeMode === 'child' && !parentWorktree) {
     throw new BridgeError(ErrorCodes.config_invalid, 'ORCA_BRIDGE_PARENT_WORKTREE is required when ORCA_BRIDGE_WORKTREE_MODE=child');
@@ -55,6 +63,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     orcaBin: env.ORCA_BIN?.trim() || 'orca',
     environment: env.ORCA_ENVIRONMENT?.trim() || 'local',
     stateDir: env.ORCA_BRIDGE_STATE_DIR?.trim() || defaultStateDir,
+    target,
+    ...(botName ? { botName } : {}),
     agent: env.ORCA_BRIDGE_AGENT?.trim() || 'codex',
     surface: enumFromEnv(env, 'ORCA_BRIDGE_SURFACE', ['chat', 'terminal'] as const, 'chat'),
     worktreeMode,

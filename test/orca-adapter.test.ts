@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -107,4 +107,144 @@ test('terminal path: send, wait idle, read transcript, close and verify', async 
   const shown = await adapter.terminalShow(launched.handle);
   assert.equal(shown.connected, false);
   assert.equal(shown.writable, false);
+});
+
+test('bot-chat adapter creates a Run, sends to a new chat, and reads the Run inbox', async () => {
+  const { adapter, world } = harness();
+  const run = await adapter.runCreate('botmux bridge test');
+  assert.match(run.runId, /^run_/);
+  const sent = await adapter.orchestrationSend({
+    bot: 'test-bot',
+    chat: 'new',
+    subject: 'botmux: test',
+    body: 'hello',
+    run: run.runId,
+  });
+  assert.match(sent.messageId, /^msg_/);
+  const chats = await adapter.botChats('test-bot', false);
+  assert.equal(chats.length, 1);
+  assert.equal(chats[0]?.title, "your owner's agent: botmux: test");
+  const inbox = await adapter.orchestrationInbox(run.runId);
+  assert.equal(inbox.length, 2);
+  const check = await adapter.orchestrationCheck(run.runId, false, 0);
+  assert.equal(check.messages.length, 1);
+  const reply = check.messages[0];
+  assert.equal(reply?.type, 'status');
+  assert.equal(reply?.from, `orca_session_id:${chats[0]?.id}`);
+  assert.equal(reply?.body, 'pong');
+  assert.equal(reply?.payload?.requestId, sent.messageId);
+  const empty = await adapter.orchestrationCheck(run.runId, false, 0);
+  assert.equal(empty.messages.length, 0);
+  assert.equal(world().orchestrationMessages.length, 2);
+});
+
+test('orchestration inbox parses full payload strings and thread ids', async () => {
+  const { adapter } = harness({ FAKE_ORCA_INBOX_FULL: '1' });
+  const run = await adapter.runCreate('botmux bridge full inbox');
+  const sent = await adapter.orchestrationSend({
+    bot: 'test-bot',
+    chat: 'new',
+    subject: 'botmux: full',
+    body: 'hello',
+    run: run.runId,
+  });
+  const inbox = await adapter.orchestrationInbox(run.runId);
+  const reply = inbox.find((message) => message.id !== sent.messageId);
+  assert.ok(reply);
+  assert.equal(reply?.payload?.requestId, sent.messageId);
+  assert.equal(reply?.threadId, sent.messageId);
+  assert.equal(reply?.to, `run:${run.runId}`);
+  assert.equal(reply?.handled, false);
+});
+
+test('orchestration check wait returns timedOut and then receives a delayed reply', async () => {
+  const { adapter } = harness({ FAKE_ORCA_BOT_REPLY_DELAY_MS: '400' });
+  const run = await adapter.runCreate('botmux bridge wait');
+  const sent = await adapter.orchestrationSend({
+    bot: 'test-bot',
+    chat: 'new',
+    subject: 'botmux: wait',
+    body: 'hello',
+    run: run.runId,
+  });
+  const timedOut = await adapter.orchestrationCheck(run.runId, true, 50);
+  assert.equal(timedOut.timedOut, true);
+  assert.equal(timedOut.messages.length, 0);
+  const got = await adapter.orchestrationCheck(run.runId, true, 2000);
+  assert.equal(got.timedOut, false);
+  assert.equal(got.messages[0]?.payload?.requestId, sent.messageId);
+});
+
+test('orchestration send replay with --retry-request does not create a second chat', async () => {
+  const { adapter, world } = harness({ FAKE_ORCA_LOST_REPLY: 'orchestration-send-new', FAKE_ORCA_LOST_REPLY_ONCE: '1' });
+  const run = await adapter.runCreate('botmux bridge replay');
+  let retryId = '';
+  await assert.rejects(
+    adapter.orchestrationSend({
+      bot: 'test-bot',
+      chat: 'new',
+      subject: 'botmux: replay',
+      body: 'hello',
+      run: run.runId,
+    }),
+    (error: unknown) => {
+      const text = error instanceof Error ? error.message : String(error);
+      retryId = /--retry-request ([A-Za-z0-9][A-Za-z0-9._:-]{0,127})/.exec(text)?.[1] ?? '';
+      return retryId.length > 0;
+    },
+  );
+  assert.equal(world().botChats.length, 1);
+  const replay = await adapter.orchestrationSend({
+    bot: 'test-bot',
+    chat: 'new',
+    subject: 'botmux: replay',
+    body: 'hello',
+    run: run.runId,
+    retryRequest: retryId,
+  });
+  assert.match(replay.messageId, /^msg_/);
+  assert.equal(world().botChats.length, 1);
+  assert.equal(world().orchestrationMessages.filter((message: { type: string }) => message.type === 'question').length, 1);
+});
+
+test('bot chats lists closed chats with --all and reopens one', async () => {
+  const { adapter, worldPath } = harness();
+  const run = await adapter.runCreate('botmux bridge chats');
+  await adapter.orchestrationSend({
+    bot: 'test-bot',
+    chat: 'new',
+    subject: 'botmux: chats',
+    body: 'hello',
+    run: run.runId,
+  });
+  const open = await adapter.botChats('test-bot', false);
+  const chatId = open[0]?.id;
+  assert.ok(chatId);
+  const saved = JSON.parse(readFileSync(worldPath, 'utf8'));
+  saved.botChats[0].closed = true;
+  saved.botChats[0].reason = 'ended';
+  writeFileSync(worldPath, JSON.stringify(saved, null, 2));
+  assert.equal((await adapter.botChats('test-bot', false)).length, 0);
+  const all = await adapter.botChats('test-bot', true);
+  assert.equal(all[0]?.closed, true);
+  const opened = await adapter.botChatOpen('test-bot', chatId);
+  assert.equal(opened.chatId, chatId);
+  assert.equal((await adapter.botChats('test-bot', false)).length, 1);
+});
+
+test('run-create lost reply replays with --retry-request and does not create a second Run', async () => {
+  const { adapter, world } = harness({ FAKE_ORCA_LOST_REPLY: 'run-create', FAKE_ORCA_LOST_REPLY_ONCE: '1' });
+  let retryId = '';
+  await assert.rejects(
+    adapter.runCreate('botmux bridge run replay'),
+    (error: unknown) => {
+      const text = error instanceof Error ? error.message : String(error);
+      retryId = /--retry-request ([A-Za-z0-9][A-Za-z0-9._:-]{0,127})/.exec(text)?.[1] ?? '';
+      return retryId.length > 0;
+    },
+  );
+  assert.equal(world().runs.length, 1);
+  const replay = await adapter.runCreate('botmux bridge run replay', retryId);
+  assert.match(replay.runId, /^run_/);
+  assert.equal(world().runs.length, 1);
 });
