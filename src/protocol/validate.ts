@@ -15,6 +15,7 @@ import {
   type ProgressEvent,
   type ReadyEvent,
   type StatusEvent,
+  type TerminalScreenEvent,
   type TrustedCaller,
   type JsonObject,
   type JsonValue,
@@ -77,6 +78,27 @@ export function normalizeBackendState(value: unknown): BackendState | undefined 
   if (agentThreadId !== undefined) state.agentThreadId = agentThreadId;
   if (providerState !== undefined) state.providerState = providerState;
   return state;
+}
+
+/** Validate a terminal_screen event the same way the host does; returns undefined when invalid. */
+export function normalizeTerminalScreenEvent(value: unknown): TerminalScreenEvent | undefined {
+  if (!isRecord(value)) return undefined;
+  if (value.protocol !== PROTOCOL || value.version !== PROTOCOL_VERSION || value.type !== 'terminal_screen') return undefined;
+  if (!Number.isSafeInteger(value.generation) || Number(value.generation) < 0) return undefined;
+  if (!Number.isSafeInteger(value.sequence) || Number(value.sequence) < 0) return undefined;
+  if (!Number.isSafeInteger(value.cols) || Number(value.cols) < 1 || Number(value.cols) > 1000) return undefined;
+  if (!Number.isSafeInteger(value.rows) || Number(value.rows) < 1 || Number(value.rows) > 1000) return undefined;
+  if (typeof value.snapshot !== 'string' || Buffer.byteLength(value.snapshot, 'utf8') > MAX_LINE_BYTES) return undefined;
+  return {
+    protocol: PROTOCOL,
+    version: PROTOCOL_VERSION,
+    type: 'terminal_screen',
+    generation: Number(value.generation),
+    sequence: Number(value.sequence),
+    cols: Number(value.cols),
+    rows: Number(value.rows),
+    snapshot: value.snapshot,
+  };
 }
 
 function base(raw: Record<string, unknown>): { requestId: string } | undefined {
@@ -317,6 +339,27 @@ export function finalEvent(turnId: string, content: string, state?: BackendState
   };
 }
 
+export function terminalScreenEvent(input: {
+  generation: number;
+  sequence: number;
+  cols: number;
+  rows: number;
+  snapshot: string;
+}): TerminalScreenEvent {
+  const event = normalizeTerminalScreenEvent({
+    protocol: PROTOCOL,
+    version: PROTOCOL_VERSION,
+    type: 'terminal_screen',
+    generation: input.generation,
+    sequence: input.sequence,
+    cols: input.cols,
+    rows: input.rows,
+    snapshot: input.snapshot,
+  });
+  if (!event) throw new Error('invalid terminal_screen event');
+  return event;
+}
+
 export function failureEvent(input: {
   requestId?: string;
   turnId?: string;
@@ -342,6 +385,10 @@ export function failureEvent(input: {
 export function capabilitiesFor(surface: 'chat' | 'terminal', target: 'agent' | 'bot-chat' = 'agent'): string[] {
   // Orca's public CLI can only prove a stop for a terminal process, so cancel
   // is advertised only where it can be honoured.
-  if (target === 'bot-chat') return BASE_CAPABILITIES.filter((capability) => capability !== 'cancel');
+  if (target === 'bot-chat') {
+    // The bot-chat target publishes a read-only transcript for the botmux Web
+    // Terminal; it never accepts terminal input or resize.
+    return [...BASE_CAPABILITIES.filter((capability) => capability !== 'cancel'), 'terminal_screen'];
+  }
   return BASE_CAPABILITIES.filter((capability) => capability !== 'cancel' || surface === 'terminal');
 }

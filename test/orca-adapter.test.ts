@@ -157,6 +157,31 @@ test('orchestration inbox parses full payload strings and thread ids', async () 
   assert.equal(reply?.handled, false);
 });
 
+test('orchestration inbox --full requests the whole record and parses sequence and created_at', async () => {
+  const { adapter, world } = harness();
+  const run = await adapter.runCreate('botmux bridge transcript inbox');
+  const sent = await adapter.orchestrationSend({
+    bot: 'test-bot',
+    chat: 'new',
+    subject: 'botmux: transcript',
+    body: 'hello',
+    run: run.runId,
+  });
+  const inbox = await adapter.orchestrationInbox(run.runId, { full: true, limit: 50 });
+  assert.equal(inbox.length, 2);
+  const call = world().calls.find((entry: { args: string[] }) => entry.args[0] === 'orchestration' && entry.args[1] === 'inbox');
+  assert.ok(call?.args.includes('--full'));
+  assert.equal(call?.args[call.args.indexOf('--limit') + 1], '50');
+  const question = inbox.find((message) => message.type === 'question');
+  const reply = inbox.find((message) => message.id !== sent.messageId);
+  assert.equal(typeof question?.sequence, 'number');
+  assert.equal(typeof question?.createdAt, 'string');
+  assert.equal(typeof reply?.sequence, 'number');
+  assert.ok(reply?.to === `run:${run.runId}`);
+  assert.ok((reply?.sequence ?? 0) > (question?.sequence ?? 0));
+  assert.equal(reply?.payload?.requestId, sent.messageId);
+});
+
 test('orchestration check wait returns timedOut and then receives a delayed reply', async () => {
   const { adapter } = harness({ FAKE_ORCA_BOT_REPLY_DELAY_MS: '400' });
   const run = await adapter.runCreate('botmux bridge wait');

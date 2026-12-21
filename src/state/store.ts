@@ -46,6 +46,8 @@ export interface SessionState {
   orcaSessionId?: string;
   orcaTerminalHandle?: string;
   generation: number;
+  /** Last published terminal_screen sequence; keeps snapshots monotonic across restarts. */
+  lastScreenSequence?: number;
   launchOperationId?: string;
   launchAttempts: number;
   status: SessionStatus;
@@ -172,6 +174,13 @@ function validateState(value: unknown): SessionState {
     }
     openingAttempts = Number(raw.openingAttempts);
   }
+  let lastScreenSequence: number | undefined;
+  if (raw.lastScreenSequence !== undefined) {
+    if (!Number.isSafeInteger(raw.lastScreenSequence) || Number(raw.lastScreenSequence) < 0) {
+      throw new BridgeError(ErrorCodes.state_corrupt, 'state has an invalid lastScreenSequence');
+    }
+    lastScreenSequence = Number(raw.lastScreenSequence);
+  }
   const state: SessionState = {
     version: 1,
     botmuxSessionId,
@@ -194,6 +203,7 @@ function validateState(value: unknown): SessionState {
     'repoId', 'worktreeId', 'worktreePath', 'branch', 'remoteSessionId', 'orcaSessionId', 'orcaTerminalHandle', 'launchOperationId',
   ]) optionalString(key);
   if (openingAttempts !== undefined) state.openingAttempts = openingAttempts;
+  if (lastScreenSequence !== undefined) state.lastScreenSequence = lastScreenSequence;
   if (raw.repoKind === 'git' || raw.repoKind === 'folder') state.repoKind = raw.repoKind;
   if (raw.actualSurface === 'chat' || raw.actualSurface === 'terminal') state.actualSurface = raw.actualSurface;
   if (raw.controlOnly === true) state.controlOnly = true;

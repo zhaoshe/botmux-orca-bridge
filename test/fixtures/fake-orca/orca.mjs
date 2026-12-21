@@ -387,10 +387,12 @@ function dispatch(args, world) {
     }
   }
   if (group === 'orchestration' && action === 'inbox') {
+    const full = has(args, '--full') || process.env.FAKE_ORCA_INBOX_FULL === '1';
+    if (full && process.env.FAKE_ORCA_INBOX_FULL_FAIL === '1') fail('inbox_unavailable', 'simulated inbox read failure');
+    if (full && process.env.FAKE_ORCA_INBOX_FULL_EMPTY === '1') return { messages: [], count: 0 };
     const runId = normalizeRunId(flag(args, '--run') ?? '');
     if (!world.runs.some((run) => run.id === runId)) fail('run_not_found', `no Run ${runId}`);
     const limit = Number(flag(args, '--limit') ?? 100);
-    const full = has(args, '--full') || process.env.FAKE_ORCA_INBOX_FULL === '1';
     const messages = [...world.orchestrationMessages]
       .filter((message) => message.run_id === runId)
       .reverse()

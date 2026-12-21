@@ -20,10 +20,18 @@ import {
   helloEvent,
   readyEvent,
   statusEvent,
+  terminalScreenEvent,
   capabilitiesFor,
 } from './protocol/validate.js';
 import type { BackendState, Command, Event, TrustedCaller } from './protocol/types.js';
 import { contentHash, type SessionState } from './state/store.js';
+import {
+  renderBotChatTranscript,
+  unavailableBotChatTranscript,
+  TRANSCRIPT_COLS,
+  TRANSCRIPT_MAX_MESSAGES,
+  TRANSCRIPT_ROWS,
+} from './transcript.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -200,6 +208,8 @@ function longestPrefix<T extends { path: string }>(rows: T[], target: string): T
 export class SessionController {
   private state: SessionState | undefined;
   private activeTurn: ActiveTurn | undefined;
+  private lastScreenSequence = 0;
+  private screenChain: Promise<void> = Promise.resolve();
 
   constructor(private readonly deps: SessionControllerDeps) {}
 
@@ -396,6 +406,7 @@ export class SessionController {
       state.remoteGone = false;
       this.save(state);
       this.deps.emit(readyEvent(requestId, this.toBackendState(state)));
+      await this.queueBotChatScreen(state);
       return;
     }
     await this.startBotChat(requestId, state);
@@ -413,6 +424,7 @@ export class SessionController {
       state.remoteGone = false;
       this.save(state);
       this.deps.emit(readyEvent(requestId, this.toBackendState(state)));
+      await this.queueBotChatScreen(state);
       return;
     }
     let chatId = await this.reconcileBotChatId(state);
@@ -456,6 +468,7 @@ export class SessionController {
     state.remoteGone = false;
     this.save(state);
     this.deps.emit(readyEvent(requestId, this.toBackendState(state)));
+    await this.queueBotChatScreen(state);
   }
 
   private async ensureBotChatRun(state: SessionState): Promise<void> {
@@ -562,6 +575,52 @@ export class SessionController {
       this.deps.logger.info('reopened closed bot chat', { chatId: state.chatId });
     }
     return { ok: true, detail: '' };
+  }
+
+  /** Serialize transcript refreshes so a slow older read can never overwrite a
+   * newer snapshot with a higher sequence. */
+  private queueBotChatScreen(state: SessionState): Promise<void> {
+    if (state.target !== 'bot-chat') return Promise.resolve();
+    const run = this.screenChain.then(() => this.emitBotChatScreen(state));
+    this.screenChain = run.catch(() => undefined);
+    return run;
+  }
+
+  /** Publish the bot-chat conversation as a read-only terminal_screen. Any
+   * inbox failure degrades to a small explanatory snapshot, never a turn
+   * failure. */
+  private async emitBotChatScreen(state: SessionState): Promise<void> {
+    if (state.target !== 'bot-chat') return;
+    const botName = state.botName;
+    const chatId = state.chatId;
+    const runId = state.runId;
+    if (!botName || !chatId || !runId) return;
+    let snapshot: string;
+    try {
+      const messages = await this.deps.adapter.orchestrationInbox(runId, { full: true, limit: TRANSCRIPT_MAX_MESSAGES });
+      snapshot = messages.length === 0
+        ? unavailableBotChatTranscript({ botName, chatId, runId, reason: 'the Run inbox has no messages yet' })
+        : renderBotChatTranscript({ botName, chatId, runId, messages });
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      this.deps.logger.warn('bot-chat transcript read failed; publishing an unavailable snapshot', { message: reason });
+      snapshot = unavailableBotChatTranscript({ botName, chatId, runId, reason: `orchestration inbox failed: ${reason}` });
+    }
+    const sequence = Math.max(Date.now(), (state.lastScreenSequence ?? 0) + 1, this.lastScreenSequence + 1);
+    this.lastScreenSequence = sequence;
+    state.lastScreenSequence = sequence;
+    this.save(state);
+    try {
+      this.deps.emit(terminalScreenEvent({
+        generation: state.generation,
+        sequence,
+        cols: TRANSCRIPT_COLS,
+        rows: TRANSCRIPT_ROWS,
+        snapshot,
+      }));
+    } catch (error) {
+      this.deps.logger.warn('terminal_screen emission failed', { message: error instanceof Error ? error.message : String(error) });
+    }
   }
 
   private async recoverStart(requestId: string): Promise<void> {
@@ -793,6 +852,7 @@ export class SessionController {
       state.status = 'ready';
       this.save(state);
       this.deps.emit(readyEvent(requestId, this.toBackendState(state)));
+      await this.queueBotChatScreen(state);
       return;
     }
     if (!verified.ok) throw new BridgeError(ErrorCodes.remote_gone, verified.detail);
@@ -803,6 +863,7 @@ export class SessionController {
       ? { turnId: state.lastTurn.turnId, generation: state.generation }
       : undefined;
     this.deps.emit(readyEvent(requestId, this.toBackendState(state), recovered));
+    await this.queueBotChatScreen(state);
     if (recovered) void this.resumeRecoveredBotChatTurn(state);
   }
 
@@ -1014,7 +1075,11 @@ export class SessionController {
       delete state.lastTurn;
       state.status = 'ready';
       this.save(state);
+      // Release the turn before the transcript refresh so an immediate next
+      // turn is not refused as busy while the inbox is read.
+      if (this.activeTurn === active) this.activeTurn = undefined;
       this.deps.emit(finalEvent(turnId, reply, this.toBackendState(state)));
+      await this.queueBotChatScreen(state);
     } catch (error) {
       if (active.cancelIntent) {
         delete state.lastTurn;

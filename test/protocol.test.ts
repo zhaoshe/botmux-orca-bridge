@@ -1,7 +1,14 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { loadConfig } from '../src/config.js';
-import { capabilitiesFor, failureEvent, normalizeBackendState, parseCommandLine } from '../src/protocol/validate.js';
+import {
+  capabilitiesFor,
+  failureEvent,
+  normalizeBackendState,
+  normalizeTerminalScreenEvent,
+  parseCommandLine,
+  terminalScreenEvent,
+} from '../src/protocol/validate.js';
 
 const base = { protocol: 'botmux.remote-runner', version: 1 };
 
@@ -62,6 +69,35 @@ test('cancel is only advertised where a stop can be proven', () => {
     assert.ok(capabilitiesFor('chat').includes(capability));
     assert.ok(capabilitiesFor('terminal', 'bot-chat').includes(capability));
   }
+});
+
+test('only bot-chat advertises terminal_screen and no target advertises terminal_input', () => {
+  assert.deepEqual(capabilitiesFor('chat'), ['start', 'resume', 'turn', 'detach', 'reattach', 'status']);
+  assert.deepEqual(capabilitiesFor('terminal'), ['start', 'resume', 'turn', 'cancel', 'detach', 'reattach', 'status']);
+  for (const surface of ['chat', 'terminal'] as const) {
+    assert.deepEqual(capabilitiesFor(surface, 'bot-chat'), ['start', 'resume', 'turn', 'detach', 'reattach', 'status', 'terminal_screen']);
+    assert.ok(!capabilitiesFor(surface).includes('terminal_screen'));
+    assert.ok(!capabilitiesFor(surface, 'bot-chat').includes('terminal_input'));
+    assert.ok(!capabilitiesFor(surface, 'bot-chat').includes('terminal_resize'));
+  }
+});
+
+test('terminal_screen events are validated against the host bounds', () => {
+  const event = terminalScreenEvent({ generation: 2, sequence: 10, cols: 120, rows: 40, snapshot: 'hello' });
+  assert.equal(event.type, 'terminal_screen');
+  assert.equal(event.protocol, 'botmux.remote-runner');
+  assert.equal(event.version, 1);
+  assert.deepEqual(normalizeTerminalScreenEvent(event), event);
+  assert.equal(normalizeTerminalScreenEvent({ ...event, type: 'progress' }), undefined);
+  assert.equal(normalizeTerminalScreenEvent({ ...event, generation: -1 }), undefined);
+  assert.equal(normalizeTerminalScreenEvent({ ...event, sequence: 1.5 }), undefined);
+  assert.equal(normalizeTerminalScreenEvent({ ...event, cols: 0 }), undefined);
+  assert.equal(normalizeTerminalScreenEvent({ ...event, cols: 1001 }), undefined);
+  assert.equal(normalizeTerminalScreenEvent({ ...event, rows: 0 }), undefined);
+  assert.equal(normalizeTerminalScreenEvent({ ...event, rows: 1001 }), undefined);
+  assert.equal(normalizeTerminalScreenEvent({ ...event, snapshot: 42 }), undefined);
+  assert.equal(normalizeTerminalScreenEvent({ ...event, snapshot: 'x'.repeat(4 * 1024 * 1024 + 1) }), undefined);
+  assert.throws(() => terminalScreenEvent({ generation: 1, sequence: 1, cols: 0, rows: 40, snapshot: '' }));
 });
 
 test('turn accepts optional trustedCaller and rejects a malformed one', () => {

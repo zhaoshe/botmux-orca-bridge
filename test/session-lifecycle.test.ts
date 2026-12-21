@@ -16,6 +16,8 @@ interface HarnessOptions {
   bot?: string;
   env?: NodeJS.ProcessEnv;
   parentFromRepo?: boolean;
+  /** Reuse an existing harness directory to test a provider restart. */
+  dir?: string;
 }
 
 class Harness {
@@ -28,7 +30,7 @@ class Harness {
   private readonly waiters: Array<{ predicate: (event: Event) => boolean; resolve: (event: Event) => void; reject: (error: Error) => void; timer: NodeJS.Timeout }> = [];
 
   constructor(options: HarnessOptions = {}) {
-    this.dir = mkdtempSync(join(tmpdir(), 'bridge-lifecycle-'));
+    this.dir = options.dir ?? mkdtempSync(join(tmpdir(), 'bridge-lifecycle-'));
     this.worldPath = join(this.dir, 'world.json');
     this.repoDir = join(this.dir, 'repo');
     mkdirSync(this.repoDir, { recursive: true });
@@ -151,6 +153,7 @@ test('handshake, start and turn complete with one worktree and one session', asy
     if (helloEvent.type === 'hello') {
       assert.equal(helloEvent.provider, 'orca');
       assert.ok(!helloEvent.capabilities.includes('cancel'), 'chat surface must not advertise cancel');
+      assert.ok(!helloEvent.capabilities.includes('terminal_screen'), 'agent target must not advertise terminal_screen');
     }
     h.send(start('s1', h.repoDir));
     const ready = await h.next((event) => event.type === 'ready');
@@ -170,6 +173,7 @@ test('handshake, start and turn complete with one worktree and one session', asy
       assert.equal(final.turnId, 'turn-1');
       assert.equal(final.content, 'Echo: hello there');
     }
+    assert.equal(h.events.some((event) => event.type === 'terminal_screen'), false, 'agent target never publishes terminal_screen');
     const world = h.world();
     assert.equal(world.worktrees.filter((row) => !row.isMainWorktree).length, 1);
     assert.equal(world.agents.length, 1);
@@ -710,9 +714,12 @@ test('bot-chat handshake advertises no cancel even on a terminal surface, and st
     if (helloEvent.type === 'hello') {
       assert.ok(!helloEvent.capabilities.includes('cancel'));
       assert.ok(helloEvent.capabilities.includes('turn'));
+      assert.ok(helloEvent.capabilities.includes('terminal_screen'));
+      assert.ok(!helloEvent.capabilities.includes('terminal_input'));
     }
     h.send(start('s1', h.repoDir));
     await h.next((event) => event.type === 'ready');
+    await h.next((event) => event.type === 'terminal_screen');
     const callsBeforeStatus = h.world().calls.length;
     h.send({ type: 'status', requestId: 'st1' });
     const status = await h.next((event) => event.type === 'status' && event.requestId === 'st1');
@@ -1041,5 +1048,169 @@ test('bot-chat invalid input fails closed before touching Orca', async () => {
     assert.equal(orchestrationSends(h).length, 1, 'only the valid start opening send reached Orca');
   } finally {
     await h.close();
+  }
+});
+
+function terminalScreens(h: Harness): Array<Extract<Event, { type: 'terminal_screen' }>> {
+  return h.events.filter((event): event is Extract<Event, { type: 'terminal_screen' }> => event.type === 'terminal_screen');
+}
+
+test('bot-chat publishes a terminal_screen transcript after ready and after final', async () => {
+  const h = new Harness({ target: 'bot-chat', env: { FAKE_ORCA_BOT_REPLY_TEXT: 'pong from bot' } });
+  try {
+    h.send(hello('h1'));
+    const helloEvent = await h.next((event) => event.type === 'hello');
+    if (helloEvent.type === 'hello') {
+      assert.ok(helloEvent.capabilities.includes('terminal_screen'));
+      assert.ok(!helloEvent.capabilities.includes('terminal_input'));
+    }
+    h.send(start('s1', h.repoDir));
+    const ready = await h.next((event) => event.type === 'ready');
+    assert.equal(ready.type, 'ready');
+    if (ready.type !== 'ready') return;
+    const afterReady = await h.next((event) => event.type === 'terminal_screen');
+    if (afterReady.type !== 'terminal_screen') return;
+    const chatId = String(ready.state.remoteSessionId);
+    const runId = String(ready.state.providerState?.runId);
+    assert.equal(afterReady.generation, ready.state.generation);
+    assert.equal(afterReady.cols, 120);
+    assert.equal(afterReady.rows, 40);
+    assert.ok(afterReady.snapshot.startsWith(`Orca 会话记录 · test-bot · chat ${chatId} · run ${runId}`));
+    assert.ok(afterReady.snapshot.includes('opened this chat'));
+    assert.ok(h.events.indexOf(ready) < h.events.indexOf(afterReady), 'terminal_screen follows ready');
+
+    const hiddenPrompt = [
+      '<botmux_routing>routing-secret</botmux_routing>',
+      '<botmux_builtin_skills>skills-secret</botmux_builtin_skills>',
+      '<identity>identity-secret</identity>',
+      '<session_id>session-secret</session_id>',
+      '<sender open_id="ou_secret" />',
+      '<mentions>mention-secret</mentions>',
+      '<available_bots>bots-secret</available_bots>',
+      '<botmux_formatting>format-secret</botmux_formatting>',
+      '<user_message>real user question</user_message>',
+    ].join('\n');
+    h.send({
+      ...turn('t1', 'turn-1', hiddenPrompt),
+      trustedCaller: { requestUserOpenId: 'ou_test', senderType: 'user' },
+    });
+    await h.next((event) => event.type === 'status' && event.status === 'busy');
+    const final = await h.next((event) => event.type === 'final' && event.turnId === 'turn-1');
+    assert.equal(final.type, 'final');
+    if (final.type !== 'final') return;
+    assert.equal(final.content, 'pong from bot');
+    const afterFinal = await h.next((event) => event.type === 'terminal_screen' && event.snapshot.includes('real user question'));
+    if (afterFinal.type !== 'terminal_screen') return;
+    assert.equal(afterFinal.generation, ready.state.generation);
+    assert.ok(afterFinal.sequence > afterReady.sequence, 'sequence is strictly increasing');
+    assert.ok(afterFinal.snapshot.includes('real user question'));
+    assert.ok(afterFinal.snapshot.includes('pong from bot'));
+    assert.ok(h.events.indexOf(final) < h.events.indexOf(afterFinal), 'terminal_screen follows final');
+    for (const secret of [
+      'routing-secret', 'skills-secret', 'identity-secret', 'session-secret', 'ou_secret',
+      'mention-secret', 'bots-secret', 'format-secret', '<user_message>', '[botmux IM sender',
+    ]) {
+      assert.ok(!afterFinal.snapshot.includes(secret), `snapshot must not leak ${secret}`);
+    }
+
+    h.send(turn('t2', 'turn-2', 'plain follow-up'));
+    await h.next((event) => event.type === 'status' && event.status === 'busy' && event.requestId === 't2');
+    await h.next((event) => event.type === 'final' && event.turnId === 'turn-2');
+    const afterSecond = await h.next((event) => event.type === 'terminal_screen' && event.snapshot.includes('plain follow-up'));
+    if (afterSecond.type !== 'terminal_screen') return;
+    assert.ok(!afterSecond.snapshot.includes('[botmux IM sender'), 'sender prefix is stripped without user_message');
+    assert.ok(afterSecond.sequence > afterFinal.sequence);
+
+    const screens = terminalScreens(h);
+    for (let i = 1; i < screens.length; i += 1) {
+      assert.ok((screens[i]?.sequence ?? 0) > (screens[i - 1]?.sequence ?? 0), 'terminal_screen sequences are strictly increasing');
+    }
+    for (const screen of screens) {
+      assert.equal(screen.generation, ready.state.generation);
+      assert.ok(screen.cols >= 1 && screen.cols <= 1000);
+      assert.ok(screen.rows >= 1 && screen.rows <= 1000);
+      assert.ok(Buffer.byteLength(screen.snapshot, 'utf8') <= 4 * 1024 * 1024);
+    }
+  } finally {
+    await h.close();
+  }
+});
+
+test('bot-chat terminal_screen sequence stays monotonic across provider restarts and rebuilds', async () => {
+  const h1 = new Harness({ target: 'bot-chat' });
+  let savedState: Extract<Event, { type: 'ready' }>['state'] | undefined;
+  let firstSequence = 0;
+  try {
+    h1.send(hello('h1'));
+    await h1.next((event) => event.type === 'hello');
+    h1.send(start('s1', h1.repoDir));
+    const ready = await h1.next((event) => event.type === 'ready');
+    if (ready.type !== 'ready') return;
+    savedState = ready.state;
+    const screen = await h1.next((event) => event.type === 'terminal_screen');
+    if (screen.type !== 'terminal_screen') return;
+    firstSequence = screen.sequence;
+  } finally {
+    await h1.close();
+  }
+
+  const h2 = new Harness({ target: 'bot-chat', dir: h1.dir });
+  try {
+    h2.send(hello('h2'));
+    await h2.next((event) => event.type === 'hello');
+    assert.ok(savedState);
+    h2.send({ type: 'resume', requestId: 'rs1', sessionId: 's1', cwd: h2.repoDir, state: savedState, resumeMode: 'reattach' });
+    const resumed = await h2.next((event) => event.type === 'ready' && event.requestId === 'rs1');
+    if (resumed.type !== 'ready') return;
+    assert.equal(resumed.state.generation, 1);
+    const resumedScreen = await h2.next((event) => event.type === 'terminal_screen');
+    if (resumedScreen.type !== 'terminal_screen') return;
+    assert.ok(resumedScreen.sequence > firstSequence, 'sequence continues after a provider restart');
+    assert.equal(resumedScreen.generation, 1);
+
+    h2.send({ type: 'resume', requestId: 'rs2', sessionId: 's1', cwd: h2.repoDir, state: resumed.state, resumeMode: 'rebuild' });
+    const rebuilt = await h2.next((event) => event.type === 'ready' && event.requestId === 'rs2');
+    if (rebuilt.type !== 'ready') return;
+    assert.equal(rebuilt.state.generation, 2);
+    const rebuiltScreen = await h2.next((event) => event.type === 'terminal_screen' && event.generation === 2);
+    if (rebuiltScreen.type !== 'terminal_screen') return;
+    assert.ok(rebuiltScreen.sequence > resumedScreen.sequence);
+    assert.ok(rebuiltScreen.snapshot.startsWith(`Orca 会话记录 · test-bot · chat ${String(rebuilt.state.remoteSessionId)}`));
+    assert.ok(rebuiltScreen.snapshot.includes('generation 2 opened this chat'));
+    assert.ok(!rebuiltScreen.snapshot.includes('generation 1 opened this chat'), 'old chat mail stays out of the rebuilt transcript');
+  } finally {
+    await h2.close();
+  }
+});
+
+test('a failed or empty inbox still publishes a terminal_screen and never fails the turn', async () => {
+  for (const env of [{ FAKE_ORCA_INBOX_FULL_FAIL: '1' }, { FAKE_ORCA_INBOX_FULL_EMPTY: '1' }]) {
+    const h = new Harness({ target: 'bot-chat', env: { ...env, FAKE_ORCA_BOT_REPLY_TEXT: 'still replies' } });
+    try {
+      h.send(hello('h1'));
+      await h.next((event) => event.type === 'hello');
+      h.send(start('s1', h.repoDir));
+      const ready = await h.next((event) => event.type === 'ready');
+      if (ready.type !== 'ready') return;
+      const initial = await h.next((event) => event.type === 'terminal_screen');
+      if (initial.type !== 'terminal_screen') return;
+      assert.equal(initial.generation, ready.state.generation);
+      assert.match(initial.snapshot, /transcript unavailable/);
+      assert.match(initial.snapshot, env.FAKE_ORCA_INBOX_FULL_FAIL ? /orchestration inbox failed/ : /no messages/);
+      assert.ok(Buffer.byteLength(initial.snapshot, 'utf8') < 4096, 'fallback snapshot stays small');
+
+      h.send(turn('t1', 'turn-1', 'does the turn still work'));
+      await h.next((event) => event.type === 'status' && event.status === 'busy');
+      const final = await h.next((event) => event.type === 'final' && event.turnId === 'turn-1');
+      assert.equal(final.type, 'final');
+      if (final.type === 'final') assert.equal(final.content, 'still replies');
+      assert.equal(h.events.some((event) => event.type === 'failure'), false, 'transcript trouble never fails the turn');
+      const afterFinal = await h.next((event) => event.type === 'terminal_screen' && event.sequence > initial.sequence);
+      if (afterFinal.type !== 'terminal_screen') return;
+      assert.match(afterFinal.snapshot, /transcript unavailable/);
+      assert.ok(afterFinal.sequence > initial.sequence);
+    } finally {
+      await h.close();
+    }
   }
 });

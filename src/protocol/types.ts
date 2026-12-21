@@ -13,6 +13,10 @@ export const PROVIDER = 'orca' as const;
 export const MAX_LINE_BYTES = 4 * 1024 * 1024;
 export const MAX_STATE_BYTES = 64 * 1024;
 
+/** Fixed grid for the bot-chat read-only transcript follower. */
+export const TERMINAL_SCREEN_COLS = 120;
+export const TERMINAL_SCREEN_ROWS = 40;
+
 /** Capabilities this provider can honestly advertise. */
 export const BASE_CAPABILITIES = [
   'start',
@@ -172,6 +176,17 @@ export interface FailureEvent extends EventBase {
   retryable: boolean;
 }
 
+/** Full-viewport snapshot relayed to the botmux Web Terminal. Botmux treats
+ * it as an authoritative replacement, not incremental PTY output. */
+export interface TerminalScreenEvent extends EventBase {
+  type: 'terminal_screen';
+  generation: number;
+  sequence: number;
+  cols: number;
+  rows: number;
+  snapshot: string;
+}
+
 export type RunnerStatus = 'starting' | 'ready' | 'busy' | 'closed' | 'detached' | 'error';
 
 export interface StatusEvent extends EventBase {
@@ -187,4 +202,5 @@ export type Event =
   | ProgressEvent
   | FinalEvent
   | FailureEvent
+  | TerminalScreenEvent
   | StatusEvent;

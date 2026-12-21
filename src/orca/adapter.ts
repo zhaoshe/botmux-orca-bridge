@@ -61,6 +61,8 @@ export interface OrchestrationMail {
   to?: string;
   subject?: string;
   body?: string;
+  sequence?: number;
+  createdAt?: string;
   handled?: boolean;
   payload?: Record<string, unknown>;
   threadId?: string;
@@ -198,6 +200,8 @@ function parseMail(raw: unknown): OrchestrationMail | undefined {
   const type = pickString(raw, ['type']);
   const subject = pickString(raw, ['subject']);
   const body = typeof raw.body === 'string' ? raw.body : undefined;
+  const sequence = pickNumber(raw, ['sequence']);
+  const createdAt = pickString(raw, ['created_at', 'createdAt']);
   const threadId = pickString(raw, ['thread_id', 'threadId']);
   const payload = parsePayload(raw.payload);
   let handled: boolean | undefined;
@@ -210,6 +214,8 @@ function parseMail(raw: unknown): OrchestrationMail | undefined {
     ...(to ? { to } : {}),
     ...(subject ? { subject } : {}),
     ...(body !== undefined ? { body } : {}),
+    ...(sequence !== undefined ? { sequence } : {}),
+    ...(createdAt ? { createdAt } : {}),
     ...(handled !== undefined ? { handled } : {}),
     ...(payload ? { payload } : {}),
     ...(threadId ? { threadId } : {}),
@@ -366,11 +372,12 @@ export class OrcaAdapter {
     });
   }
 
-  async orchestrationInbox(run: string, limit?: number): Promise<OrchestrationMail[]> {
+  async orchestrationInbox(run: string, options: { limit?: number; full?: boolean } = {}): Promise<OrchestrationMail[]> {
     const args = [
       'orchestration', 'inbox',
       '--run', normalizeRunId(run),
-      ...(limit ? ['--limit', String(limit)] : []),
+      ...(options.limit ? ['--limit', String(options.limit)] : []),
+      ...(options.full ? ['--full'] : []),
     ];
     const result = await this.cli.run(args);
     const body = expectOkValue(result, ErrorCodes.reconcile_failed, 'orchestration inbox');
