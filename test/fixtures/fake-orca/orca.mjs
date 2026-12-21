@@ -108,6 +108,7 @@ function loadWorld() {
     botChats: [],
     orchestrationMessages: [],
     pendingBotReplies: [],
+    pendingChatEntries: [],
     orchestrationRetries: {},
     lostReplyConsumed: {},
   };
@@ -163,6 +164,42 @@ function materializeBotReplies(world) {
     }
   }
   world.pendingBotReplies = remaining;
+}
+
+function materializeChatEntries(world) {
+  const now = Date.now();
+  const pending = Array.isArray(world.pendingChatEntries) ? world.pendingChatEntries : [];
+  const remaining = [];
+  for (const entry of pending) {
+    if (!entry || typeof entry !== 'object') continue;
+    if (entry.deliverAt > now) {
+      remaining.push(entry);
+      continue;
+    }
+    const chat = world.botChats.find((candidate) => candidate.id === entry.chatId);
+    if (chat) {
+      if (!Array.isArray(chat.entries)) chat.entries = [];
+      chat.entries.push(entry.entry);
+      chat.lastActivityAt = now;
+    }
+  }
+  world.pendingChatEntries = remaining;
+}
+
+function materializePending(world) {
+  materializeChatEntries(world);
+  materializeBotReplies(world);
+}
+
+function parseChatGrowth() {
+  const configured = process.env.FAKE_ORCA_CHAT_GROWTH;
+  if (!configured) return [];
+  try {
+    const parsed = JSON.parse(configured);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
 }
 
 function recordChatAssistantEntry(chat, text) {
@@ -253,7 +290,7 @@ function positional(args, flags) {
 
 function dispatch(args, world) {
   const [group, action, ...rest] = args;
-  materializeBotReplies(world);
+  materializePending(world);
   if (group === 'orchestration' && action === 'run-create') {
     const retryRequest = flag(args, '--retry-request');
     if (retryRequest) {
@@ -337,7 +374,9 @@ function dispatch(args, world) {
       sequence: world.orchestrationMessages.length + 1,
     };
     world.orchestrationMessages.push(question);
-    const delay = Number(process.env.FAKE_ORCA_BOT_REPLY_DELAY_MS ?? 0);
+    const delay = Number(chatArg === 'new'
+      ? (process.env.FAKE_ORCA_BOT_REPLY_DELAY_MS ?? 0)
+      : (process.env.FAKE_ORCA_TURN_REPLY_DELAY_MS ?? process.env.FAKE_ORCA_BOT_REPLY_DELAY_MS ?? 0));
     const replyBody = process.env.FAKE_ORCA_BOT_REPLY_TEXT
       ?? (process.env.FAKE_ORCA_BOT_REPLY_ECHO === '1' ? `Echo: ${body}` : 'pong');
     const reply = {
@@ -358,7 +397,19 @@ function dispatch(args, world) {
       sequence: world.orchestrationMessages.length + 1,
     };
     if (delay > 0) {
-      world.pendingBotReplies.push({ chatId: chat.id, message: reply, deliverAt: Date.now() + delay });
+      const sentAt = Date.now();
+      world.pendingBotReplies.push({ chatId: chat.id, message: reply, deliverAt: sentAt + delay });
+      // Turn questions can publish a growing chat transcript while the bot works.
+      if (chatArg !== 'new') {
+        const growth = parseChatGrowth();
+        growth.forEach((entry, index) => {
+          world.pendingChatEntries.push({
+            chatId: chat.id,
+            entry,
+            deliverAt: sentAt + Math.round((delay * (index + 1)) / (growth.length + 1)),
+          });
+        });
+      }
     } else {
       world.orchestrationMessages.push(reply);
       chat.lastSaid = replyBody;
@@ -392,7 +443,7 @@ function dispatch(args, world) {
     }
     const deadline = Date.now() + Math.max(0, timeoutMs);
     for (;;) {
-      materializeBotReplies(world);
+      materializePending(world);
       const messages = read();
       if (messages.length > 0) {
         if (!peek) for (const message of messages) message.handled = true;

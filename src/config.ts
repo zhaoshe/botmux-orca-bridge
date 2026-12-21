@@ -19,6 +19,7 @@ export interface Config {
   waitTimeoutS: number;
   maxTurnWaitS: number;
   pollMs: number;
+  progressPollMs: number;
   drainTimeoutS: number;
   logLevel: LogLevel;
   cliTimeoutMs: number;
@@ -73,6 +74,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     waitTimeoutS: intFromEnv(env, 'ORCA_BRIDGE_WAIT_TIMEOUT_S', 60, 1, 600),
     maxTurnWaitS: intFromEnv(env, 'ORCA_BRIDGE_MAX_TURN_WAIT_S', 1800, 1, 86400),
     pollMs: intFromEnv(env, 'ORCA_BRIDGE_POLL_MS', 1000, 50, 60000),
+    progressPollMs: intFromEnv(env, 'ORCA_BRIDGE_PROGRESS_POLL_MS', 3000, 0, 600000),
     drainTimeoutS: intFromEnv(env, 'ORCA_BRIDGE_DRAIN_TIMEOUT_S', 12, 1, 3600),
     logLevel: enumFromEnv(env, 'ORCA_BRIDGE_LOG_LEVEL', LOG_LEVELS, 'info'),
     cliTimeoutMs: intFromEnv(env, 'ORCA_BRIDGE_CLI_TIMEOUT_MS', 120000, 1000, 600000),

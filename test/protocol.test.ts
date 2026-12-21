@@ -134,3 +134,11 @@ test('bot-chat config requires ORCA_BRIDGE_BOT and keeps agent as the default ta
   assert.equal(botChat.target, 'bot-chat');
   assert.equal(botChat.botName, 'test-bot');
 });
+
+test('config parses the bot-chat progress poll interval', () => {
+  assert.equal(loadConfig({ HOME: '/tmp/bridge-home' }).progressPollMs, 3000);
+  const custom = loadConfig({ HOME: '/tmp/bridge-home', ORCA_BRIDGE_PROGRESS_POLL_MS: '250' });
+  assert.equal(custom.progressPollMs, 250);
+  assert.equal(loadConfig({ HOME: '/tmp/bridge-home', ORCA_BRIDGE_PROGRESS_POLL_MS: '0' }).progressPollMs, 0);
+  assert.throws(() => loadConfig({ HOME: '/tmp/bridge-home', ORCA_BRIDGE_PROGRESS_POLL_MS: '-1' }), /ORCA_BRIDGE_PROGRESS_POLL_MS/);
+});

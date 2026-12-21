@@ -1293,3 +1293,143 @@ test('agent read failure or empty entries still publishes the mail transcript', 
     }
   }
 });
+
+function progressEvents(h: Harness): Array<Extract<Event, { type: 'progress' }>> {
+  return h.events.filter((event): event is Extract<Event, { type: 'progress' }> => event.type === 'progress');
+}
+
+function agentReadCalls(h: Harness): number {
+  return h.world().calls.filter((call) => call.args[0] === 'agent' && call.args[1] === 'read').length;
+}
+
+test('bot-chat streams progress for new Orca chat entries during a turn', async () => {
+  const growth = [
+    { kind: 'tool', name: 'search', state: 'running' },
+    { kind: 'tool', name: 'search', state: 'completed' },
+    { kind: 'message', role: 'assistant', text: 'working on the whitelist' },
+  ];
+  const h = new Harness({
+    target: 'bot-chat',
+    env: {
+      FAKE_ORCA_TURN_REPLY_DELAY_MS: '1200',
+      FAKE_ORCA_CHAT_GROWTH: JSON.stringify(growth),
+      FAKE_ORCA_BOT_REPLY_TEXT: 'done from bot',
+      ORCA_BRIDGE_PROGRESS_POLL_MS: '50',
+    },
+  });
+  try {
+    h.send(hello('h1'));
+    await h.next((event) => event.type === 'hello');
+    h.send(start('s1', h.repoDir));
+    const ready = await h.next((event) => event.type === 'ready');
+    if (ready.type !== 'ready') return;
+    await h.next((event) => event.type === 'terminal_screen');
+
+    h.send(turn('t1', 'turn-1', 'check the whitelist'));
+    await h.next((event) => event.type === 'status' && event.status === 'busy');
+    const final = await h.next((event) => event.type === 'final' && event.turnId === 'turn-1');
+    assert.equal(final.type, 'final');
+    if (final.type !== 'final') return;
+    assert.equal(final.content, 'done from bot');
+
+    const progress = progressEvents(h);
+    assert.ok(progress.length >= 1, 'progress events were emitted');
+    assert.ok(progress.every((event) => event.turnId === 'turn-1'));
+    const content = progress.map((event) => event.content).join('');
+    for (const line of ['[tool search: running]', '[tool search: completed]', 'assistant: working on the whitelist']) {
+      assert.equal(content.split(line).length - 1, 1, `expected exactly one ${line}`);
+    }
+    const busyIndex = h.events.findIndex((event) => event.type === 'status' && event.status === 'busy');
+    const finalIndex = h.events.indexOf(final);
+    for (const event of progress) {
+      const index = h.events.indexOf(event);
+      assert.ok(index > busyIndex && index < finalIndex, 'progress sits between the busy ack and final');
+    }
+
+    await h.next((event) => event.type === 'terminal_screen' && event.snapshot.includes('check the whitelist'));
+    const readsAfterFinal = agentReadCalls(h);
+    const progressAfterFinal = progressEvents(h).length;
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    assert.equal(agentReadCalls(h), readsAfterFinal, 'no progress polling after final');
+    assert.equal(progressEvents(h).length, progressAfterFinal, 'no progress events after final');
+  } finally {
+    await h.close();
+  }
+});
+
+test('bot-chat progress stays with its own turn and does not leak into the next turn', async () => {
+  const growth = [
+    { kind: 'tool', name: 'search', state: 'completed' },
+    { kind: 'message', role: 'assistant', text: 'step done' },
+  ];
+  const h = new Harness({
+    target: 'bot-chat',
+    env: {
+      FAKE_ORCA_TURN_REPLY_DELAY_MS: '700',
+      FAKE_ORCA_CHAT_GROWTH: JSON.stringify(growth),
+      FAKE_ORCA_BOT_REPLY_TEXT: 'turn reply',
+      ORCA_BRIDGE_PROGRESS_POLL_MS: '50',
+    },
+  });
+  try {
+    h.send(hello('h1'));
+    await h.next((event) => event.type === 'hello');
+    h.send(start('s1', h.repoDir));
+    await h.next((event) => event.type === 'ready');
+    await h.next((event) => event.type === 'terminal_screen');
+
+    h.send(turn('t1', 'turn-1', 'first turn'));
+    await h.next((event) => event.type === 'status' && event.status === 'busy' && event.requestId === 't1');
+    const final1 = await h.next((event) => event.type === 'final' && event.turnId === 'turn-1');
+    const final1Index = h.events.indexOf(final1);
+    await h.next((event) => event.type === 'terminal_screen' && event.snapshot.includes('first turn'));
+
+    h.send(turn('t2', 'turn-2', 'second turn'));
+    await h.next((event) => event.type === 'status' && event.status === 'busy' && event.requestId === 't2');
+    const busy2Index = h.events.findIndex((event) => event.type === 'status' && event.status === 'busy' && event.requestId === 't2');
+    const final2 = await h.next((event) => event.type === 'final' && event.turnId === 'turn-2');
+    const final2Index = h.events.indexOf(final2);
+
+    const allProgress = progressEvents(h);
+    assert.ok(allProgress.some((event) => event.turnId === 'turn-1'));
+    assert.ok(allProgress.some((event) => event.turnId === 'turn-2'));
+    for (const event of allProgress) {
+      const index = h.events.indexOf(event);
+      if (event.turnId === 'turn-1') assert.ok(index < final1Index, 'turn-1 progress never moves into turn 2');
+      else if (event.turnId === 'turn-2') assert.ok(index > busy2Index && index < final2Index, 'turn-2 progress stays inside turn 2');
+      else assert.fail(`unexpected progress for turn ${event.turnId}`);
+    }
+  } finally {
+    await h.close();
+  }
+});
+
+test('bot-chat progress read failures do not fail the turn', async () => {
+  const h = new Harness({
+    target: 'bot-chat',
+    env: {
+      FAKE_ORCA_AGENT_READ_FAIL: '1',
+      FAKE_ORCA_TURN_REPLY_DELAY_MS: '300',
+      FAKE_ORCA_BOT_REPLY_TEXT: 'still replies',
+      ORCA_BRIDGE_PROGRESS_POLL_MS: '50',
+    },
+  });
+  try {
+    h.send(hello('h1'));
+    await h.next((event) => event.type === 'hello');
+    h.send(start('s1', h.repoDir));
+    await h.next((event) => event.type === 'ready');
+    await h.next((event) => event.type === 'terminal_screen');
+
+    h.send(turn('t1', 'turn-1', 'read failure turn'));
+    await h.next((event) => event.type === 'status' && event.status === 'busy');
+    const final = await h.next((event) => event.type === 'final' && event.turnId === 'turn-1');
+    assert.equal(final.type, 'final');
+    if (final.type === 'final') assert.equal(final.content, 'still replies');
+    assert.equal(h.events.some((event) => event.type === 'failure'), false);
+    assert.equal(progressEvents(h).length, 0, 'no progress when agent read keeps failing');
+    assert.ok(agentReadCalls(h) >= 2, 'the baseline and at least one poll were attempted');
+  } finally {
+    await h.close();
+  }
+});

@@ -13,17 +13,20 @@ import {
   type LaunchResult,
   type OrchestrationMail,
   type OrcaAdapter,
+  type ReadEntry,
 } from './orca/adapter.js';
 import {
   failureEvent,
   finalEvent,
   helloEvent,
+  progressEvent,
   readyEvent,
   statusEvent,
   terminalScreenEvent,
   capabilitiesFor,
 } from './protocol/validate.js';
 import type { BackendState, Command, Event, TrustedCaller } from './protocol/types.js';
+import { BotChatProgressTracker, startBotChatProgressPolling } from './progress.js';
 import { contentHash, type SessionState } from './state/store.js';
 import {
   renderBotChatTranscript,
@@ -1079,13 +1082,18 @@ export class SessionController {
   ): Promise<void> {
     const state = this.state;
     if (!state) return;
+    let stopProgress: (() => void) | undefined;
     try {
+      const progress = await this.startBotChatProgress(state, turnId);
+      stopProgress = progress.stop;
       let messageId = knownMessageId;
       if (!messageId) {
         if (content === undefined) throw new BridgeError(ErrorCodes.internal_error, 'turn content missing');
         messageId = await this.submitBotChatTurn(state, turnId, content, trustedCaller);
       }
       const reply = await this.awaitBotChatReply(state, turnId, messageId, active.abort.signal);
+      // No progress may follow the turn's terminal event.
+      stopProgress();
       if (active.cancelled || active.abandoned) return;
       delete state.lastTurn;
       state.status = 'ready';
@@ -1096,6 +1104,7 @@ export class SessionController {
       this.deps.emit(finalEvent(turnId, reply, this.toBackendState(state)));
       await this.queueBotChatScreen(state);
     } catch (error) {
+      stopProgress?.();
       if (active.cancelIntent) {
         delete state.lastTurn;
         this.save(state);
@@ -1140,8 +1149,37 @@ export class SessionController {
       this.save(state);
       this.failFrom(error, undefined, turnId);
     } finally {
+      stopProgress?.();
       if (this.activeTurn === active) this.activeTurn = undefined;
     }
+  }
+
+  /** Poll the Orca chat while a bot-chat turn waits and stream new entries as
+   * `progress`. The entries present when the turn starts are the baseline; a
+   * failed baseline read lets the first poll establish it instead. */
+  private async startBotChatProgress(state: SessionState, turnId: string): Promise<{ stop(): void }> {
+    const pollMs = this.deps.config.progressPollMs;
+    const chatId = state.chatId;
+    if (!chatId || pollMs <= 0) return { stop: () => {} };
+    let baseline: ReadEntry[] | undefined;
+    try {
+      baseline = (await this.deps.adapter.agentRead(chatId, TRANSCRIPT_AGENT_LIMIT)).entries;
+    } catch (error) {
+      this.deps.logger.warn('bot-chat progress baseline read failed; the first poll will set the baseline', {
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+    const tracker = new BotChatProgressTracker(baseline !== undefined ? { baseline } : {});
+    return startBotChatProgressPolling({
+      pollMs,
+      tracker,
+      read: async () => (await this.deps.adapter.agentRead(chatId, TRANSCRIPT_AGENT_LIMIT)).entries,
+      emit: (content) => {
+        if (this.activeTurn?.turnId !== turnId) return;
+        this.deps.emit(progressEvent(turnId, content));
+      },
+      logger: this.deps.logger,
+    });
   }
 
   private async submitBotChatTurn(state: SessionState, turnId: string, content: string, trustedCaller?: TrustedCaller): Promise<string> {
