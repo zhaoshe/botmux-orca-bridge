@@ -182,6 +182,33 @@ test('orchestration inbox --full requests the whole record and parses sequence a
   assert.equal(reply?.payload?.requestId, sent.messageId);
 });
 
+test('agent read parses tool name/state and message entries from an Orca chat', async () => {
+  const entries = [
+    { kind: 'message', role: 'user', text: 'run the checks' },
+    { kind: 'tool', name: 'search', state: 'completed' },
+    { kind: 'tool', name: 'shell' },
+    { kind: 'message', role: 'assistant', text: 'all green', tools: [{ name: 'nested', state: 'running' }] },
+    { kind: 'error', text: 'boom' },
+    { kind: 'approval', text: 'allow?', pending: true },
+  ];
+  const { adapter, world } = harness({ FAKE_ORCA_CHAT_ENTRIES: JSON.stringify(entries) });
+  const run = await adapter.runCreate('botmux bridge agent read');
+  await adapter.orchestrationSend({ bot: 'test-bot', chat: 'new', subject: 'botmux: read', body: 'hello', run: run.runId });
+  const chat = (await adapter.botChats('test-bot', false))[0];
+  assert.ok(chat);
+  const read = await adapter.agentRead(chat.id, 100);
+  assert.equal(read.entries.length, 6);
+  assert.deepEqual(read.entries[1], { kind: 'tool', name: 'search', state: 'completed' });
+  assert.deepEqual(read.entries[2], { kind: 'tool', name: 'shell' });
+  assert.equal(read.entries[3]?.role, 'assistant');
+  assert.equal(read.entries[3]?.tools?.[0]?.name, 'nested');
+  assert.equal(read.entries[3]?.tools?.[0]?.state, 'running');
+  assert.equal(read.entries[4]?.kind, 'error');
+  assert.equal(read.entries[5]?.pending, true);
+  const call = world().calls.find((entry: { args: string[] }) => entry.args[0] === 'agent' && entry.args[1] === 'read');
+  assert.deepEqual(call?.args, ['agent', 'read', chat.id, '--limit', '100']);
+});
+
 test('orchestration check wait returns timedOut and then receives a delayed reply', async () => {
   const { adapter } = harness({ FAKE_ORCA_BOT_REPLY_DELAY_MS: '400' });
   const run = await adapter.runCreate('botmux bridge wait');

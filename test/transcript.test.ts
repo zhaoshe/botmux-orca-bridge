@@ -154,3 +154,122 @@ test('falls back to a small explanatory snapshot when the inbox is unavailable o
   const empty = renderBotChatTranscript({ botName: 'test-bot', chatId: 'chat-1', runId: 'run-1', messages: [] });
   assert.equal(empty, `${header}\n\n--- no messages for this chat yet ---`);
 });
+
+test('appends the Orca chat record after the Run mail transcript', () => {
+  const snapshot = renderBotChatTranscript({
+    botName: 'test-bot',
+    chatId: 'chat-1',
+    runId: 'run-1',
+    messages: [mail({
+      id: 'm1',
+      type: 'question',
+      to: 'orca_session_id:chat-1',
+      body: 'hello',
+      sequence: 1,
+      createdAt: '2026-12-21T10:00:00.000Z',
+    })],
+    agent: {
+      entries: [
+        { kind: 'message', role: 'user', text: 'run the checks' },
+        { kind: 'tool', name: 'search', state: 'completed' },
+        { kind: 'tool', name: 'shell' },
+        { kind: 'message', role: 'assistant', text: 'all green' },
+        { kind: 'error', text: 'boom' },
+        { kind: 'approval', text: 'allow?', pending: true },
+        { kind: 'question', text: 'which branch?' },
+      ],
+    },
+  });
+  assert.equal(snapshot, [
+    header,
+    '',
+    '--- [2026-12-21 10:00:00Z] user ---',
+    'hello',
+    '',
+    '--- Orca chat 记录（最近 7 条）---',
+    'user: run the checks',
+    '[tool search: completed]',
+    '[tool shell]',
+    'assistant: all green',
+    '[error] boom',
+    '[approval, waiting for an answer] allow?',
+    '[question] which branch?',
+  ].join('\n'));
+});
+
+test('renders nested message tools, shortened notices and caps agent text', () => {
+  const snapshot = renderBotChatTranscript({
+    botName: 'test-bot',
+    chatId: 'chat-1',
+    runId: 'run-1',
+    messages: [],
+    mailError: 'the Run inbox has no messages yet',
+    agent: {
+      entries: [
+        { kind: 'message', role: 'assistant', text: 'y'.repeat(5000), tools: [{ name: 'search', state: 'completed' }], shortened: true },
+      ],
+      limited: true,
+    },
+  });
+  assert.ok(snapshot.includes('--- transcript unavailable ---\nthe Run inbox has no messages yet'));
+  assert.ok(snapshot.includes('--- Orca chat 记录（最近 1 条）---'));
+  assert.ok(snapshot.includes(`assistant: ${'y'.repeat(TRANSCRIPT_MAX_LINE_CHARS - 3)}...`));
+  assert.ok(snapshot.includes('[tool search: completed]'));
+  assert.ok(snapshot.includes('[shortened to fit; open it in Orca to see it whole]'));
+  assert.ok(snapshot.includes('[Some conversation content was omitted or shortened; open it in Orca to see more.]'));
+});
+
+test('notes an empty or failed Orca chat read without dropping the mail transcript', () => {
+  const empty = renderBotChatTranscript({
+    botName: 'test-bot',
+    chatId: 'chat-1',
+    runId: 'run-1',
+    messages: [mail({ id: 'm1', type: 'question', to: 'orca_session_id:chat-1', body: 'hello', sequence: 1 })],
+    agent: { entries: [] },
+  });
+  assert.ok(empty.includes('--- [unknown time] user ---\nhello'));
+  assert.ok(empty.endsWith('--- Orca chat 记录 ---\nno Orca chat entries yet'));
+
+  const failed = renderBotChatTranscript({
+    botName: 'test-bot',
+    chatId: 'chat-1',
+    runId: 'run-1',
+    messages: [mail({ id: 'm1', type: 'question', to: 'orca_session_id:chat-1', body: 'hello', sequence: 1 })],
+    agent: { entries: [], error: 'agent_no_transcript: no transcript\nline two' },
+  });
+  assert.ok(failed.includes('hello'));
+  assert.ok(failed.endsWith('--- Orca chat 记录 ---\nagent read failed: agent_no_transcript: no transcript line two'));
+});
+
+test('keeps the combined mail and Orca chat snapshot within the byte bound', () => {
+  const messages: OrchestrationMail[] = [];
+  for (let i = 0; i < 120; i += 1) {
+    messages.push(mail({
+      id: `m${i}`,
+      type: 'status',
+      from: 'orca_session_id:chat-1',
+      body: `mail-${i}-${'m'.repeat(1800)}`,
+      sequence: i + 1,
+    }));
+  }
+  const entries = Array.from({ length: 100 }, (_, i) => ({
+    kind: 'message',
+    role: 'assistant',
+    text: `agent-${i}-${'z'.repeat(1800)}`,
+  }));
+  const snapshot = renderBotChatTranscript({
+    botName: 'test-bot',
+    chatId: 'chat-1',
+    runId: 'run-1',
+    messages,
+    agent: { entries },
+  });
+  assert.ok(Buffer.byteLength(snapshot, 'utf8') <= TRANSCRIPT_MAX_BYTES);
+  assert.ok(snapshot.includes('--- Orca chat 记录（最近 100 条）---'));
+  assert.ok(snapshot.includes('agent-99-'));
+  assert.ok(!snapshot.includes('agent-0-'));
+  assert.ok(snapshot.includes('mail-119-'));
+  assert.ok(!snapshot.includes('mail-0-'));
+  assert.match(snapshot, /earlier messages? omitted/);
+  assert.match(snapshot, /earlier entries? omitted/);
+});

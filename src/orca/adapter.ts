@@ -101,15 +101,26 @@ export interface WaitResult {
   raw: unknown;
 }
 
+export interface ReadTool {
+  name?: string;
+  state?: string;
+}
+
 export interface ReadEntry {
   kind?: string;
   role?: string;
   text?: string;
+  name?: string;
+  state?: string;
+  pending?: boolean;
+  shortened?: boolean;
+  tools?: ReadTool[];
 }
 
 export interface ReadResult {
   entries: ReadEntry[];
   state?: string;
+  limited?: boolean;
   raw: unknown;
 }
 
@@ -660,14 +671,40 @@ export class OrcaAdapter {
       if (!isRecord(raw)) return [];
       const kind = pickString(raw, ['kind']);
       const role = pickString(raw, ['role']);
+      const name = pickString(raw, ['name']);
+      const state = pickString(raw, ['state']);
+      const pending = pickBoolean(raw, ['pending']);
+      const shortened = pickBoolean(raw, ['shortened']);
+      const tools = Array.isArray(raw.tools)
+        ? raw.tools.flatMap((tool) => {
+            if (!isRecord(tool)) return [];
+            const toolName = pickString(tool, ['name']);
+            const toolState = pickString(tool, ['state']);
+            return [{
+              ...(toolName ? { name: toolName } : {}),
+              ...(toolState ? { state: toolState } : {}),
+            }];
+          })
+        : undefined;
       return [{
         ...(kind ? { kind } : {}),
         ...(role ? { role } : {}),
         ...(typeof raw.text === 'string' ? { text: raw.text } : {}),
+        ...(name ? { name } : {}),
+        ...(state ? { state } : {}),
+        ...(pending !== undefined ? { pending } : {}),
+        ...(shortened !== undefined ? { shortened } : {}),
+        ...(tools && tools.length > 0 ? { tools } : {}),
       }];
     });
     const state = pickString(result, ['state']);
-    return { entries: parsed, ...(state ? { state } : {}), raw: result };
+    const limited = pickBoolean(result, ['limited']);
+    return {
+      entries: parsed,
+      ...(state ? { state } : {}),
+      ...(limited !== undefined ? { limited } : {}),
+      raw: result,
+    };
   }
 
   async terminalSend(handle: string, text: string, options?: { waitSubmitS?: number; retryRequest?: string }): Promise<{ requestId?: string; raw: Record<string, unknown> }> {

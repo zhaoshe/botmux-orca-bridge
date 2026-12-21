@@ -27,10 +27,11 @@ import type { BackendState, Command, Event, TrustedCaller } from './protocol/typ
 import { contentHash, type SessionState } from './state/store.js';
 import {
   renderBotChatTranscript,
-  unavailableBotChatTranscript,
+  TRANSCRIPT_AGENT_LIMIT,
   TRANSCRIPT_COLS,
   TRANSCRIPT_MAX_MESSAGES,
   TRANSCRIPT_ROWS,
+  type AgentTranscriptInput,
 } from './transcript.js';
 
 const execFileAsync = promisify(execFile);
@@ -586,25 +587,39 @@ export class SessionController {
     return run;
   }
 
-  /** Publish the bot-chat conversation as a read-only terminal_screen. Any
-   * inbox failure degrades to a small explanatory snapshot, never a turn
-   * failure. */
+  /** Publish the bot-chat conversation as a read-only terminal_screen: the Run
+   * mail transcript plus the Orca chat's own entries. Either read failing
+   * degrades to an explanatory line, never a turn failure. */
   private async emitBotChatScreen(state: SessionState): Promise<void> {
     if (state.target !== 'bot-chat') return;
     const botName = state.botName;
     const chatId = state.chatId;
     const runId = state.runId;
     if (!botName || !chatId || !runId) return;
+    const [inboxResult, agentResult] = await Promise.allSettled([
+      this.deps.adapter.orchestrationInbox(runId, { full: true, limit: TRANSCRIPT_MAX_MESSAGES }),
+      this.deps.adapter.agentRead(chatId, TRANSCRIPT_AGENT_LIMIT),
+    ]);
+    let agent: AgentTranscriptInput;
+    if (agentResult.status === 'fulfilled') {
+      agent = {
+        entries: agentResult.value.entries,
+        ...(agentResult.value.limited !== undefined ? { limited: agentResult.value.limited } : {}),
+      };
+    } else {
+      const reason = agentResult.reason instanceof Error ? agentResult.reason.message : String(agentResult.reason);
+      this.deps.logger.warn('bot-chat Orca chat read failed; publishing the mail transcript without it', { message: reason });
+      agent = { entries: [], error: reason };
+    }
     let snapshot: string;
-    try {
-      const messages = await this.deps.adapter.orchestrationInbox(runId, { full: true, limit: TRANSCRIPT_MAX_MESSAGES });
-      snapshot = messages.length === 0
-        ? unavailableBotChatTranscript({ botName, chatId, runId, reason: 'the Run inbox has no messages yet' })
-        : renderBotChatTranscript({ botName, chatId, runId, messages });
-    } catch (error) {
-      const reason = error instanceof Error ? error.message : String(error);
+    if (inboxResult.status === 'rejected') {
+      const reason = inboxResult.reason instanceof Error ? inboxResult.reason.message : String(inboxResult.reason);
       this.deps.logger.warn('bot-chat transcript read failed; publishing an unavailable snapshot', { message: reason });
-      snapshot = unavailableBotChatTranscript({ botName, chatId, runId, reason: `orchestration inbox failed: ${reason}` });
+      snapshot = renderBotChatTranscript({ botName, chatId, runId, messages: [], mailError: `orchestration inbox failed: ${reason}`, agent });
+    } else if (inboxResult.value.length === 0) {
+      snapshot = renderBotChatTranscript({ botName, chatId, runId, messages: [], mailError: 'the Run inbox has no messages yet', agent });
+    } else {
+      snapshot = renderBotChatTranscript({ botName, chatId, runId, messages: inboxResult.value, agent });
     }
     const sequence = Math.max(Date.now(), (state.lastScreenSequence ?? 0) + 1, this.lastScreenSequence + 1);
     this.lastScreenSequence = sequence;

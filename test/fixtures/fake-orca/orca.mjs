@@ -159,9 +159,28 @@ function materializeBotReplies(world) {
     if (chat) {
       chat.lastSaid = entry.message.body;
       chat.lastActivityAt = now;
+      recordChatAssistantEntry(chat, entry.message.body);
     }
   }
   world.pendingBotReplies = remaining;
+}
+
+function recordChatAssistantEntry(chat, text) {
+  if (!Array.isArray(chat.entries)) chat.entries = [];
+  chat.entries.push({ kind: 'message', role: 'assistant', text });
+}
+
+function chatEntriesForRead(chat) {
+  const configured = process.env.FAKE_ORCA_CHAT_ENTRIES;
+  if (configured) {
+    try {
+      const parsed = JSON.parse(configured);
+      if (Array.isArray(parsed)) return parsed;
+    } catch {
+      // Fall through to the entries recorded by the fake world.
+    }
+  }
+  return Array.isArray(chat.entries) ? chat.entries : [];
 }
 
 function shouldLoseReply(world, kinds) {
@@ -284,6 +303,7 @@ function dispatch(args, world) {
         home: false,
         self: false,
         closed: false,
+        entries: [],
       };
       world.botChats.push(chat);
     } else {
@@ -343,6 +363,7 @@ function dispatch(args, world) {
       world.orchestrationMessages.push(reply);
       chat.lastSaid = replyBody;
       chat.lastActivityAt = Date.now();
+      recordChatAssistantEntry(chat, replyBody);
     }
     const requestId = `send-${randomUUID()}`;
     const result = { messageId, next: 'the bot answers by mail in the Run inbox' };
@@ -417,7 +438,7 @@ function dispatch(args, world) {
     const chats = world.botChats
       .filter((candidate) => (!botName || candidate.bot === botName) && (all || candidate.closed !== true))
       .sort((a, b) => (b.lastActivityAt ?? 0) - (a.lastActivityAt ?? 0))
-      .map(({ bot, ...chat }) => chat);
+      .map(({ bot, entries, ...chat }) => chat);
     return { bot: botName ?? null, chats };
   }
   if (group === 'repo' && action === 'list') return { repos: world.repos };
@@ -568,10 +589,15 @@ function dispatch(args, world) {
   if (group === 'agent' && action === 'read') {
     const id = normalizeSession(positional(rest, ['--limit'])[0]);
     const limit = Number(flag(args, '--limit') ?? 20);
+    if (process.env.FAKE_ORCA_AGENT_READ_FAIL === '1') fail('agent_no_transcript', `no transcript for ${id}`);
     const agent = world.agents.find((candidate) => candidate.orcaSessionId === id);
-    if (!agent) fail('not_found', `no agent ${id}`);
-    settleIfDue(world, agent);
-    return { orcaSessionId: agent.orcaSessionId, entries: agent.entries.slice(-limit), state: agent.state };
+    if (agent) {
+      settleIfDue(world, agent);
+      return { orcaSessionId: agent.orcaSessionId, entries: agent.entries.slice(-limit), state: agent.state };
+    }
+    const chat = world.botChats.find((candidate) => normalizeChatId(candidate.id) === id);
+    if (!chat) fail('not_found', `no agent ${id}`);
+    return { orcaSessionId: chat.id, entries: chatEntriesForRead(chat).slice(-limit), state: 'done' };
   }
   if (group === 'terminal' && action === 'send') {
     const retryRequest = flag(args, '--retry-request');

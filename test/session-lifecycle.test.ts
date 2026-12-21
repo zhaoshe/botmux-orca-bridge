@@ -1077,6 +1077,8 @@ test('bot-chat publishes a terminal_screen transcript after ready and after fina
     assert.equal(afterReady.rows, 40);
     assert.ok(afterReady.snapshot.startsWith(`Orca 会话记录 · test-bot · chat ${chatId} · run ${runId}`));
     assert.ok(afterReady.snapshot.includes('opened this chat'));
+    assert.ok(afterReady.snapshot.includes('--- Orca chat 记录（最近 1 条）---'));
+    assert.ok(afterReady.snapshot.includes('assistant: pong from bot'));
     assert.ok(h.events.indexOf(ready) < h.events.indexOf(afterReady), 'terminal_screen follows ready');
 
     const hiddenPrompt = [
@@ -1105,6 +1107,8 @@ test('bot-chat publishes a terminal_screen transcript after ready and after fina
     assert.ok(afterFinal.sequence > afterReady.sequence, 'sequence is strictly increasing');
     assert.ok(afterFinal.snapshot.includes('real user question'));
     assert.ok(afterFinal.snapshot.includes('pong from bot'));
+    assert.ok(afterFinal.snapshot.includes('--- Orca chat 记录（最近 2 条）---'));
+    assert.ok(afterFinal.snapshot.includes('assistant: pong from bot'));
     assert.ok(h.events.indexOf(final) < h.events.indexOf(afterFinal), 'terminal_screen follows final');
     for (const secret of [
       'routing-secret', 'skills-secret', 'identity-secret', 'session-secret', 'ou_secret',
@@ -1119,6 +1123,7 @@ test('bot-chat publishes a terminal_screen transcript after ready and after fina
     const afterSecond = await h.next((event) => event.type === 'terminal_screen' && event.snapshot.includes('plain follow-up'));
     if (afterSecond.type !== 'terminal_screen') return;
     assert.ok(!afterSecond.snapshot.includes('[botmux IM sender'), 'sender prefix is stripped without user_message');
+    assert.ok(afterSecond.snapshot.includes('--- Orca chat 记录（最近 3 条）---'));
     assert.ok(afterSecond.sequence > afterFinal.sequence);
 
     const screens = terminalScreens(h);
@@ -1209,6 +1214,80 @@ test('a failed or empty inbox still publishes a terminal_screen and never fails 
       if (afterFinal.type !== 'terminal_screen') return;
       assert.match(afterFinal.snapshot, /transcript unavailable/);
       assert.ok(afterFinal.sequence > initial.sequence);
+    } finally {
+      await h.close();
+    }
+  }
+});
+
+test('bot-chat terminal_screen appends Orca chat tool entries after the mail transcript', async () => {
+  const chatEntries = [
+    { kind: 'tool', name: 'search', state: 'completed' },
+    { kind: 'tool', name: 'shell', state: 'completed' },
+    { kind: 'message', role: 'assistant', text: '白名单测试已创建并回复给主人的 agent：done' },
+  ];
+  const h = new Harness({ target: 'bot-chat', env: { FAKE_ORCA_CHAT_ENTRIES: JSON.stringify(chatEntries) } });
+  try {
+    h.send(hello('h1'));
+    await h.next((event) => event.type === 'hello');
+    h.send(start('s1', h.repoDir));
+    const ready = await h.next((event) => event.type === 'ready');
+    if (ready.type !== 'ready') return;
+    const initial = await h.next((event) => event.type === 'terminal_screen');
+    if (initial.type !== 'terminal_screen') return;
+    assert.ok(initial.snapshot.includes('--- Orca chat 记录（最近 3 条）---'));
+    assert.ok(initial.snapshot.includes('[tool search: completed]'));
+    assert.ok(initial.snapshot.includes('[tool shell: completed]'));
+    assert.ok(initial.snapshot.includes('assistant: 白名单测试已创建并回复给主人的 agent：done'));
+    const mailIndex = initial.snapshot.indexOf('opened this chat');
+    const chatIndex = initial.snapshot.indexOf('--- Orca chat 记录');
+    assert.ok(mailIndex !== -1 && chatIndex > mailIndex, 'Orca chat record follows the Run mail transcript');
+
+    const readCall = h.world().calls.find((call) => call.args[0] === 'agent' && call.args[1] === 'read');
+    assert.ok(readCall, 'emitBotChatScreen called agent read');
+    assert.equal(readCall?.args[2], String(ready.state.remoteSessionId));
+    assert.equal(readCall?.args[readCall.args.indexOf('--limit') + 1], '100');
+
+    h.send(turn('t1', 'turn-1', 'check the whitelist'));
+    await h.next((event) => event.type === 'status' && event.status === 'busy');
+    await h.next((event) => event.type === 'final' && event.turnId === 'turn-1');
+    const afterFinal = await h.next((event) => event.type === 'terminal_screen' && event.snapshot.includes('check the whitelist'));
+    if (afterFinal.type !== 'terminal_screen') return;
+    assert.ok(afterFinal.snapshot.includes('[tool search: completed]'));
+    assert.ok(afterFinal.snapshot.includes('assistant: 白名单测试已创建并回复给主人的 agent：done'));
+    assert.ok(afterFinal.snapshot.includes('pong'), 'mail transcript reply is still present');
+  } finally {
+    await h.close();
+  }
+});
+
+test('agent read failure or empty entries still publishes the mail transcript', async () => {
+  for (const env of [{ FAKE_ORCA_AGENT_READ_FAIL: '1' }, { FAKE_ORCA_CHAT_ENTRIES: '[]' }]) {
+    const h = new Harness({ target: 'bot-chat', env: { ...env, FAKE_ORCA_BOT_REPLY_TEXT: 'still replies' } });
+    try {
+      h.send(hello('h1'));
+      await h.next((event) => event.type === 'hello');
+      h.send(start('s1', h.repoDir));
+      const ready = await h.next((event) => event.type === 'ready');
+      if (ready.type !== 'ready') return;
+      const initial = await h.next((event) => event.type === 'terminal_screen');
+      if (initial.type !== 'terminal_screen') return;
+      assert.ok(initial.snapshot.startsWith(`Orca 会话记录 · test-bot · chat ${String(ready.state.remoteSessionId)}`));
+      assert.ok(initial.snapshot.includes('opened this chat'), 'mail transcript is still present');
+      assert.ok(initial.snapshot.includes('--- Orca chat 记录 ---'));
+      if (env.FAKE_ORCA_AGENT_READ_FAIL) assert.match(initial.snapshot, /agent read failed: agent_no_transcript/);
+      else assert.ok(initial.snapshot.includes('no Orca chat entries yet'));
+
+      h.send(turn('t1', 'turn-1', 'turn after read trouble'));
+      await h.next((event) => event.type === 'status' && event.status === 'busy');
+      const final = await h.next((event) => event.type === 'final' && event.turnId === 'turn-1');
+      assert.equal(final.type, 'final');
+      if (final.type === 'final') assert.equal(final.content, 'still replies');
+      assert.equal(h.events.some((event) => event.type === 'failure'), false);
+      const afterFinal = await h.next((event) => event.type === 'terminal_screen' && event.snapshot.includes('turn after read trouble'));
+      if (afterFinal.type !== 'terminal_screen') return;
+      assert.ok(afterFinal.snapshot.includes('still replies'));
+      assert.ok(afterFinal.snapshot.includes('--- Orca chat 记录 ---'));
     } finally {
       await h.close();
     }
