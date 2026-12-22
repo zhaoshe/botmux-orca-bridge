@@ -26,7 +26,11 @@ import {
   capabilitiesFor,
 } from './protocol/validate.js';
 import type { BackendState, Command, Event, TrustedCaller } from './protocol/types.js';
-import { BotChatProgressTracker, startBotChatProgressPolling } from './progress.js';
+import {
+  BotChatProgressTracker,
+  isBotChatProgressEntry,
+  startBotChatProgressPolling,
+} from './progress.js';
 import {
   findBotChatFinalInMail,
   formatBotChatProtocolBlock,
@@ -1062,7 +1066,9 @@ export class SessionController {
     }
     let stopProgress: (() => void) | undefined;
     try {
-      const progress = await this.startBotChatProgress(state, turnId);
+      const structuredProgress = state.lastTurn?.protocolVersion === 1
+        && Boolean(state.lastTurn.requestTag);
+      const progress = await this.startBotChatProgress(state, turnId, structuredProgress);
       stopProgress = progress.stop;
       let messageId = knownMessageId;
       if (!messageId) {
@@ -1142,13 +1148,19 @@ export class SessionController {
   /** Poll the Orca chat while a bot-chat turn waits and stream new entries as
    * `progress`. The entries present when the turn starts are the baseline; a
    * failed baseline read lets the first poll establish it instead. */
-  private async startBotChatProgress(state: SessionState, turnId: string): Promise<{ stop(): void }> {
+  private async startBotChatProgress(
+    state: SessionState,
+    turnId: string,
+    structured: boolean,
+  ): Promise<{ stop(): void }> {
     const pollMs = this.deps.config.progressPollMs;
     const chatId = state.chatId;
     if (!chatId || pollMs <= 0) return { stop: () => {} };
+    const filter = (entries: readonly ReadEntry[]): ReadEntry[] =>
+      structured ? entries.filter(isBotChatProgressEntry) : [...entries];
     let baseline: ReadEntry[] | undefined;
     try {
-      baseline = (await this.deps.adapter.agentRead(chatId, TRANSCRIPT_AGENT_LIMIT)).entries;
+      baseline = filter((await this.deps.adapter.agentRead(chatId, TRANSCRIPT_AGENT_LIMIT)).entries);
     } catch (error) {
       this.deps.logger.warn('bot-chat progress baseline read failed; the first poll will set the baseline', {
         message: error instanceof Error ? error.message : String(error),
@@ -1158,7 +1170,7 @@ export class SessionController {
     return startBotChatProgressPolling({
       pollMs,
       tracker,
-      read: async () => (await this.deps.adapter.agentRead(chatId, TRANSCRIPT_AGENT_LIMIT)).entries,
+      read: async () => filter((await this.deps.adapter.agentRead(chatId, TRANSCRIPT_AGENT_LIMIT)).entries),
       emit: (content) => {
         if (this.activeTurn?.turnId !== turnId) return;
         this.deps.emit(progressEvent(turnId, content));

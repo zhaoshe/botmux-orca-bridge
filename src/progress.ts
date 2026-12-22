@@ -27,6 +27,16 @@ export function entriesEqual(a: ReadEntry, b: ReadEntry): boolean {
     && toolsEqual(a.tools, b.tools);
 }
 
+/** Protocol-v1 turns already have a structured progress channel. Keep the
+ * transcript poller as a fallback for visible assistant text, but never turn
+ * the injected user prompt, tool-state lines, or the final sentinel into card
+ * progress. */
+export function isBotChatProgressEntry(entry: ReadEntry): boolean {
+  if (entry.kind !== 'message' || entry.role !== 'assistant') return false;
+  const text = entry.text?.trim() ?? '';
+  return text.length > 0 && text !== 'BOTMUX_NOTHING_TO_SEND';
+}
+
 /** Entries after `previous`, tolerating the newest-N window sliding.
  * `agent read --limit 100` drops the oldest entries as the chat grows, so the
  * overlap is the longest suffix of `previous` that is a prefix of `current`. */

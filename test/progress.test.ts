@@ -4,6 +4,7 @@ import type { Logger } from '../src/log.js';
 import type { ReadEntry } from '../src/orca/adapter.js';
 import {
   BotChatProgressTracker,
+  isBotChatProgressEntry,
   newEntriesSince,
   startBotChatProgressPolling,
 } from '../src/progress.js';
@@ -66,6 +67,14 @@ test('progress tracker emits only new entries and renders them like the transcri
     { kind: 'message', role: 'assistant', text: 'all green' },
     { kind: 'error', text: 'boom' },
   ]), []);
+});
+
+test('structured bot-chat progress ignores prompts, tool states and the final sentinel', () => {
+  assert.equal(isBotChatProgressEntry({ kind: 'message', role: 'user', text: '<user_message>hello</user_message>' }), false);
+  assert.equal(isBotChatProgressEntry({ kind: 'tool', name: 'shell', state: 'completed' }), false);
+  assert.equal(isBotChatProgressEntry({ kind: 'error', text: 'boom' }), false);
+  assert.equal(isBotChatProgressEntry({ kind: 'message', role: 'assistant', text: 'BOTMUX_NOTHING_TO_SEND' }), false);
+  assert.equal(isBotChatProgressEntry({ kind: 'message', role: 'assistant', text: 'working on step 2' }), true);
 });
 
 test('progress tracker sets the baseline on its first read when none was captured', () => {

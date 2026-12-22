@@ -1308,8 +1308,13 @@ function agentReadCalls(h: Harness): number {
   return h.world().calls.filter((call) => call.args[0] === 'agent' && call.args[1] === 'read').length;
 }
 
-test('bot-chat streams progress for new Orca chat entries during a turn', async () => {
+test('bot-chat streams assistant progress but filters raw prompts and tool states during a turn', async () => {
   const growth = [
+    {
+      kind: 'message',
+      role: 'user',
+      text: '──── From: RUN (question) ────\n<user_message>check the whitelist</user_message>\n<botmux_bridge_protocol>{"schema":"botmux-orca-bridge.bot-chat.v1"}</botmux_bridge_protocol>',
+    },
     { kind: 'tool', name: 'search', state: 'running' },
     { kind: 'tool', name: 'search', state: 'completed' },
     { kind: 'message', role: 'assistant', text: 'working on the whitelist' },
@@ -1342,9 +1347,16 @@ test('bot-chat streams progress for new Orca chat entries during a turn', async 
     assert.ok(progress.length >= 1, 'progress events were emitted');
     assert.ok(progress.every((event) => event.turnId === 'turn-1'));
     const content = progress.map((event) => event.content).join('');
-    for (const line of ['[tool search: running]', '[tool search: completed]', 'assistant: working on the whitelist']) {
-      assert.equal(content.split(line).length - 1, 1, `expected exactly one ${line}`);
+    for (const line of [
+      '[tool search: running]',
+      '[tool search: completed]',
+      '<user_message>',
+      '<botmux_bridge_protocol>',
+      '──── From: RUN',
+    ]) {
+      assert.equal(content.includes(line), false, `unexpected transcript progress: ${line}`);
     }
+    assert.equal(content.split('assistant: working on the whitelist').length - 1, 1);
     const busyIndex = h.events.findIndex((event) => event.type === 'status' && event.status === 'busy');
     const finalIndex = h.events.indexOf(final);
     for (const event of progress) {
@@ -1358,6 +1370,51 @@ test('bot-chat streams progress for new Orca chat entries during a turn', async 
     await new Promise((resolve) => setTimeout(resolve, 400));
     assert.equal(agentReadCalls(h), readsAfterFinal, 'no progress polling after final');
     assert.equal(progressEvents(h).length, progressAfterFinal, 'no progress events after final');
+  } finally {
+    await h.close();
+  }
+});
+
+test('bot-chat protocol v1 progress keeps structured updates clean of raw prompt and tool markers', async () => {
+  const growth = [
+    {
+      kind: 'message',
+      role: 'user',
+      text: '──── From: RUN (question) ────\n<user_message>run the arithmetic</user_message>\n<botmux_bridge_protocol>{"schema":"botmux-orca-bridge.bot-chat.v1"}</botmux_bridge_protocol>',
+    },
+    { kind: 'tool', name: 'shell', state: 'completed' },
+    { kind: 'tool', name: 'shell', state: 'running' },
+    { kind: 'message', role: 'assistant', text: 'BOTMUX_NOTHING_TO_SEND' },
+  ];
+  const h = new Harness({
+    target: 'bot-chat',
+    env: {
+      FAKE_ORCA_TURN_REPLY_DELAY_MS: '900',
+      FAKE_ORCA_CHAT_GROWTH: JSON.stringify(growth),
+      FAKE_ORCA_BOT_PROGRESS_TEXTS: JSON.stringify(['SYNTH_PROGRESS_1', 'SYNTH_PROGRESS_2']),
+      FAKE_ORCA_BOT_REPLY_TEXT: 'SYNTH_FINAL',
+      ORCA_BRIDGE_PROGRESS_POLL_MS: '50',
+    },
+  });
+  try {
+    h.send(hello('h1'));
+    await h.next((event) => event.type === 'hello');
+    h.send(start('s1', h.repoDir));
+    await h.next((event) => event.type === 'ready');
+    await h.next((event) => event.type === 'terminal_screen');
+    h.send(turn('t1', 'turn-1', 'run the arithmetic'));
+    await h.next((event) => event.type === 'status' && event.status === 'busy');
+    const final = await h.next((event) => event.type === 'final' && event.turnId === 'turn-1');
+    if (final.type !== 'final') return;
+    assert.equal(final.content, 'SYNTH_FINAL');
+    const progress = progressEvents(h).filter((event) => event.turnId === 'turn-1');
+    const joined = progress.map((event) => event.content).join('\n');
+    assert.ok(joined.includes('SYNTH_PROGRESS_1'));
+    assert.ok(joined.includes('SYNTH_PROGRESS_2'));
+    for (const line of ['<user_message>', '<botmux_bridge_protocol>', '[tool shell', 'BOTMUX_NOTHING_TO_SEND', '──── From: RUN']) {
+      assert.equal(joined.includes(line), false, `internal transcript text leaked into card progress: ${line}`);
+    }
+    assert.equal(finalEvents(h, 'turn-1').length, 1);
   } finally {
     await h.close();
   }
