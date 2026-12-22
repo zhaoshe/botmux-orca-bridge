@@ -6,6 +6,13 @@ import { renderAgentEntry } from './transcript.js';
 export const PROGRESS_MAX_BYTES = 64 * 1024;
 export const PROGRESS_MAX_ENTRIES = 100;
 
+/** Progress events are complete updates on the bridge side. Terminate each
+ * event at a line boundary so stream consumers that concatenate chunks never
+ * join two updates; preserve content and any existing trailing newlines. */
+export function formatProgressEventContent(content: string): string {
+  return content.endsWith('\n') ? content : `${content}\n`;
+}
+
 function toolsEqual(a: readonly ReadTool[] | undefined, b: readonly ReadTool[] | undefined): boolean {
   const left = a ?? [];
   const right = b ?? [];
@@ -153,7 +160,7 @@ export function startBotChatProgressPolling(options: BotChatProgressPollerOption
       const lines = options.tracker.diff(entries);
       if (lines.length > 0) {
         try {
-          options.emit(`${lines.join('\n')}\n`);
+          options.emit(formatProgressEventContent(lines.join('\n')));
         } catch (error) {
           options.logger.warn('bot-chat progress emit failed; stopping progress polling', {
             message: error instanceof Error ? error.message : String(error),

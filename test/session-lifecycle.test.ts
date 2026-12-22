@@ -1662,6 +1662,53 @@ test('bot-chat protocol v1 ignores legacy progress replies and streams structure
   }
 });
 
+test('bot-chat protocol v1 keeps a line boundary between consecutive structured progress updates', async () => {
+  const progressTexts = ['1到20的和：210', '平方和：2870', '立方和：44100'];
+  const h = new Harness({
+    target: 'bot-chat',
+    env: {
+      FAKE_ORCA_TURN_REPLY_DELAY_MS: '900',
+      FAKE_ORCA_BOT_PROGRESS_TEXTS: JSON.stringify(progressTexts),
+      FAKE_ORCA_BOT_REPLY_TEXT: '汇总：1到20的和 = 210，平方和 = 2870，立方和 = 44100。',
+      ORCA_BRIDGE_PROGRESS_POLL_MS: '50',
+    },
+  });
+  try {
+    h.send(hello('h1'));
+    await h.next((event) => event.type === 'hello');
+    h.send(start('s1', h.repoDir));
+    await h.next((event) => event.type === 'ready');
+    await h.next((event) => event.type === 'terminal_screen');
+    h.send(turn('t1', 'turn-1', 'three arithmetic progress updates'));
+    const busy = await h.next((event) => event.type === 'status' && event.status === 'busy' && event.requestId === 't1');
+    const final = await h.next((event) => event.type === 'final' && event.turnId === 'turn-1');
+    if (final.type !== 'final') return;
+    assert.equal(final.content, '汇总：1到20的和 = 210，平方和 = 2870，立方和 = 44100。');
+    const progress = progressEvents(h).filter((event) => event.turnId === 'turn-1');
+    const busyIndex = h.events.indexOf(busy);
+    const finalIndex = h.events.indexOf(final);
+    assert.equal(progress.length, progressTexts.length);
+    for (const event of progress) {
+      const index = h.events.indexOf(event);
+      assert.ok(index > busyIndex && index < finalIndex, 'progress sits after busy ACK and before final');
+    }
+    // The botmux card consumer concatenates Remote Runner progress chunks
+    // verbatim. Its output must contain three distinct lines, not one joined
+    // line such as "1到20的和：210平方和：2870立方和：44100".
+    const renderedCardText = progress.map((event) => event.content).join('');
+    assert.deepEqual(renderedCardText.trimEnd().split('\n'), progressTexts);
+    for (const event of progress) {
+      assert.ok(event.content.endsWith('\n'), 'each structured progress event ends at a line boundary');
+    }
+    assert.equal(finalEvents(h, 'turn-1').length, 1);
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    assert.equal(finalEvents(h, 'turn-1').length, 1, 'final is delivered once');
+    assert.equal(progressEvents(h).filter((event) => event.turnId === 'turn-1').length, progress.length, 'no late progress after final');
+  } finally {
+    await h.close();
+  }
+});
+
 test('bot-chat protocol v1 rejects wrong turn, generation, request, source, type and thread messages', async () => {
   const h = new Harness({
     target: 'bot-chat',

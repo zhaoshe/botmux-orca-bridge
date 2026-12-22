@@ -4,6 +4,7 @@ import type { Logger } from '../src/log.js';
 import type { ReadEntry } from '../src/orca/adapter.js';
 import {
   BotChatProgressTracker,
+  formatProgressEventContent,
   isBotChatProgressEntry,
   newEntriesSince,
   startBotChatProgressPolling,
@@ -75,6 +76,13 @@ test('structured bot-chat progress ignores prompts, tool states and the final se
   assert.equal(isBotChatProgressEntry({ kind: 'error', text: 'boom' }), false);
   assert.equal(isBotChatProgressEntry({ kind: 'message', role: 'assistant', text: 'BOTMUX_NOTHING_TO_SEND' }), false);
   assert.equal(isBotChatProgressEntry({ kind: 'message', role: 'assistant', text: 'working on step 2' }), true);
+});
+
+test('progress event content ends at a line boundary without rewriting the body', () => {
+  assert.equal(formatProgressEventContent('1到20的和：210'), '1到20的和：210\n');
+  assert.equal(formatProgressEventContent('line one\nline two\n'), 'line one\nline two\n');
+  assert.equal(formatProgressEventContent('line one\n\n'), 'line one\n\n');
+  assert.equal(formatProgressEventContent('trailing space '), 'trailing space \n');
 });
 
 test('progress tracker sets the baseline on its first read when none was captured', () => {

@@ -28,6 +28,7 @@ import {
 import type { BackendState, Command, Event, TrustedCaller } from './protocol/types.js';
 import {
   BotChatProgressTracker,
+  formatProgressEventContent,
   isBotChatProgressEntry,
   startBotChatProgressPolling,
 } from './progress.js';
@@ -1173,7 +1174,7 @@ export class SessionController {
       read: async () => filter((await this.deps.adapter.agentRead(chatId, TRANSCRIPT_AGENT_LIMIT)).entries),
       emit: (content) => {
         if (this.activeTurn?.turnId !== turnId) return;
-        this.deps.emit(progressEvent(turnId, content));
+        this.deps.emit(progressEvent(turnId, formatProgressEventContent(content)));
       },
       logger: this.deps.logger,
     });
@@ -1241,7 +1242,7 @@ export class SessionController {
       : (this.botChatProgressState = { turnId, seenMessageIds: new Set(), seenProgressBodies: new Set() });
     const emitProgress = (content: string): void => {
       if (this.activeTurn?.turnId !== turnId) return;
-      this.deps.emit(progressEvent(turnId, content));
+      this.deps.emit(progressEvent(turnId, formatProgressEventContent(content)));
     };
     try {
       const inbox = await this.deps.adapter.orchestrationInbox(runId);
