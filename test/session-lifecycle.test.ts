@@ -769,7 +769,12 @@ test('bot-chat start creates a Run and a chat; a turn returns the bot reply as f
     const turnQuestion = questions.find((question) => question.subject === 'botmux: turn turn-1');
     assert.ok(turnQuestion);
     assert.equal(turnQuestion?.from, `run:${String(ready.state.providerState?.runId)}`);
-    assert.equal(turnQuestion?.body, '[botmux IM sender (untrusted): user ou_test]\nhello bot');
+    assert.ok(turnQuestion?.body.startsWith('[botmux IM sender (untrusted): user ou_test]\nhello bot\n\n<botmux_bridge_protocol'));
+    const protocol = parseQuestionProtocol(turnQuestion?.body ?? '');
+    assert.equal(protocol.turnId, 'turn-1');
+    assert.equal(protocol.generation, 1);
+    assert.equal(protocol.chatId, String(ready.state.remoteSessionId));
+    assert.equal(protocol.runId, String(ready.state.providerState?.runId));
     assert.equal(orchestrationSends(h).length, 2, 'opening plus one turn question');
   } finally {
     await h.close();
@@ -1113,6 +1118,7 @@ test('bot-chat publishes a terminal_screen transcript after ready and after fina
     for (const secret of [
       'routing-secret', 'skills-secret', 'identity-secret', 'session-secret', 'ou_secret',
       'mention-secret', 'bots-secret', 'format-secret', '<user_message>', '[botmux IM sender',
+      '<botmux_bridge_protocol', 'botmux-orca-bridge.bot-chat.v1',
     ]) {
       assert.ok(!afterFinal.snapshot.includes(secret), `snapshot must not leak ${secret}`);
     }
@@ -1429,6 +1435,353 @@ test('bot-chat progress read failures do not fail the turn', async () => {
     assert.equal(h.events.some((event) => event.type === 'failure'), false);
     assert.equal(progressEvents(h).length, 0, 'no progress when agent read keeps failing');
     assert.ok(agentReadCalls(h) >= 2, 'the baseline and at least one poll were attempted');
+  } finally {
+    await h.close();
+  }
+});
+
+interface QuestionProtocol {
+  runId: string;
+  chatId: string;
+  turnId: string;
+  generation: number;
+  requestTag: string;
+}
+
+function parseQuestionProtocol(body: string): QuestionProtocol {
+  const open = body.indexOf('<botmux_bridge_protocol');
+  assert.ok(open >= 0, 'question contains a protocol block');
+  const openEnd = body.indexOf('>', open);
+  const close = body.indexOf('</botmux_bridge_protocol>', openEnd + 1);
+  assert.ok(openEnd > open && close > openEnd, 'protocol block is closed');
+  const line = body.slice(openEnd + 1, close).split('\n').map((item) => item.trim()).find((item) => item.startsWith('{'));
+  assert.ok(line, 'protocol context JSON is present');
+  const parsed = JSON.parse(line) as Partial<QuestionProtocol>;
+  assert.equal(typeof parsed.runId, 'string');
+  assert.equal(typeof parsed.chatId, 'string');
+  assert.equal(typeof parsed.turnId, 'string');
+  assert.equal(typeof parsed.requestTag, 'string');
+  assert.equal(typeof parsed.generation, 'number');
+  return parsed as QuestionProtocol;
+}
+
+function fakeOrcaRunMessage(h: Harness, args: string[]): string {
+  const output = execFileSync(process.execPath, [fakeOrca, ...args, '--json'], {
+    env: { ...process.env, FAKE_ORCA_WORLD: h.worldPath },
+    encoding: 'utf8',
+  });
+  const parsed = JSON.parse(output.trim()) as { ok?: boolean; result?: { messageId?: string }; error?: unknown };
+  assert.equal(parsed.ok, true, `fake-orca command failed: ${output}`);
+  assert.ok(parsed.result?.messageId, 'fake-orca returned a messageId');
+  return parsed.result.messageId;
+}
+
+function sendStructuredToRun(
+  h: Harness,
+  protocol: QuestionProtocol,
+  kind: 'progress' | 'final',
+  body: string,
+  options: {
+    from?: string;
+    type?: string;
+    subject?: string;
+    threadId?: string;
+    overrides?: Record<string, unknown>;
+  } = {},
+): string {
+  const payload = {
+    schema: 'botmux-orca-bridge.bot-chat.v1',
+    kind,
+    turnId: protocol.turnId,
+    requestTag: protocol.requestTag,
+    generation: protocol.generation,
+    chatId: protocol.chatId,
+    ...(options.overrides ?? {}),
+  };
+  const args = [
+    'orchestration', 'send',
+    '--to', `run:${protocol.runId}`,
+    '--from', options.from ?? `orca_session_id:${protocol.chatId}`,
+    '--run', protocol.runId,
+    '--type', options.type ?? 'status',
+    '--subject', options.subject ?? `botmux bridge ${kind}`,
+    '--payload', JSON.stringify(payload),
+    '--body', body,
+  ];
+  if (options.threadId) args.push('--thread-id', options.threadId);
+  return fakeOrcaRunMessage(h, args);
+}
+
+function sendRunStatus(h: Harness, protocol: QuestionProtocol, subject: string, body: string): string {
+  return fakeOrcaRunMessage(h, [
+    'orchestration', 'send',
+    '--to', `run:${protocol.runId}`,
+    '--from', `orca_session_id:${protocol.chatId}`,
+    '--run', protocol.runId,
+    '--type', 'status',
+    '--subject', subject,
+    '--body', body,
+  ]);
+}
+
+function sendReplyEnvelope(h: Harness, questionId: string, from: string, body: string): string {
+  return fakeOrcaRunMessage(h, [
+    'orchestration', 'reply',
+    '--id', questionId,
+    '--from', from,
+    '--body', body,
+  ]);
+}
+
+async function waitForMessagesHandled(h: Harness, ids: string[], timeoutMs = 4000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const messages = h.world().orchestrationMessages;
+    if (ids.every((id) => messages.find((message) => message.id === id)?.handled === true)) return;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  assert.fail(`timed out waiting for messages to be handled: ${ids.join(', ')}`);
+}
+
+function finalEvents(h: Harness, turnId: string): Array<Extract<Event, { type: 'final' }>> {
+  return h.events.filter((event): event is Extract<Event, { type: 'final' }> => event.type === 'final' && event.turnId === turnId);
+}
+
+async function waitForTurnQuestion(h: Harness, turnId: string, timeoutMs = 3000): Promise<{ id: string; subject: string; body: string }> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const question = botQuestions(h).find((item) => item.subject === `botmux: turn ${turnId}`);
+    if (question) return question;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  assert.fail(`timed out waiting for turn question ${turnId}`);
+}
+
+test('bot-chat protocol v1 ignores legacy progress replies and streams structured progress before one final', async () => {
+  const h = new Harness({
+    target: 'bot-chat',
+    env: {
+      FAKE_ORCA_TURN_REPLY_DELAY_MS: '900',
+      FAKE_ORCA_BOT_PROGRESS_TEXTS: JSON.stringify(['SYNTH_PROGRESS_1', 'SYNTH_PROGRESS_2']),
+      FAKE_ORCA_BOT_LEGACY_PROGRESS_TEXT: 'SYNTH_LEGACY_PROGRESS',
+      FAKE_ORCA_BOT_REPLY_TEXT: 'SYNTH_FINAL',
+      FAKE_ORCA_BOT_LATE_PROGRESS_TEXT: 'SYNTH_LATE_PROGRESS',
+      ORCA_BRIDGE_PROGRESS_POLL_MS: '50',
+    },
+  });
+  try {
+    h.send(hello('h1'));
+    await h.next((event) => event.type === 'hello');
+    h.send(start('s1', h.repoDir));
+    await h.next((event) => event.type === 'ready');
+    await h.next((event) => event.type === 'terminal_screen');
+    h.send(turn('t1', 'turn-1', 'structured progress turn'));
+    const busy = await h.next((event) => event.type === 'status' && event.status === 'busy' && event.requestId === 't1');
+    const final = await h.next((event) => event.type === 'final' && event.turnId === 'turn-1');
+    if (final.type !== 'final') return;
+    assert.equal(final.content, 'SYNTH_FINAL');
+    const busyIndex = h.events.indexOf(busy);
+    const finalIndex = h.events.indexOf(final);
+    const progress = progressEvents(h).filter((event) => event.turnId === 'turn-1');
+    const joined = progress.map((event) => event.content).join('\n');
+    assert.ok(joined.includes('SYNTH_PROGRESS_1'));
+    assert.ok(joined.includes('SYNTH_PROGRESS_2'));
+    assert.ok(!joined.includes('SYNTH_LEGACY_PROGRESS'), 'unmarked orchestration reply must not become progress or final');
+    assert.ok(!joined.includes('SYNTH_LATE_PROGRESS'), 'progress after final must not reach the card');
+    const firstProgress = progress.findIndex((event) => event.content.includes('SYNTH_PROGRESS_1'));
+    const secondProgress = progress.findIndex((event) => event.content.includes('SYNTH_PROGRESS_2'));
+    assert.ok(firstProgress >= 0 && secondProgress > firstProgress, 'two distinct progress events arrive in order');
+    for (const event of progress) {
+      const index = h.events.indexOf(event);
+      assert.ok(index > busyIndex && index < finalIndex, 'progress sits after busy ACK and before final');
+    }
+    assert.equal(finalEvents(h, 'turn-1').length, 1);
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    assert.equal(finalEvents(h, 'turn-1').length, 1, 'final is delivered once');
+    assert.equal(progressEvents(h).filter((event) => event.turnId === 'turn-1').length, progress.length, 'no late progress after final');
+    assert.ok(!progressEvents(h).some((event) => event.content.includes('SYNTH_LATE_PROGRESS')));
+  } finally {
+    await h.close();
+  }
+});
+
+test('bot-chat protocol v1 rejects wrong turn, generation, request, source, type and thread messages', async () => {
+  const h = new Harness({
+    target: 'bot-chat',
+    env: {
+      FAKE_ORCA_TURN_REPLY_DELAY_MS: '60000',
+      ORCA_BRIDGE_MAX_TURN_WAIT_S: '10',
+      ORCA_BRIDGE_WAIT_TIMEOUT_S: '1',
+    },
+  });
+  try {
+    h.send(hello('h1'));
+    await h.next((event) => event.type === 'hello');
+    h.send(start('s1', h.repoDir));
+    await h.next((event) => event.type === 'ready');
+    h.send(turn('t1', 'turn-1', 'fence checks'));
+    await h.next((event) => event.type === 'status' && event.status === 'busy' && event.requestId === 't1');
+    const protocol = parseQuestionProtocol((await waitForTurnQuestion(h, 'turn-1')).body);
+    const invalidIds = [
+      sendRunStatus(h, protocol, 'Re: botmux: opening', 'ENDED_WITHOUT_ANSWER'),
+      sendStructuredToRun(h, protocol, 'progress', 'BAD_TURN', { overrides: { turnId: 'turn-other' } }),
+      sendStructuredToRun(h, protocol, 'progress', 'BAD_GEN', { overrides: { generation: protocol.generation + 1 } }),
+      sendStructuredToRun(h, protocol, 'progress', 'BAD_TAG', { overrides: { requestTag: 'wrong-tag' } }),
+      sendStructuredToRun(h, protocol, 'progress', 'BAD_CHAT_PAYLOAD', { overrides: { chatId: 'chat-other' } }),
+      sendStructuredToRun(h, protocol, 'progress', 'BAD_SOURCE', { from: 'orca_session_id:chat-other' }),
+      sendStructuredToRun(h, protocol, 'progress', 'BAD_TYPE', { type: 'question' }),
+      sendStructuredToRun(h, protocol, 'progress', 'BAD_THREAD', { threadId: 'msg_wrong' }),
+    ];
+    await waitForMessagesHandled(h, invalidIds);
+    assert.equal(finalEvents(h, 'turn-1').length, 0);
+    assert.equal(progressEvents(h).filter((event) => event.turnId === 'turn-1').length, 0);
+    sendStructuredToRun(h, protocol, 'progress', 'VALID_PROGRESS');
+    sendStructuredToRun(h, protocol, 'final', 'VALID_FINAL');
+    const final = await h.next((event) => event.type === 'final' && event.turnId === 'turn-1');
+    if (final.type !== 'final') return;
+    assert.equal(final.content, 'VALID_FINAL');
+    const progress = progressEvents(h).filter((event) => event.turnId === 'turn-1');
+    assert.equal(progress.length, 1);
+    assert.ok(progress[0]?.content.includes('VALID_PROGRESS'));
+    assert.ok(!progress.some((event) => /BAD_|ENDED_WITHOUT_ANSWER/.test(event.content)));
+    assert.equal(finalEvents(h, 'turn-1').length, 1);
+  } finally {
+    await h.close();
+  }
+});
+
+test('bot-chat protocol v1 dedupes repeated progress bodies and delivers only one final', async () => {
+  const h = new Harness({
+    target: 'bot-chat',
+    env: {
+      FAKE_ORCA_TURN_REPLY_DELAY_MS: '60000',
+      ORCA_BRIDGE_MAX_TURN_WAIT_S: '10',
+      ORCA_BRIDGE_WAIT_TIMEOUT_S: '1',
+    },
+  });
+  try {
+    h.send(hello('h1'));
+    await h.next((event) => event.type === 'hello');
+    h.send(start('s1', h.repoDir));
+    await h.next((event) => event.type === 'ready');
+    h.send(turn('t1', 'turn-1', 'dedupe turn'));
+    await h.next((event) => event.type === 'status' && event.status === 'busy' && event.requestId === 't1');
+    const protocol = parseQuestionProtocol((await waitForTurnQuestion(h, 'turn-1')).body);
+    const duplicateIds = [
+      sendStructuredToRun(h, protocol, 'progress', 'DUP'),
+      sendStructuredToRun(h, protocol, 'progress', 'DUP'),
+    ];
+    await waitForMessagesHandled(h, duplicateIds);
+    const orderedIds = [
+      sendStructuredToRun(h, protocol, 'progress', 'P1'),
+      sendStructuredToRun(h, protocol, 'progress', 'P2'),
+    ];
+    await waitForMessagesHandled(h, orderedIds);
+    sendStructuredToRun(h, protocol, 'final', 'FINAL1');
+    sendStructuredToRun(h, protocol, 'final', 'FINAL1');
+    const final = await h.next((event) => event.type === 'final' && event.turnId === 'turn-1');
+    if (final.type !== 'final') return;
+    assert.equal(final.content, 'FINAL1');
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    const progress = progressEvents(h)
+      .filter((event) => event.turnId === 'turn-1')
+      .map((event) => event.content.trim());
+    assert.deepEqual(progress, ['DUP', 'P1', 'P2']);
+    assert.equal(finalEvents(h, 'turn-1').length, 1);
+  } finally {
+    await h.close();
+  }
+});
+
+test('bot-chat protocol v1 accepts structured reply-body envelopes as compatibility fallback', async () => {
+  const h = new Harness({
+    target: 'bot-chat',
+    env: {
+      FAKE_ORCA_TURN_REPLY_DELAY_MS: '60000',
+      ORCA_BRIDGE_MAX_TURN_WAIT_S: '10',
+      ORCA_BRIDGE_WAIT_TIMEOUT_S: '1',
+    },
+  });
+  try {
+    h.send(hello('h1'));
+    await h.next((event) => event.type === 'hello');
+    h.send(start('s1', h.repoDir));
+    await h.next((event) => event.type === 'ready');
+    h.send(turn('t1', 'turn-1', 'reply envelope turn'));
+    await h.next((event) => event.type === 'status' && event.status === 'busy' && event.requestId === 't1');
+    const question = await waitForTurnQuestion(h, 'turn-1');
+    const protocol = parseQuestionProtocol(question.body);
+    const payload = (kind: 'progress' | 'final') => JSON.stringify({
+      schema: 'botmux-orca-bridge.bot-chat.v1',
+      kind,
+      turnId: protocol.turnId,
+      requestTag: protocol.requestTag,
+      generation: protocol.generation,
+      chatId: protocol.chatId,
+    });
+    const from = `orca_session_id:${protocol.chatId}`;
+    const progress1 = sendReplyEnvelope(h, question.id, from, `BOTMUX_BRIDGE_PROGRESS_V1 ${payload('progress')}\nREPLY_PROGRESS_1`);
+    await waitForMessagesHandled(h, [progress1]);
+    const progress2 = sendReplyEnvelope(h, question.id, from, `BOTMUX_BRIDGE_PROGRESS_V1 ${payload('progress')}\nREPLY_PROGRESS_2`);
+    await waitForMessagesHandled(h, [progress2]);
+    sendReplyEnvelope(h, question.id, from, `BOTMUX_BRIDGE_FINAL_V1 ${payload('final')}\nREPLY_FINAL`);
+    const final = await h.next((event) => event.type === 'final' && event.turnId === 'turn-1');
+    if (final.type !== 'final') return;
+    assert.equal(final.content, 'REPLY_FINAL');
+    const progress = progressEvents(h)
+      .filter((event) => event.turnId === 'turn-1')
+      .map((event) => event.content.trim());
+    assert.deepEqual(progress, ['REPLY_PROGRESS_1', 'REPLY_PROGRESS_2']);
+    assert.equal(finalEvents(h, 'turn-1').length, 1);
+  } finally {
+    await h.close();
+  }
+});
+
+test('bot-chat protocol v1 rejects old chat and old generation after rebuild', async () => {
+  const h = new Harness({
+    target: 'bot-chat',
+    env: {
+      FAKE_ORCA_TURN_REPLY_DELAY_MS: '60000',
+      ORCA_BRIDGE_MAX_TURN_WAIT_S: '10',
+      ORCA_BRIDGE_WAIT_TIMEOUT_S: '1',
+    },
+  });
+  try {
+    h.send(hello('h1'));
+    await h.next((event) => event.type === 'hello');
+    h.send(start('s1', h.repoDir));
+    const ready1 = await h.next((event) => event.type === 'ready');
+    if (ready1.type !== 'ready') return;
+    const oldChatId = String(ready1.state.remoteSessionId);
+    const runId = String(ready1.state.providerState?.runId);
+    h.send({ type: 'resume', requestId: 'rs1', sessionId: 's1', cwd: h.repoDir, state: ready1.state, resumeMode: 'rebuild' });
+    const ready2 = await h.next((event) => event.type === 'ready' && event.state.generation === 2);
+    if (ready2.type !== 'ready') return;
+    const newChatId = String(ready2.state.remoteSessionId);
+    assert.notEqual(newChatId, oldChatId);
+    assert.equal(String(ready2.state.providerState?.runId), runId);
+    h.send(turn('t2', 'turn-2', 'rebuild fence'));
+    await h.next((event) => event.type === 'status' && event.status === 'busy' && event.requestId === 't2');
+    const protocol = parseQuestionProtocol((await waitForTurnQuestion(h, 'turn-2')).body);
+    assert.equal(protocol.generation, 2);
+    assert.equal(protocol.chatId, newChatId);
+    const invalidIds = [
+      sendStructuredToRun(h, protocol, 'progress', 'OLD_SOURCE', { from: `orca_session_id:${oldChatId}` }),
+      sendStructuredToRun(h, protocol, 'final', 'OLD_GENERATION', { overrides: { generation: 1, chatId: oldChatId } }),
+    ];
+    await waitForMessagesHandled(h, invalidIds);
+    assert.equal(finalEvents(h, 'turn-2').length, 0);
+    assert.equal(progressEvents(h).filter((event) => event.turnId === 'turn-2').length, 0);
+    sendStructuredToRun(h, protocol, 'progress', 'GEN2_PROGRESS');
+    sendStructuredToRun(h, protocol, 'final', 'GEN2_FINAL');
+    const final = await h.next((event) => event.type === 'final' && event.turnId === 'turn-2');
+    if (final.type !== 'final') return;
+    assert.equal(final.content, 'GEN2_FINAL');
+    const progress = progressEvents(h).filter((event) => event.turnId === 'turn-2');
+    assert.equal(progress.length, 1);
+    assert.ok(progress[0]?.content.includes('GEN2_PROGRESS'));
+    assert.equal(finalEvents(h, 'turn-2').length, 1);
   } finally {
     await h.close();
   }

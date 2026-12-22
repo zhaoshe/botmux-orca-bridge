@@ -145,22 +145,35 @@ function normalizeRunId(value) {
   return value.replace(/^run:/, '');
 }
 
+function pushOrchestrationMessage(world, message) {
+  message.sequence = world.orchestrationMessages.length + 1;
+  world.orchestrationMessages.push(message);
+  return message;
+}
+
 function materializeBotReplies(world) {
   const now = Date.now();
   const pending = Array.isArray(world.pendingBotReplies) ? world.pendingBotReplies : [];
   const remaining = [];
-  for (const entry of pending) {
+  const ordered = [...pending].sort((left, right) => {
+    const leftAt = left && typeof left === 'object' ? Number(left.deliverAt) : 0;
+    const rightAt = right && typeof right === 'object' ? Number(right.deliverAt) : 0;
+    return (Number.isFinite(leftAt) ? leftAt : 0) - (Number.isFinite(rightAt) ? rightAt : 0);
+  });
+  for (const entry of ordered) {
     if (!entry || typeof entry !== 'object') continue;
     if (entry.deliverAt > now) {
       remaining.push(entry);
       continue;
     }
-    world.orchestrationMessages.push(entry.message);
-    const chat = world.botChats.find((candidate) => candidate.id === entry.chatId);
-    if (chat) {
-      chat.lastSaid = entry.message.body;
-      chat.lastActivityAt = now;
-      recordChatAssistantEntry(chat, entry.message.body);
+    pushOrchestrationMessage(world, entry.message);
+    if (entry.updateChat !== false) {
+      const chat = world.botChats.find((candidate) => candidate.id === entry.chatId);
+      if (chat) {
+        chat.lastSaid = entry.message.body;
+        chat.lastActivityAt = now;
+        recordChatAssistantEntry(chat, entry.message.body);
+      }
     }
   }
   world.pendingBotReplies = remaining;
@@ -202,6 +215,39 @@ function parseChatGrowth() {
   }
 }
 
+function parseStringArrayEnv(name) {
+  const configured = process.env[name];
+  if (!configured) return [];
+  try {
+    const parsed = JSON.parse(configured);
+    return Array.isArray(parsed) ? parsed.filter((item) => typeof item === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+function parseBotChatProtocol(body) {
+  if (typeof body !== 'string') return undefined;
+  const open = body.indexOf('<botmux_bridge_protocol');
+  if (open === -1) return undefined;
+  const openEnd = body.indexOf('>', open);
+  const close = body.indexOf('</botmux_bridge_protocol>', openEnd + 1);
+  if (openEnd === -1 || close === -1) return undefined;
+  const block = body.slice(openEnd + 1, close);
+  const line = block.split('\n').map((candidate) => candidate.trim()).find((candidate) => candidate.startsWith('{'));
+  if (!line) return undefined;
+  try {
+    const parsed = JSON.parse(line);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+    if (typeof parsed.runId !== 'string' || typeof parsed.chatId !== 'string'
+      || typeof parsed.turnId !== 'string' || typeof parsed.requestTag !== 'string'
+      || !Number.isSafeInteger(parsed.generation)) return undefined;
+    return parsed;
+  } catch {
+    return undefined;
+  }
+}
+
 function recordChatAssistantEntry(chat, text) {
   if (!Array.isArray(chat.entries)) chat.entries = [];
   chat.entries.push({ kind: 'message', role: 'assistant', text });
@@ -238,6 +284,8 @@ function publicCheckMail(message) {
     subject: message.subject,
     body: message.body,
     payload: message.payload,
+    thread_id: message.thread_id ?? null,
+    created_at: message.created_at,
   };
 }
 
@@ -318,6 +366,48 @@ function dispatch(args, world) {
       return replay;
     }
     const to = flag(args, '--to') ?? '';
+    if (to.startsWith('run:')) {
+      const runId = normalizeRunId(to);
+      if (!world.runs.some((run) => run.id === runId)) fail('run_not_found', `no Run ${runId}`);
+      const from = flag(args, '--from') ?? 'term_fake';
+      const type = flag(args, '--type') ?? 'status';
+      const subject = flag(args, '--subject') ?? '';
+      let body = flag(args, '--body') ?? '';
+      const bodyFile = flag(args, '--body-file');
+      if (bodyFile !== undefined) {
+        body = bodyFile === '-' ? readFileSync(0, 'utf8') : readFileSync(bodyFile, 'utf8');
+      }
+      const payloadRaw = flag(args, '--payload');
+      let payload;
+      if (payloadRaw !== undefined) {
+        try {
+          payload = JSON.parse(payloadRaw);
+        } catch {
+          fail('invalid_argument', 'invalid --payload JSON');
+        }
+      }
+      const threadId = flag(args, '--thread-id') ?? null;
+      const messageId = `msg_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+      const message = {
+        id: messageId,
+        type,
+        from,
+        to: `run:${runId}`,
+        subject,
+        body,
+        handled: false,
+        ...(payload !== undefined ? { payload } : {}),
+        run_id: runId,
+        thread_id: threadId,
+        created_at: new Date().toISOString(),
+        sequence: 0,
+      };
+      pushOrchestrationMessage(world, message);
+      const requestId = `send-${randomUUID()}`;
+      const result = { messageId, next: 'sent to Run' };
+      world.orchestrationRetries[requestId] = result;
+      return result;
+    }
     const botName = to.startsWith('bot:') ? to.slice(4) : '';
     if (!botName) fail('invalid_argument', 'send to a bot requires --to bot:<name>');
     const chatArg = flag(args, '--chat');
@@ -371,21 +461,24 @@ function dispatch(args, world) {
       run_id: runId,
       thread_id: null,
       created_at: new Date().toISOString(),
-      sequence: world.orchestrationMessages.length + 1,
+      sequence: 0,
     };
-    world.orchestrationMessages.push(question);
+    pushOrchestrationMessage(world, question);
     const delay = Number(chatArg === 'new'
       ? (process.env.FAKE_ORCA_BOT_REPLY_DELAY_MS ?? 0)
       : (process.env.FAKE_ORCA_TURN_REPLY_DELAY_MS ?? process.env.FAKE_ORCA_BOT_REPLY_DELAY_MS ?? 0));
     const replyBody = process.env.FAKE_ORCA_BOT_REPLY_TEXT
       ?? (process.env.FAKE_ORCA_BOT_REPLY_ECHO === '1' ? `Echo: ${body}` : 'pong');
-    const reply = {
+    const protocol = chatArg === 'new' ? undefined : parseBotChatProtocol(body);
+    const structured = !!protocol && process.env.FAKE_ORCA_BOT_REPLY_PROTOCOL !== 'legacy';
+    const sentAt = Date.now();
+    const makeLegacyReply = (text) => ({
       id: `msg_${randomUUID().replace(/-/g, '').slice(0, 12)}`,
       type: 'status',
       from: `orca_session_id:${chat.id}`,
       to: from,
       subject: `Re: ${subject}`,
-      body: replyBody,
+      body: text,
       handled: false,
       payload: {
         requestId: messageId,
@@ -394,27 +487,82 @@ function dispatch(args, world) {
       run_id: runId,
       thread_id: messageId,
       created_at: new Date().toISOString(),
-      sequence: world.orchestrationMessages.length + 1,
-    };
-    if (delay > 0) {
-      const sentAt = Date.now();
-      world.pendingBotReplies.push({ chatId: chat.id, message: reply, deliverAt: sentAt + delay });
-      // Turn questions can publish a growing chat transcript while the bot works.
-      if (chatArg !== 'new') {
-        const growth = parseChatGrowth();
-        growth.forEach((entry, index) => {
-          world.pendingChatEntries.push({
-            chatId: chat.id,
-            entry,
-            deliverAt: sentAt + Math.round((delay * (index + 1)) / (growth.length + 1)),
-          });
-        });
+      sequence: 0,
+    });
+    const makeStructured = (kind, text) => ({
+      id: `msg_${randomUUID().replace(/-/g, '').slice(0, 12)}`,
+      type: 'status',
+      from: `orca_session_id:${chat.id}`,
+      to: `run:${runId}`,
+      subject: `botmux bridge ${kind}`,
+      body: text,
+      handled: false,
+      payload: {
+        schema: 'botmux-orca-bridge.bot-chat.v1',
+        kind,
+        turnId: protocol.turnId,
+        requestTag: protocol.requestTag,
+        generation: protocol.generation,
+        chatId: protocol.chatId,
+      },
+      run_id: runId,
+      thread_id: messageId,
+      created_at: new Date().toISOString(),
+      sequence: 0,
+    });
+    const scheduleMessage = (message, updateChat, deliverAt) => {
+      if (deliverAt <= Date.now()) {
+        pushOrchestrationMessage(world, message);
+        if (updateChat) {
+          chat.lastSaid = message.body;
+          chat.lastActivityAt = Date.now();
+          recordChatAssistantEntry(chat, message.body);
+        }
+      } else {
+        world.pendingBotReplies.push({ chatId: chat.id, message, deliverAt, updateChat });
       }
+    };
+    const scheduleChatGrowth = () => {
+      if (chatArg === 'new' || delay <= 0) return;
+      const growth = parseChatGrowth();
+      growth.forEach((entry, index) => {
+        world.pendingChatEntries.push({
+          chatId: chat.id,
+          entry,
+          deliverAt: sentAt + Math.round((delay * (index + 1)) / (growth.length + 1)),
+        });
+      });
+    };
+    if (structured) {
+      const beforeFinal = [];
+      const legacyProgressText = process.env.FAKE_ORCA_BOT_LEGACY_PROGRESS_TEXT;
+      if (legacyProgressText) beforeFinal.push({ message: makeLegacyReply(legacyProgressText), updateChat: false });
+      for (const text of parseStringArrayEnv('FAKE_ORCA_BOT_PROGRESS_TEXTS')) {
+        beforeFinal.push({ message: makeStructured('progress', text), updateChat: false });
+      }
+      const finalMessage = makeStructured('final', replyBody);
+      const lateProgressText = process.env.FAKE_ORCA_BOT_LATE_PROGRESS_TEXT;
+      const lateMessage = lateProgressText ? makeStructured('progress', lateProgressText) : undefined;
+      if (delay > 0) {
+        beforeFinal.forEach((item, index) => {
+          scheduleMessage(item.message, item.updateChat, sentAt + Math.round((delay * (index + 1)) / (beforeFinal.length + 1)));
+        });
+        scheduleMessage(finalMessage, true, sentAt + delay);
+        if (lateMessage) scheduleMessage(lateMessage, false, sentAt + delay + 100);
+      } else {
+        beforeFinal.forEach((item) => scheduleMessage(item.message, item.updateChat, sentAt));
+        scheduleMessage(finalMessage, true, sentAt);
+        if (lateMessage) scheduleMessage(lateMessage, false, sentAt);
+      }
+      scheduleChatGrowth();
     } else {
-      world.orchestrationMessages.push(reply);
-      chat.lastSaid = replyBody;
-      chat.lastActivityAt = Date.now();
-      recordChatAssistantEntry(chat, replyBody);
+      const legacyProgressText = process.env.FAKE_ORCA_BOT_LEGACY_PROGRESS_TEXT;
+      if (legacyProgressText) {
+        scheduleMessage(makeLegacyReply(legacyProgressText), false, sentAt + (delay > 0 ? Math.round(delay / 2) : 0));
+      }
+      const reply = makeLegacyReply(replyBody);
+      scheduleMessage(reply, true, sentAt + Math.max(0, delay));
+      scheduleChatGrowth();
     }
     const requestId = `send-${randomUUID()}`;
     const result = { messageId, next: 'the bot answers by mail in the Run inbox' };
@@ -423,6 +571,40 @@ function dispatch(args, world) {
     if (shouldLoseReply(world, ['orchestration-send', lostKind])) {
       return lostReply('transport failure after accept', process.env.FAKE_ORCA_LOST_REPLY_SILENT ? '' : `--retry-request ${requestId}`);
     }
+    return result;
+  }
+  if (group === 'orchestration' && action === 'reply') {
+    const id = flag(args, '--id');
+    if (!id) fail('invalid_argument', 'reply requires --id');
+    const question = world.orchestrationMessages.find((message) => message.id === id);
+    if (!question) fail('not_found', `no message ${id}`);
+    let body = flag(args, '--body') ?? '';
+    const bodyFile = flag(args, '--body-file');
+    if (bodyFile !== undefined) {
+      body = bodyFile === '-' ? readFileSync(0, 'utf8') : readFileSync(bodyFile, 'utf8');
+    }
+    const from = flag(args, '--from') ?? 'term_fake';
+    const runId = question.run_id;
+    if (!runId) fail('run_not_found', `no Run for message ${id}`);
+    const messageId = `msg_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    const reply = {
+      id: messageId,
+      type: 'status',
+      from,
+      to: `run:${runId}`,
+      subject: `Re: ${question.subject}`,
+      body,
+      handled: false,
+      payload: { requestId: id, botAnswer: { from: 'bot', answers: 'your question', next: '...' } },
+      run_id: runId,
+      thread_id: id,
+      created_at: new Date().toISOString(),
+      sequence: 0,
+    };
+    pushOrchestrationMessage(world, reply);
+    const requestId = `reply-${randomUUID()}`;
+    const result = { messageId, next: 'reply recorded' };
+    world.orchestrationRetries[requestId] = result;
     return result;
   }
   if (group === 'orchestration' && action === 'check') {

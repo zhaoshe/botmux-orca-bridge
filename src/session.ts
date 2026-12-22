@@ -27,6 +27,14 @@ import {
 } from './protocol/validate.js';
 import type { BackendState, Command, Event, TrustedCaller } from './protocol/types.js';
 import { BotChatProgressTracker, startBotChatProgressPolling } from './progress.js';
+import {
+  findBotChatFinalInMail,
+  formatBotChatProtocolBlock,
+  processBotChatMessages,
+  type BotChatExpectedTurn,
+  type BotChatProgressState,
+  type BotChatTurnProtocol,
+} from './bot-chat-protocol.js';
 import { contentHash, type SessionState } from './state/store.js';
 import {
   renderBotChatTranscript,
@@ -99,14 +107,15 @@ function botChatTurnSubject(turnId: string): string {
   return `botmux: turn ${turnId}`;
 }
 
-function botChatTurnBody(content: string, caller?: TrustedCaller): string {
+function botChatTurnBody(content: string, caller?: TrustedCaller, protocol?: BotChatTurnProtocol): string {
   const id = oneLine(caller?.requestUserOpenId ?? caller?.requestUserUnionId);
   const owner = oneLine(caller?.botOwner?.openId);
   let identity = 'unknown';
   if (caller?.senderType === 'bot' && id) identity = `bot ${id}${owner ? `; owner ${owner}` : ''}`;
   else if (id) identity = `user ${id}${owner ? `; owner ${owner}` : ''}`;
   else if (owner) identity = `owner ${owner}`;
-  return `[botmux IM sender (untrusted): ${identity}]\n${content}`;
+  const body = `[botmux IM sender (untrusted): ${identity}]\n${content}`;
+  return protocol ? `${body}\n\n${formatBotChatProtocolBlock(protocol)}` : body;
 }
 
 function titleMatches(title: string | undefined, expected: string): boolean {
@@ -126,54 +135,6 @@ function findBotChatByTitle(rows: BotChatRow[], expected: string): BotChatRow | 
 function findBotChatById(rows: BotChatRow[], chatId: string): BotChatRow | undefined {
   const wanted = normalizeChatId(chatId);
   return rows.find((row) => normalizeChatId(row.id) === wanted);
-}
-
-function payloadRequestIds(mail: OrchestrationMail): string[] {
-  const ids = new Set<string>();
-  const payload = mail.payload;
-  if (payload) {
-    for (const key of ['requestId', 'for', 'forMessageId', 'replyTo', 'questionId', 'originalMessageId', 'replyToMessageId']) {
-      const value = payload[key];
-      if (typeof value === 'string' && value.length > 0) ids.add(value);
-    }
-  }
-  if (mail.threadId) ids.add(mail.threadId);
-  return [...ids];
-}
-
-function matchesBotChatReply(mail: OrchestrationMail, chatId: string, messageId: string, subject: string): boolean {
-  if (mail.id === messageId) return false;
-  const from = mail.from ?? '';
-  const isChatHandle = /^(orca_session_id|chat):/.test(from);
-  const isOtherHandle = /^(run:|term_|dispatch:)/.test(from);
-  const chatMatch = !from || (isChatHandle ? normalizeChatId(from) === normalizeChatId(chatId) : !isOtherHandle);
-  if (!chatMatch) return false;
-  const ids = payloadRequestIds(mail);
-  if (ids.length > 0) return ids.includes(messageId);
-  return mail.subject === `Re: ${subject}` || mail.subject === subject;
-}
-
-function replyBodyFrom(mail: OrchestrationMail): string | undefined {
-  if (typeof mail.body === 'string') return mail.body;
-  const payload = mail.payload;
-  if (!payload) return undefined;
-  if (typeof payload.body === 'string') return payload.body;
-  const botAnswer = payload.botAnswer;
-  if (typeof botAnswer === 'object' && botAnswer !== null && !Array.isArray(botAnswer)) {
-    const body = (botAnswer as Record<string, unknown>).body;
-    if (typeof body === 'string') return body;
-  }
-  return undefined;
-}
-
-function findBotChatReply(messages: OrchestrationMail[], chatId: string, messageId: string, subject: string): string | undefined {
-  for (const mail of messages) {
-    if (!matchesBotChatReply(mail, chatId, messageId, subject)) continue;
-    const body = replyBodyFrom(mail);
-    if (body !== undefined) return body;
-    throw new BridgeError(ErrorCodes.no_reply, 'the bot reply carried no body', { status: 'ambiguous' });
-  }
-  return undefined;
 }
 
 function chatIdFromInbox(inbox: OrchestrationMail[], runId: string, openingMessageId: string | undefined, title: string): string | undefined {
@@ -212,6 +173,7 @@ function longestPrefix<T extends { path: string }>(rows: T[], target: string): T
 export class SessionController {
   private state: SessionState | undefined;
   private activeTurn: ActiveTurn | undefined;
+  private botChatProgressState: (BotChatProgressState & { turnId: string }) | undefined;
   private lastScreenSequence = 0;
   private screenChain: Promise<void> = Promise.resolve();
 
@@ -232,6 +194,10 @@ export class SessionController {
 
   private save(state: SessionState): void {
     this.deps.store.save(state);
+  }
+
+  private clearBotChatProgressState(turnId: string): void {
+    if (this.botChatProgressState?.turnId === turnId) this.botChatProgressState = undefined;
   }
 
   private toBackendState(state: SessionState): BackendState {
@@ -1061,7 +1027,16 @@ export class SessionController {
       if (pending && pending.phase !== 'reading') {
         this.deps.logger.warn('previous turn never reached a terminal state; replacing it', { turnId: pending.turnId });
       }
-      state.lastTurn = { turnId, phase: 'ack', contentHash: hash, attempts: 0, startedAt: new Date().toISOString() };
+      this.botChatProgressState = undefined;
+      state.lastTurn = {
+        turnId,
+        phase: 'ack',
+        contentHash: hash,
+        attempts: 0,
+        startedAt: new Date().toISOString(),
+        requestTag: randomUUID(),
+        protocolVersion: 1,
+      };
     }
     state.status = 'busy';
     this.save(state);
@@ -1082,6 +1057,9 @@ export class SessionController {
   ): Promise<void> {
     const state = this.state;
     if (!state) return;
+    if (this.botChatProgressState?.turnId !== turnId) {
+      this.botChatProgressState = { turnId, seenMessageIds: new Set(), seenProgressBodies: new Set() };
+    }
     let stopProgress: (() => void) | undefined;
     try {
       const progress = await this.startBotChatProgress(state, turnId);
@@ -1094,6 +1072,7 @@ export class SessionController {
       const reply = await this.awaitBotChatReply(state, turnId, messageId, active.abort.signal);
       // No progress may follow the turn's terminal event.
       stopProgress();
+      this.clearBotChatProgressState(turnId);
       if (active.cancelled || active.abandoned) return;
       delete state.lastTurn;
       state.status = 'ready';
@@ -1106,13 +1085,17 @@ export class SessionController {
     } catch (error) {
       stopProgress?.();
       if (active.cancelIntent) {
+        this.clearBotChatProgressState(turnId);
         delete state.lastTurn;
         this.save(state);
         if (this.activeTurn === active) this.activeTurn = undefined;
         this.fail({ turnId, code: 'cancelled', message: 'turn cancelled', status: 'cancelled' });
         return;
       }
-      if (active.cancelled || active.abandoned) return;
+      if (active.cancelled || active.abandoned) {
+        this.clearBotChatProgressState(turnId);
+        return;
+      }
       const pending = state.lastTurn;
       const definitive = error instanceof BridgeError
         && (error.code === ErrorCodes.turn_fenced || error.code === ErrorCodes.turn_refused || error.code === ErrorCodes.remote_gone);
@@ -1144,12 +1127,14 @@ export class SessionController {
         }
         return;
       }
+      this.clearBotChatProgressState(turnId);
       delete state.lastTurn;
       state.status = 'ready';
       this.save(state);
       this.failFrom(error, undefined, turnId);
     } finally {
       stopProgress?.();
+      if (active.cancelled || active.abandoned) this.clearBotChatProgressState(turnId);
       if (this.activeTurn === active) this.activeTurn = undefined;
     }
   }
@@ -1193,11 +1178,14 @@ export class SessionController {
     turn.attempts += 1;
     this.save(state);
     try {
+      const protocol = turn.protocolVersion === 1 && turn.requestTag
+        ? { runId, chatId, turnId, generation: state.generation, requestTag: turn.requestTag }
+        : undefined;
       const receipt = await this.deps.adapter.orchestrationSend({
         bot: botName,
         chat: chatId,
         subject: botChatTurnSubject(turnId),
-        body: botChatTurnBody(content, trustedCaller),
+        body: botChatTurnBody(content, trustedCaller, protocol),
         run: runId,
         ...(turn.retryRequestId ? { retryRequest: turn.retryRequestId } : {}),
       });
@@ -1226,9 +1214,26 @@ export class SessionController {
     const chatId = state.chatId;
     if (!runId || !chatId) throw new BridgeError(ErrorCodes.not_ready, 'bot-chat session has no Run or chat');
     const subject = botChatTurnSubject(turnId);
+    const activeTurn = state.lastTurn?.turnId === turnId ? state.lastTurn : undefined;
+    const expected: BotChatExpectedTurn = {
+      runId,
+      chatId,
+      turnId,
+      generation: state.generation,
+      questionId: messageId,
+      subject,
+      ...(activeTurn?.protocolVersion === 1 && activeTurn.requestTag ? { requestTag: activeTurn.requestTag } : {}),
+    };
+    const progressState = this.botChatProgressState?.turnId === turnId
+      ? this.botChatProgressState
+      : (this.botChatProgressState = { turnId, seenMessageIds: new Set(), seenProgressBodies: new Set() });
+    const emitProgress = (content: string): void => {
+      if (this.activeTurn?.turnId !== turnId) return;
+      this.deps.emit(progressEvent(turnId, content));
+    };
     try {
       const inbox = await this.deps.adapter.orchestrationInbox(runId);
-      const found = findBotChatReply(inbox, chatId, messageId, subject);
+      const found = findBotChatFinalInMail(inbox, expected);
       if (found !== undefined) return found;
     } catch (error) {
       this.deps.logger.warn('bot-chat inbox reconciliation failed; continuing to wait', { message: error instanceof Error ? error.message : String(error) });
@@ -1243,12 +1248,16 @@ export class SessionController {
       }
       const waitMs = Math.min(this.deps.config.waitTimeoutS * 1000, remaining);
       const check = await this.deps.adapter.orchestrationCheck(runId, true, waitMs, signal);
-      const reply = findBotChatReply(check.messages, chatId, messageId, subject);
-      if (reply !== undefined) return reply;
+      const batch = processBotChatMessages(check.messages, expected, progressState);
+      for (const content of batch.progress) emitProgress(content);
+      for (const ignored of batch.ignored) {
+        this.deps.logger.warn('ignored bot-chat message', { messageId: ignored.messageId, reason: ignored.reason });
+      }
+      if (batch.final !== undefined) return batch.final;
       if (check.timedOut) {
         try {
           const inbox = await this.deps.adapter.orchestrationInbox(runId);
-          const found = findBotChatReply(inbox, chatId, messageId, subject);
+          const found = findBotChatFinalInMail(inbox, expected);
           if (found !== undefined) return found;
         } catch (error) {
           this.deps.logger.warn('bot-chat inbox reconciliation after timeout failed', { message: error instanceof Error ? error.message : String(error) });
@@ -1507,6 +1516,7 @@ export class SessionController {
         active.abort.abort();
         active.abandoned = true;
         this.activeTurn = undefined;
+        this.clearBotChatProgressState(active.turnId);
         this.deps.logger.warn('detach drain timed out; the local wait was aborted and the in-flight turn will not report a final', { turnId: active.turnId });
       }
     }

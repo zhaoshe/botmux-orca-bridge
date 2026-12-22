@@ -46,6 +46,7 @@ const HIDDEN_ENVELOPE_TAGS: ReadonlySet<string> = new Set([
   'botmux_lead_dispatch',
   'botmux_collab',
   'sender_note',
+  'botmux_bridge_protocol',
 ]);
 
 const SENDER_PREFIX_RE = /^\[botmux IM sender \(untrusted\):[^\]]*\]/;

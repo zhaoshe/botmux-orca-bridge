@@ -11,6 +11,10 @@ export interface LastTurn {
   requestId?: string;
   retryRequestId?: string;
   messageId?: string;
+  /** Per-turn nonce for the structured bot-chat progress/final protocol. */
+  requestTag?: string;
+  /** Present on protocol-v1 bot-chat turns; absent on pre-protocol turns. */
+  protocolVersion?: 1;
   phase: TurnPhase;
   contentHash: string;
   attempts: number;
@@ -165,6 +169,8 @@ function validateState(value: unknown): SessionState {
       ...(typeof turn.requestId === 'string' ? { requestId: turn.requestId } : {}),
       ...(typeof turn.retryRequestId === 'string' ? { retryRequestId: turn.retryRequestId } : {}),
       ...(typeof turn.messageId === 'string' ? { messageId: turn.messageId } : {}),
+      ...(typeof turn.requestTag === 'string' && turn.requestTag.length > 0 ? { requestTag: turn.requestTag } : {}),
+      ...(turn.protocolVersion === 1 ? { protocolVersion: 1 as const } : {}),
     };
   }
   let openingAttempts: number | undefined;
