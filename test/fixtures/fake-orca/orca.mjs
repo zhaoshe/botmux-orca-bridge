@@ -429,7 +429,7 @@ function dispatch(args, world) {
       chat = {
         bot: botName,
         id: randomUUID(),
-        title: `your owner's agent: ${subject}`,
+        title: process.env.FAKE_ORCA_NEW_CHAT_TITLE ?? `your owner's agent: ${subject}`,
         lastActivityAt: Date.now(),
         lastAsked: `From: ${from} (${type}) Subject: ${subject} ${body}`,
         lastSaid: null,
@@ -567,6 +567,11 @@ function dispatch(args, world) {
         scheduleMessage(makeLegacyReply(legacyProgressText), false, sentAt + (delay > 0 ? Math.round(delay / 2) : 0));
       }
       const reply = makeLegacyReply(replyBody);
+      if (process.env.FAKE_ORCA_EARLY_ENDED_NOTICE === '1') {
+        pushOrchestrationMessage(world, {
+          ...makeLegacyReply('ended its turn without answering your question'), payload: { requestId: messageId },
+        });
+      }
       scheduleMessage(reply, true, sentAt + Math.max(0, delay));
       scheduleChatGrowth();
     }
@@ -661,6 +666,7 @@ function dispatch(args, world) {
   }
   if (group === 'bot' && action === 'chats') {
     if (rest[0] === 'open') {
+      if (process.env.FAKE_ORCA_BOT_CHAT_OPEN_FAIL === '1') fail('open_failed', 'bot chat cannot be reopened');
       const openArgs = rest.slice(1);
       const chatIdArg = positional(openArgs, ['--bot'])[0];
       if (!chatIdArg) fail('invalid_argument', 'Missing <chat-id>');

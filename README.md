@@ -82,6 +82,12 @@ For the opt-in bot-chat target, replace the env block. This target advertises
 live Orca terminal identity (`ORCA_TERMINAL_HANDLE`) so it can create and own
 its Run; see [docs/deployment.md](docs/deployment.md).
 
+To route multiple botmux sessions through one Bot chat, opt into
+[`coordinator` mode](docs/coordinator-delivery.md). It can bind an existing UUID
+or reuse, reopen, or create a chat by title (for example, `BotMuxBridge`).
+Sessions sharing a chat must share one state directory; turns are serialized per
+chat, and idle cancel closes only the requesting session.
+
 ## Configuration
 
 | Variable | Default | Meaning |
@@ -91,6 +97,11 @@ its Run; see [docs/deployment.md](docs/deployment.md).
 | `ORCA_BRIDGE_STATE_DIR` | `~/.local/state/botmux-orca-bridge` | State directory (0700) |
 | `ORCA_BRIDGE_TARGET` | `agent` | `agent` or `bot-chat` |
 | `ORCA_BRIDGE_BOT` | none | Orca Bot name; required when `ORCA_BRIDGE_TARGET=bot-chat` |
+| `ORCA_BRIDGE_BOT_CHAT_MODE` | `per-session` | `per-session` or `coordinator` |
+| `ORCA_BRIDGE_COORDINATOR_CHAT` | none | Explicit open non-Home chat UUID; mutually exclusive with the title |
+| `ORCA_BRIDGE_COORDINATOR_CHAT_TITLE` | none | Shared non-Home chat title suffix |
+| `ORCA_BRIDGE_COORDINATOR_ROOT` | none | Absolute working directory required in coordinator mode |
+| `ORCA_BRIDGE_COORDINATOR_LOCK_WAIT_S` | `60` | Shared chat lock wait, 1 to 86400 seconds |
 | `ORCA_BRIDGE_AGENT` | `codex` | Orca agent id (agent target) |
 | `ORCA_BRIDGE_SURFACE` | `chat` | `chat` or `terminal` (agent target) |
 | `ORCA_BRIDGE_WORKTREE_MODE` | `per-session` | `per-session`, `existing` or `child` (agent target) |
@@ -116,7 +127,7 @@ its Run; see [docs/deployment.md](docs/deployment.md).
 - Agent `cancel` closes the terminal and verifies the stop. It never deletes the worktree. Bot-chat `cancel` closes the bridge session when no local turn is active and `orca agent read` reports a non-working state, leaving the Orca chat intact. Active or unverified turns yield a retryable failure.
 - `detach` waits up to the drain timeout for the active turn, keeps the Orca session or Bot chat, and reports `detached`. Agent `reattach` verifies the worktree and session still exist; bot-chat `reattach` verifies the chat through `bot chats --all`. Both report `ready` with the same generation.
 - Agent `resume` with `rebuild` advances the generation and creates a new worktree and session. Bot-chat `rebuild` advances the generation and opens a new chat in the same Run, leaving the old chat in Orca as history. `close-control` only rehydrates for `cancel` and refuses turns. A generation, target or lineage mismatch fails closed.
-- State is one JSON file per botmux session, written atomically with mode 0600. It stores ids, generation and a bounded content hash, never prompts or credentials.
+- State is one JSON file per botmux session, written atomically with mode 0600. It stores IDs, generation and a bounded content hash, not credentials. Coordinator mode also saves capped source-local user text for its transcript and keeps lock files in the shared state directory.
 
 ## Development
 

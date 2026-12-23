@@ -383,14 +383,17 @@ export class OrcaAdapter {
     });
   }
 
-  async orchestrationInbox(run: string, options: { limit?: number; full?: boolean } = {}): Promise<OrchestrationMail[]> {
+  async orchestrationInbox(run: string, options: { limit?: number; full?: boolean; timeoutMs?: number; signal?: AbortSignal } = {}): Promise<OrchestrationMail[]> {
     const args = [
       'orchestration', 'inbox',
       '--run', normalizeRunId(run),
       ...(options.limit ? ['--limit', String(options.limit)] : []),
       ...(options.full ? ['--full'] : []),
     ];
-    const result = await this.cli.run(args);
+    const result = await this.cli.run(args, {
+      ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+      ...(options.signal ? { signal: options.signal } : {}),
+    });
     const body = expectOkValue(result, ErrorCodes.reconcile_failed, 'orchestration inbox');
     if (isRecord(body)) return parseMailArray(body.messages);
     return [];

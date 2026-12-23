@@ -13,6 +13,8 @@
   "files": [
     "bin",
     "dist",
+    "rules",
+    "docs/coordinator-delivery.md",
     "README.md",
     "LICENSE"
   ],

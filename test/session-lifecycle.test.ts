@@ -18,7 +18,12 @@ interface HarnessOptions {
   parentFromRepo?: boolean;
   /** Reuse an existing harness directory to test a provider restart. */
   dir?: string;
+  coordinator?: boolean | 'title';
+  coordinatorChat?: 'open' | 'closed' | 'missing';
 }
+
+const coordinatorId = '11111111-1111-4111-8111-111111111111';
+const otherCoordinatorId = '22222222-2222-4222-8222-222222222222';
 
 class Harness {
   readonly child: ChildProcess;
@@ -35,6 +40,13 @@ class Harness {
     this.repoDir = join(this.dir, 'repo');
     mkdirSync(this.repoDir, { recursive: true });
     execFileSync('git', ['init', '-q', this.repoDir]);
+    if (options.coordinator && !readdirSync(this.dir).includes('world.json')) {
+      const row = { id: coordinatorId, bot: 'test-bot', title: "your owner's agent: BotMuxBridge",
+        home: false, closed: options.coordinatorChat === 'closed',
+        entries: [{ kind: 'message', role: 'assistant', text: 'PRIVATE_OTHER_TOPIC_HISTORY' }] };
+      writeFileSync(this.worldPath, JSON.stringify({ calls: [], runs: [], worktrees: [], agents: [], terminals: [],
+        botChats: options.coordinatorChat === 'missing' ? [] : [row] }));
+    }
     this.child = spawn(process.execPath, [providerBin], {
       env: {
         ...process.env,
@@ -48,6 +60,12 @@ class Harness {
         ORCA_BRIDGE_DRAIN_TIMEOUT_S: '2',
         ORCA_BRIDGE_LOG_LEVEL: 'debug',
         FAKE_ORCA_WORLD: this.worldPath,
+        ...(options.coordinator ? {
+          ORCA_BRIDGE_BOT_CHAT_MODE: 'coordinator',
+          ORCA_BRIDGE_COORDINATOR_CHAT: options.coordinator === 'title' ? '' : coordinatorId,
+          ORCA_BRIDGE_COORDINATOR_CHAT_TITLE: options.coordinator === 'title' ? 'BotMuxBridge' : '',
+          ORCA_BRIDGE_COORDINATOR_ROOT: realpathSync(this.repoDir),
+        } : {}),
         ...(options.parentFromRepo ? { ORCA_BRIDGE_WORKTREE_MODE: 'child', ORCA_BRIDGE_PARENT_WORKTREE: `path:${realpathSync(this.repoDir)}` } : {}),
         ...(options.env ?? {}),
       },
@@ -143,6 +161,309 @@ class Harness {
 const hello = (requestId: string) => ({ type: 'hello', requestId, sessionId: 's1', requiredCapabilities: ['start', 'resume', 'turn', 'cancel', 'detach', 'reattach', 'status'] });
 const start = (requestId: string, cwd: string) => ({ type: 'start', requestId, sessionId: 's1', cwd });
 const turn = (requestId: string, turnId: string, content: string) => ({ type: 'turn', requestId, turnId, content });
+test('delivery mode uses an existing coordinator, sends rules each turn and shows only source records', async () => {
+  const h = new Harness({ target: 'bot-chat', coordinator: true, env: { FAKE_ORCA_BOT_REPLY_TEXT: 'OWNER_RESULT' } });
+  try {
+    h.send(start('s', realpathSync(h.repoDir)));
+    const ready = await h.next((e) => e.type === 'ready');
+    assert.equal(ready.type === 'ready' && ready.state.remoteSessionId, '11111111-1111-4111-8111-111111111111');
+    await h.next((e) => e.type === 'terminal_screen');
+    for (const turnId of ['turn-first', 'turn-followup']) {
+      h.send(turn(`r-${turnId}`, turnId, `<user_message>source request ${turnId}</user_message>`));
+      await h.next((e) => e.type === 'final' && e.turnId === turnId);
+    }
+    await h.next((e) => e.type === 'terminal_screen' && e.snapshot.includes('turn-followup'));
+    const world = h.world();
+    assert.equal(world.botChats.length, 1);
+    assert.equal(world.runs.length, 1);
+    const questions = world.orchestrationMessages.filter((m) => m.type === 'question');
+    assert.equal(questions.length, 2, 'no opening mail in delivery mode');
+    for (const question of questions) {
+      assert.match(question.body, /Bot 协调规则/);
+      assert.match(question.body, /能读 Item\/Session 不代表/);
+      assert.ok(question.body.indexOf('Bot 协调规则') < question.body.indexOf('<user_message>'));
+      assert.match(question.body, /不恢复旧验证 C/);
+    }
+    assert.equal(world.calls.some((c) => c.args[0] === 'agent' || c.args[0] === 'worktree'
+      || c.args.includes('new') || c.args.includes('open')), false);
+    assert.equal(h.events.some((e) => e.type === 'progress'), false);
+    for (const screen of h.events.filter((e) => e.type === 'terminal_screen')) {
+      if (screen.type !== 'terminal_screen') continue;
+      assert.doesNotMatch(screen.snapshot, /Bot 协调规则|PRIVATE_OTHER_TOPIC_HISTORY|Orca chat 记录/);
+    }
+    const persisted = JSON.parse(readFileSync(join(h.dir, 'state',
+      readdirSync(join(h.dir, 'state')).find((f) => f.endsWith('.json'))!), 'utf8'));
+    assert.match(persisted.coordinator.rulesHash, /^[a-f0-9]{64}$/);
+    assert.equal(persisted.coordinatorRequests.length, 2);
+  } finally { await h.close(); }
+});
+
+test('delivery mode rejects Home, closed and unverified chat state without reopening or Run creation', async () => {
+  for (const flags of [{ home: true }, { closed: true }, { closed: undefined }]) {
+    const h = new Harness({ target: 'bot-chat', coordinator: true });
+    try {
+      const world = h.world();
+      writeFileSync(h.worldPath, JSON.stringify({ ...world, botChats: world.botChats.map((c) => ({ ...c, ...flags })) }));
+      h.send(start('s', realpathSync(h.repoDir)));
+      await h.next((e) => e.type === 'failure' && e.requestId === 's');
+      assert.equal(h.world().calls.some((c) => c.args.includes('open') || c.args.includes('send') || c.args.includes('run-create')), false);
+    } finally { await h.close(); }
+  }
+});
+
+test('delivery resume rejects changed rules, mode and root, but reattaches unchanged without new resources', async () => {
+  const h1 = new Harness({ target: 'bot-chat', coordinator: true });
+  h1.send(start('s', realpathSync(h1.repoDir)));
+  const ready = await h1.next((e) => e.type === 'ready');
+  if (ready.type !== 'ready') throw new Error('no ready');
+  await h1.close();
+  const statePath = join(h1.dir, 'state', readdirSync(join(h1.dir, 'state')).find((f) => f.endsWith('.json'))!);
+  const initial = readFileSync(statePath, 'utf8');
+  const stale = JSON.parse(initial);
+  stale.coordinator.rulesHash = '0'.repeat(64);
+  writeFileSync(statePath, JSON.stringify(stale));
+  const h2 = new Harness({ target: 'bot-chat', coordinator: true, dir: h1.dir });
+  try {
+    h2.send({ type: 'resume', requestId: 'stale', sessionId: 's1', cwd: h2.repoDir, state: ready.state });
+    const failed = await h2.next((e) => e.type === 'failure' && e.requestId === 'stale');
+    assert.equal(failed.type === 'failure' && failed.code, 'state_mismatch');
+    h2.send(turn('after-rejection', 'rejected-turn', 'must not send'));
+    const turnFailure = await h2.next((e) => e.type === 'failure' && e.turnId === 'rejected-turn');
+    assert.equal(turnFailure.type === 'failure' && turnFailure.code, 'not_ready');
+  } finally { await h2.close(); }
+  writeFileSync(statePath, initial);
+  const h3 = new Harness({ target: 'bot-chat', coordinator: true, dir: h1.dir });
+  try {
+    h3.send({ type: 'resume', requestId: 'wrong-root', sessionId: 's1', cwd: '/tmp', state: ready.state });
+    await h3.next((e) => e.type === 'failure' && e.requestId === 'wrong-root');
+    h3.send({ type: 'resume', requestId: 'rebuild', resumeMode: 'rebuild', sessionId: 's1', cwd: h3.repoDir, state: ready.state });
+    await h3.next((e) => e.type === 'failure' && e.requestId === 'rebuild');
+    h3.send({ type: 'resume', requestId: 'ok', sessionId: 's1', cwd: h3.repoDir, state: ready.state });
+    await h3.next((e) => e.type === 'ready' && e.requestId === 'ok');
+    assert.equal(h3.world().runs.length, 1);
+    assert.equal(h3.world().botChats.length, 1);
+  } finally { await h3.close(); }
+  const h4 = new Harness({ target: 'bot-chat', dir: h1.dir });
+  try {
+    h4.send({ type: 'resume', requestId: 'default', sessionId: 's1', cwd: h4.repoDir, state: ready.state });
+    await h4.next((e) => e.type === 'failure' && e.requestId === 'default');
+  } finally { await h4.close(); }
+});
+
+test('delivery resume refuses persisted chat substitution without sending to the substituted chat', async () => {
+  const h1 = new Harness({ target: 'bot-chat', coordinator: true });
+  h1.send(start('s', realpathSync(h1.repoDir)));
+  const ready = await h1.next((e) => e.type === 'ready');
+  if (ready.type !== 'ready') throw new Error('no ready');
+  await h1.close();
+  const statePath = join(h1.dir, 'state', readdirSync(join(h1.dir, 'state')).find((f) => f.endsWith('.json'))!);
+  const stale = JSON.parse(readFileSync(statePath, 'utf8'));
+  stale.chatId = '22222222-2222-4222-8222-222222222222';
+  writeFileSync(statePath, JSON.stringify(stale));
+  const h2 = new Harness({ target: 'bot-chat', coordinator: true, dir: h1.dir });
+  try {
+    h2.send({ type: 'resume', requestId: 'substitute', sessionId: 's1', cwd: h2.repoDir,
+      state: { ...ready.state, remoteSessionId: stale.chatId, agentThreadId: stale.chatId } });
+    const failed = await h2.next((e) => e.type === 'failure' && e.requestId === 'substitute');
+    assert.equal(failed.type === 'failure' && failed.code, 'state_mismatch');
+    h2.send(turn('blocked', 'blocked-turn', 'must not send'));
+    await h2.next((e) => e.type === 'failure' && e.turnId === 'blocked-turn');
+    assert.equal(h2.world().calls.some((c) => c.args.includes('send') || c.args.includes('open')), false);
+  } finally { await h2.close(); }
+});
+
+test('two delivery providers keep interleaved source replies separate while sharing only the coordinator entry', async () => {
+  const h1 = new Harness({ target: 'bot-chat', coordinator: true, env: {
+    FAKE_ORCA_BOT_REPLY_TEXT: 'DELIVERY_ONE_ONLY', FAKE_ORCA_TURN_REPLY_DELAY_MS: '400',
+  } });
+  const h2 = new Harness({ target: 'bot-chat', coordinator: true, dir: h1.dir, env: {
+    FAKE_ORCA_WORLD: h1.worldPath, FAKE_ORCA_BOT_REPLY_TEXT: 'DELIVERY_TWO_ONLY', FAKE_ORCA_TURN_REPLY_DELAY_MS: '100',
+  } });
+  try {
+    h1.send(start('s1', realpathSync(h1.repoDir)));
+    h2.send({ type: 'start', requestId: 's2', sessionId: 's2', cwd: realpathSync(h2.repoDir) });
+    await Promise.all([h1.next((e) => e.type === 'ready'), h2.next((e) => e.type === 'ready')]);
+    h1.send(turn('t1', 'turn-one', '<user_message>DELIVERY_ONE_REQUEST</user_message>'));
+    h2.send(turn('t2', 'turn-two', '<user_message>DELIVERY_TWO_REQUEST</user_message>'));
+    const [one, two] = await Promise.all([h1.next((e) => e.type === 'final'), h2.next((e) => e.type === 'final')]);
+    assert.equal(one.type === 'final' && one.content, 'DELIVERY_ONE_ONLY');
+    assert.equal(two.type === 'final' && two.content, 'DELIVERY_TWO_ONLY');
+    const [s1, s2] = await Promise.all([
+      h1.next((e) => e.type === 'terminal_screen' && e.snapshot.includes('DELIVERY_ONE_ONLY')),
+      h2.next((e) => e.type === 'terminal_screen' && e.snapshot.includes('DELIVERY_TWO_ONLY')),
+    ]);
+    assert.ok(s1.type === 'terminal_screen' && !s1.snapshot.includes('DELIVERY_TWO'));
+    assert.ok(s2.type === 'terminal_screen' && !s2.snapshot.includes('DELIVERY_ONE'));
+    assert.equal(h1.world().runs.length, 2);
+    assert.equal(h1.world().botChats.length, 1);
+    const mail = h1.world().orchestrationMessages;
+    const questions = mail.filter((m) => m.type === 'question');
+    assert.equal(questions.length, 2);
+    const firstReplyIndex = mail.findIndex((m) => m.payload?.requestId === questions[0]!.id);
+    assert.ok(firstReplyIndex > 0 && firstReplyIndex < mail.indexOf(questions[1]!), 'second send waited for the first formal reply');
+    assert.equal(h1.world().calls.some((c) => c.args[0] === 'agent' || c.args.includes('new')), false);
+    assert.equal([...h1.events, ...h2.events].some((e) => e.type === 'progress'), false);
+  } finally { await Promise.all([h1.close(), h2.close()]); }
+});
+
+for (const [fixture, failOpen, creates, reopens] of [
+  ['open', false, 0, 0], ['closed', false, 0, 1], ['missing', false, 1, 0], ['closed', true, 1, 1],
+] as const) {
+  test(`coordinator title resolves ${fixture} (reopen fails: ${failOpen}) across simultaneous starts`, async () => {
+    const h1 = new Harness({ target: 'bot-chat', coordinator: 'title', coordinatorChat: fixture,
+      env: { ...(failOpen ? { FAKE_ORCA_BOT_CHAT_OPEN_FAIL: '1' } : {}), FAKE_ORCA_BOT_REPLY_DELAY_MS: '300' } });
+    const h2 = new Harness({ target: 'bot-chat', coordinator: 'title', dir: h1.dir,
+      env: { ...(failOpen ? { FAKE_ORCA_BOT_CHAT_OPEN_FAIL: '1' } : {}), FAKE_ORCA_BOT_REPLY_DELAY_MS: '300' } });
+    try {
+      h1.send(start('s1', h1.repoDir));
+      h2.send({ ...start('s2', h2.repoDir), sessionId: 's2' });
+      const [one, two] = await Promise.all([h1.next((e) => e.type === 'ready'), h2.next((e) => e.type === 'ready')]);
+      assert.equal(one.type, 'ready');
+      assert.equal(two.type, 'ready');
+      const chatId = one.state.remoteSessionId;
+      assert.equal(chatId, two.state.remoteSessionId);
+      assert.equal(chatId === coordinatorId, creates === 0);
+      const world = h1.world();
+      assert.equal(world.calls.filter((c) => c.args.includes('new')).length, creates);
+      assert.equal(world.calls.filter((c) => c.args.slice(0, 3).join(' ') === 'bot chats open').length, reopens);
+      for (const file of readdirSync(join(h1.dir, 'state')).filter((f) => f.endsWith('.json'))) {
+        const persisted = JSON.parse(readFileSync(join(h1.dir, 'state', file), 'utf8'));
+        assert.equal(persisted.chatId, chatId);
+        assert.equal(persisted.coordinatorChatId, chatId);
+      }
+      h1.send(turn('business', 'business-turn', 'hello coordinator'));
+      await h1.next((e) => e.type === 'final' && e.turnId === 'business-turn');
+      if (creates) {
+        const messages = h1.world().orchestrationMessages;
+        const bootstrapReply = messages.findIndex((m) => m.subject === 'Re: BotMuxBridge');
+        assert.ok(bootstrapReply >= 0 && bootstrapReply < messages.findIndex((m) => m.subject === 'botmux: turn business-turn'));
+      }
+    } finally { await Promise.all([h1.close(), h2.close()]); }
+  });
+}
+
+test('coordinator title start recovers the new chat from its inbox and persists the binding across restart', async () => {
+  const h1 = new Harness({ target: 'bot-chat', coordinator: 'title', coordinatorChat: 'missing', env: {
+    FAKE_ORCA_NEW_CHAT_TITLE: 'Renamed coordinator',
+  } });
+  let saved: Extract<Event, { type: 'ready' }>['state'];
+  try {
+    h1.send(start('s1', h1.repoDir));
+    const ready = await h1.next((e) => e.type === 'ready');
+    assert.equal(ready.type, 'ready');
+    saved = ready.state;
+    assert.equal(saved.remoteSessionId, h1.world().botChats[0]?.id);
+  } finally { await h1.close(); }
+  const h2 = new Harness({ target: 'bot-chat', coordinator: 'title', dir: h1.dir });
+  try {
+    h2.send({ type: 'resume', requestId: 'r1', cwd: h2.repoDir, sessionId: 's1', state: saved });
+    const ready = await h2.next((e) => e.type === 'ready');
+    assert.equal(ready.type, 'ready');
+    assert.equal(ready.state.remoteSessionId, saved.remoteSessionId);
+    assert.equal(h2.world().calls.filter((c) => c.args.includes('new')).length, 1);
+  } finally { await h2.close(); }
+});
+
+test('coordinator cancel is local when another session is active; lock waiting times out and a retry can send', async () => {
+  const h1 = new Harness({ target: 'bot-chat', coordinator: true, env: { FAKE_ORCA_TURN_REPLY_DELAY_MS: '2500' } });
+  const h2 = new Harness({ target: 'bot-chat', coordinator: true, dir: h1.dir,
+    env: { ORCA_BRIDGE_COORDINATOR_LOCK_WAIT_S: '1' } });
+  const h3 = new Harness({ target: 'bot-chat', coordinator: true, dir: h1.dir });
+  try {
+    for (const [h, id] of [[h1, 's1'], [h2, 's2'], [h3, 's3']] as const) {
+      h.send({ ...start(id, h.repoDir), sessionId: id });
+      await h.next((e) => e.type === 'terminal_screen');
+    }
+    h1.send(turn('first', 'first-turn', 'hold the chat'));
+    await h1.next((e) => e.type === 'status' && e.requestId === 'first');
+    await waitForQuestion(h1, 'botmux: turn first-turn');
+    h1.send({ type: 'cancel', requestId: 'active-cancel' });
+    const activeCancel = await h1.next((e) => e.type === 'failure' && e.requestId === 'active-cancel');
+    assert.equal(activeCancel.type === 'failure' && activeCancel.code, 'cancel_unsupported');
+    h3.send({ type: 'cancel', requestId: 'idle-cancel' });
+    const idleCancel = await h3.next((e) => e.type === 'status' && e.requestId === 'idle-cancel');
+    assert.equal(idleCancel.type === 'status' && idleCancel.status, 'closed');
+    h2.send(turn('blocked', 'second-turn', 'wait my turn'));
+    const timeout = await h2.next((e) => e.type === 'failure' && e.turnId === 'second-turn');
+    assert.equal(timeout.type === 'failure' && timeout.code, 'busy');
+    assert.match(timeout.type === 'failure' ? timeout.message : '', /timed out waiting for coordinator chat/);
+    assert.equal(h1.world().orchestrationMessages.filter((m) => m.type === 'question').length, 1);
+    await h1.next((e) => e.type === 'final');
+    h2.send(turn('retry', 'second-turn', 'wait my turn'));
+    await h2.next((e) => e.type === 'final');
+    assert.equal(h1.world().botChats[0]?.closed, false);
+    assert.equal(h1.world().calls.some((c) => c.args.includes('close') || c.args[0] === 'agent'), false);
+  } finally { await Promise.all([h1.close(), h2.close(), h3.close()]); }
+});
+
+async function waitForQuestion(h: Harness, subject: string): Promise<void> {
+  const deadline = Date.now() + 4000;
+  while (Date.now() < deadline) {
+    if (h.world().orchestrationMessages.some((m) => m.type === 'question' && m.subject === subject)) return;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  assert.fail(`no fake Orca question with subject ${subject}`);
+}
+
+test('different coordinator chat IDs run concurrently in the same state directory', async () => {
+  const h1 = new Harness({ target: 'bot-chat', coordinator: true, env: { FAKE_ORCA_TURN_REPLY_DELAY_MS: '1800' } });
+  const h2 = new Harness({ target: 'bot-chat', coordinator: true, dir: h1.dir, env: {
+    ORCA_BRIDGE_COORDINATOR_CHAT: otherCoordinatorId,
+  } });
+  try {
+    const world = h1.world();
+    world.botChats.push({ ...world.botChats[0]!, id: otherCoordinatorId, title: 'Other coordinator' });
+    writeFileSync(h1.worldPath, JSON.stringify(world));
+    h1.send(start('s1', h1.repoDir));
+    h2.send({ ...start('s2', h2.repoDir), sessionId: 's2' });
+    await Promise.all([h1.next((e) => e.type === 'ready'), h2.next((e) => e.type === 'ready')]);
+    h1.send(turn('first', 'first-turn', 'slow'));
+    await waitForQuestion(h1, 'botmux: turn first-turn');
+    h2.send(turn('second', 'second-turn', 'fast'));
+    await Promise.all([h1.next((e) => e.type === 'final'), h2.next((e) => e.type === 'final')]);
+    const mail = h1.world().orchestrationMessages;
+    assert.ok(mail.findIndex((m) => m.subject === 'Re: botmux: turn second-turn')
+      < mail.findIndex((m) => m.subject === 'Re: botmux: turn first-turn'));
+  } finally { await Promise.all([h1.close(), h2.close()]); }
+});
+
+test('coordinator turn timeout keeps the chat reserved until the old formal answer arrives', async () => {
+  const h1 = new Harness({ target: 'bot-chat', coordinator: true, env: {
+    ORCA_BRIDGE_MAX_TURN_WAIT_S: '1', FAKE_ORCA_TURN_REPLY_DELAY_MS: '3000',
+  } });
+  const h2 = new Harness({ target: 'bot-chat', coordinator: true, dir: h1.dir });
+  try {
+    h1.send(start('s1', h1.repoDir));
+    h2.send({ ...start('s2', h2.repoDir), sessionId: 's2' });
+    await Promise.all([h1.next((e) => e.type === 'ready'), h2.next((e) => e.type === 'ready')]);
+    h1.send(turn('first', 'first-turn', 'slow'));
+    await h1.next((e) => e.type === 'failure' && e.code === 'turn_timeout');
+    h2.send(turn('second', 'second-turn', 'fast'));
+    await h2.next((e) => e.type === 'final');
+    const mail = h1.world().orchestrationMessages;
+    const replyIndex = mail.findIndex((m) => m.subject === 'Re: botmux: turn first-turn');
+    assert.ok(replyIndex >= 0 && replyIndex < mail.findIndex((m) => m.subject === 'botmux: turn second-turn'));
+  } finally { await Promise.all([h1.close(), h2.close()]); }
+});
+
+test('delivery ignores ended-without-answer notice and waits for later formal worker-result reply', async () => {
+  const h = new Harness({ target: 'bot-chat', coordinator: true, env: {
+    FAKE_ORCA_TURN_REPLY_DELAY_MS: '400', FAKE_ORCA_BOT_REPLY_TEXT: 'LATER_FORMAL_RESULT',
+    FAKE_ORCA_EARLY_ENDED_NOTICE: '1',
+  } });
+  try {
+    h.send(start('s', realpathSync(h.repoDir)));
+    await h.next((e) => e.type === 'ready');
+    h.send(turn('t', 'notice-turn', 'source request'));
+    const final = await h.next((e) => e.type === 'final');
+    assert.equal(final.type === 'final' && final.content, 'LATER_FORMAL_RESULT');
+    assert.equal(h.events.some((e) => e.type === 'failure'), false);
+    assert.ok(h.world().orchestrationMessages.some((m) => m.body.includes('ended its turn without answering')));
+    const screen = await h.next((e) => e.type === 'terminal_screen' && e.snapshot.includes('LATER_FORMAL_RESULT'));
+    assert.ok(screen.type === 'terminal_screen' && !screen.snapshot.includes('ended its turn without answering'));
+  } finally { await h.close(); }
+});
+
 
 test('handshake, start and turn complete with one worktree and one session', async () => {
   const h = new Harness();

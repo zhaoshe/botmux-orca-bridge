@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { BridgeError, ErrorCodes } from '../errors.js';
-import type { Surface, Target, WorktreeMode } from '../config.js';
+import { CHAT_UUID, type CoordinatorRoute, type Surface, type Target, type WorktreeMode } from '../config.js';
 
 export type TurnPhase = 'ack' | 'sending' | 'waiting' | 'reading';
 
@@ -23,13 +23,16 @@ export interface LastTurn {
 
 export type SessionStatus = 'starting' | 'ready' | 'busy' | 'closed' | 'detached';
 
-/** Everything the provider needs to reattach after a restart. No prompts, no credentials. */
+/** Everything the provider needs to reattach. Coordinator state keeps capped source-local request text. */
 export interface SessionState {
   version: 1;
   botmuxSessionId: string;
   cwd: string;
   target: Target;
   botName?: string;
+  coordinator?: CoordinatorRoute;
+  coordinatorChatId?: string;
+  coordinatorRequests?: Array<{ turnId: string; messageId: string; contentHash: string; displayText: string }>;
   runId?: string;
   runCreateRetryId?: string;
   chatId?: string;
@@ -209,6 +212,33 @@ function validateState(value: unknown): SessionState {
     'repoId', 'worktreeId', 'worktreePath', 'branch', 'remoteSessionId', 'orcaSessionId', 'orcaTerminalHandle', 'launchOperationId',
   ]) optionalString(key);
   if (openingAttempts !== undefined) state.openingAttempts = openingAttempts;
+  if (raw.coordinator !== undefined) {
+    const route = raw.coordinator as Record<string, unknown> | null;
+    if (!route || target !== 'bot-chat' || typeof route.root !== 'string'
+      || typeof route.rulesHash !== 'string' || !/^[a-f0-9]{64}$/.test(route.rulesHash)) {
+      throw new BridgeError(ErrorCodes.state_corrupt, 'invalid coordinator routing identity');
+    }
+    const { chatId, title, root, rulesHash } = route;
+    if (typeof chatId === 'string' && CHAT_UUID.test(chatId) && title === undefined) {
+      state.coordinator = { chatId, root, rulesHash };
+    } else if (chatId === undefined && typeof title === 'string' && title.trim()) {
+      state.coordinator = { title, root, rulesHash };
+    } else {
+      throw new BridgeError(ErrorCodes.state_corrupt, 'invalid coordinator chat selector');
+    }
+    if (typeof raw.coordinatorChatId === 'string' && CHAT_UUID.test(raw.coordinatorChatId)) {
+      state.coordinatorChatId = raw.coordinatorChatId;
+    }
+    if (raw.coordinatorRequests !== undefined) {
+      if (!Array.isArray(raw.coordinatorRequests) || raw.coordinatorRequests.length > 200
+        || raw.coordinatorRequests.some((entry) => !entry || typeof entry.turnId !== 'string'
+          || typeof entry.messageId !== 'string' || typeof entry.contentHash !== 'string'
+          || typeof entry.displayText !== 'string' || entry.displayText.length > 8000)) {
+        throw new BridgeError(ErrorCodes.state_corrupt, 'invalid coordinator request inventory');
+      }
+      state.coordinatorRequests = raw.coordinatorRequests;
+    }
+  }
   if (lastScreenSequence !== undefined) state.lastScreenSequence = lastScreenSequence;
   if (raw.repoKind === 'git' || raw.repoKind === 'folder') state.repoKind = raw.repoKind;
   if (raw.actualSurface === 'chat' || raw.actualSurface === 'terminal') state.actualSurface = raw.actualSurface;

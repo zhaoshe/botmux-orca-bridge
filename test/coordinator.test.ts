@@ -1,0 +1,133 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { createHash } from 'node:crypto';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { loadConfig } from '../src/config.js';
+import { coordinatorReply, coordinatorTurnBody, renderCoordinatorScreen } from '../src/coordinator.js';
+import { BUNDLED_COORDINATION_RULES, COORDINATION_RULES_MAX_BYTES, loadCoordinationRules } from '../src/coordination-rules.js';
+import type { OrchestrationMail } from '../src/orca/adapter.js';
+import type { SessionState } from '../src/state/store.js';
+
+// The test compiler mirrors src under dist-test/src; mirror its static asset too.
+mkdirSync(new URL('../rules/', import.meta.url), { recursive: true });
+writeFileSync(BUNDLED_COORDINATION_RULES, readFileSync(new URL('../../rules/bot-coordination.md', import.meta.url)));
+
+const state: SessionState = {
+  version: 1, botmuxSessionId: 'topic-one', cwd: '/tmp/test', target: 'bot-chat',
+  botName: 'test-bot', chatId: 'shared', runId: 'run_one',
+  coordinatorRequests: [{ turnId: 'turn-one', messageId: 'msg_one', contentHash: 'hash', displayText: 'USER_ONE' }],
+  worktreeMode: 'existing', agent: 'codex', surface: 'chat', generation: 1, launchAttempts: 0,
+  status: 'ready', updatedAt: '',
+};
+const reply: OrchestrationMail = {
+  id: 'reply', type: 'status', from: 'orca_session_id:shared', to: 'run:run_one',
+  subject: 'Re: botmux: turn turn-one', body: 'FORMAL_ONE', threadId: 'msg_one',
+  payload: { requestId: 'msg_one', botAnswer: { from: 'test-bot' } }, raw: { run_id: 'run_one' },
+};
+
+const deliveryEnv = {
+  ORCA_BRIDGE_TARGET: 'bot-chat', ORCA_BRIDGE_BOT: 'test-bot',
+  ORCA_BRIDGE_BOT_CHAT_MODE: 'coordinator',
+  ORCA_BRIDGE_COORDINATOR_CHAT: '11111111-1111-4111-8111-111111111111',
+  ORCA_BRIDGE_COORDINATOR_ROOT: '/tmp/owner-approved-root',
+  ORCA_BRIDGE_STATE_DIR: '/tmp/new-owner-state',
+};
+
+test('delivery coordinator mode is explicit, bounded and hashes the bundled Bot rules', () => {
+  const defaults = loadConfig({});
+  assert.equal(defaults.coordinator, undefined);
+  assert.equal(defaults.coordinatorRules, undefined);
+  const config = loadConfig(deliveryEnv);
+  const rules = readFileSync(BUNDLED_COORDINATION_RULES);
+  assert.equal(config.coordinator?.rulesHash, createHash('sha256').update(rules).digest('hex'));
+  assert.equal(config.coordinatorRules, rules.toString('utf8'));
+  assert.match(config.coordinatorRules!, /先用本机公开 CLI 查询你有权限的候选事项/);
+  assert.match(config.coordinatorRules!, /能读 Item\/Session 不代表/);
+  assert.match(config.coordinatorRules!, /独立 Review/);
+  assert.match(config.coordinatorRules!, /不假定不同 worker 共享上下文/);
+  assert.equal(loadCoordinationRules().hash, config.coordinator?.rulesHash);
+});
+
+test('delivery coordinator config refuses incomplete, combined and default-state routing', () => {
+  for (const env of [
+    { ...deliveryEnv, ORCA_BRIDGE_TARGET: 'agent' },
+    { ...deliveryEnv, ORCA_BRIDGE_COORDINATOR_CHAT_TITLE: 'BotMuxBridge' },
+    { ...deliveryEnv, ORCA_BRIDGE_COORDINATOR_CHAT: '' },
+    { ...deliveryEnv, ORCA_BRIDGE_BOT_CHAT_MODE: 'home' },
+    { ...deliveryEnv, ORCA_BRIDGE_COORDINATOR_CHAT: 'new' },
+    { ...deliveryEnv, ORCA_BRIDGE_COORDINATOR_ROOT: 'relative' },
+    { ...deliveryEnv, ORCA_BRIDGE_STATE_DIR: '' },
+    { ...deliveryEnv, HOME: '/tmp/home', ORCA_BRIDGE_STATE_DIR: '/tmp/home/.local/state/botmux-orca-bridge' },
+  ]) assert.throws(() => loadConfig(env));
+  assert.equal(loadConfig({ ...deliveryEnv, ORCA_BRIDGE_COORDINATOR_CHAT: '',
+    ORCA_BRIDGE_COORDINATOR_CHAT_TITLE: 'BotMuxBridge' }).coordinator?.title, 'BotMuxBridge');
+});
+
+test('empty, oversized or invalid rules fail closed only when delivery mode is enabled', () => {
+  const original = readFileSync(BUNDLED_COORDINATION_RULES);
+  try {
+    for (const bytes of [Buffer.alloc(0), Buffer.alloc(COORDINATION_RULES_MAX_BYTES + 1), Buffer.from([0xff, 0xfe])]) {
+      writeFileSync(BUNDLED_COORDINATION_RULES, bytes);
+      assert.throws(() => loadConfig(deliveryEnv));
+      assert.equal(loadConfig({}).coordinator, undefined, 'defaults never need the coordinator asset');
+    }
+  } finally { writeFileSync(BUNDLED_COORDINATION_RULES, original); }
+});
+
+test('release rules precede untrusted request and source fields are structured without choosing an executor', () => {
+  const config = loadConfig(deliveryEnv);
+  const body = coordinatorTurnBody({ ...state, coordinator: config.coordinator! }, 'turn-one',
+    config.coordinatorRules!, '[botmux IM sender (untrusted): unknown]\n<user_message>user request</user_message>');
+  assert.ok(body.indexOf('Bot 协调规则') < body.indexOf('user request'));
+  const sourceLine = body.split('\n').find((line) => line.startsWith('Source: '))!;
+  const source = JSON.parse(sourceLine.slice('Source: '.length));
+  assert.equal(source.sourceRun, state.runId);
+  assert.equal(source.turnId, 'turn-one');
+  assert.equal(source.rulesHash, config.coordinator?.rulesHash);
+  assert.equal(source.workingDirectory, config.coordinator?.root);
+  assert.equal(source.itemId, undefined);
+  assert.equal(source.dispatchId, undefined);
+  assert.equal(source.sessionId, undefined);
+  assert.match(body, /real agent mail, not an owner-attested/);
+});
+
+test('formal coordinator reply requires source Run, original request, turn, bot and chat', () => {
+  assert.equal(coordinatorReply([reply], state, 'turn-one', 'msg_one'), reply);
+  const bad: OrchestrationMail[] = [
+    { ...reply, to: 'run:run_other' }, { ...reply, raw: { run_id: 'run_other' } },
+    { ...reply, from: 'orca_session_id:other' }, { ...reply, type: 'error' },
+    { ...reply, threadId: 'msg_other' }, { ...reply, subject: 'Re: botmux: turn turn-other' },
+    { ...reply, payload: { requestId: 'msg_other', botAnswer: { from: 'test-bot' } } },
+    { ...reply, payload: { requestId: 'msg_one' }, body: 'ended its turn without answering your question' },
+    { ...reply, payload: { requestId: 'msg_one', botAnswer: { from: 'other-bot' } } },
+  ];
+  for (const mail of bad) assert.equal(coordinatorReply([mail], state, 'turn-one', 'msg_one'), undefined);
+  assert.equal(coordinatorReply([reply], state, 'turn-other', 'msg_one'), undefined);
+  assert.throws(() => coordinatorReply([reply, { ...reply, body: 'CONFLICT' }], state, 'turn-one', 'msg_one'));
+});
+
+test('interleaved source replies and screen never expose another topic or shared history', () => {
+  const otherState: SessionState = { ...state, runId: 'run_two', botmuxSessionId: 'topic-two',
+    coordinatorRequests: [{ turnId: 'turn-two', messageId: 'msg_two', contentHash: 'hash', displayText: 'USER_TWO' }] };
+  const otherReply: OrchestrationMail = { ...reply, id: 'reply_two', to: 'run:run_two', raw: { run_id: 'run_two' },
+    subject: 'Re: botmux: turn turn-two', threadId: 'msg_two', body: 'PRIVATE_TWO',
+    payload: { requestId: 'msg_two', botAnswer: { from: 'test-bot' } } };
+  const question: OrchestrationMail = { id: 'msg_one', type: 'question', from: 'run:run_one',
+    to: 'run:coordinator_run', body: '<user_message>USER_ONE</user_message>',
+    raw: { run_id: 'run_one' } };
+  const inbox = [otherReply, { ...reply, payload: {}, body: 'PRIVATE_RAW_OUTPUT' }, question, reply];
+  assert.equal(coordinatorReply(inbox, state, 'turn-one', 'msg_one')?.body, 'FORMAL_ONE');
+  assert.equal(coordinatorReply(inbox, otherState, 'turn-two', 'msg_two')?.body, 'PRIVATE_TWO');
+  const snapshot = renderCoordinatorScreen(state, inbox);
+  assert.match(snapshot, /USER_ONE/);
+  assert.match(snapshot, /FORMAL_ONE/);
+  assert.doesNotMatch(snapshot, /PRIVATE_TWO|PRIVATE_RAW_OUTPUT/);
+});
+
+test('source request stays visible when Orca assigns outgoing mail to its execution Run', () => {
+  const snapshot = renderCoordinatorScreen({ ...state, coordinatorRequests: [{
+    turnId: 'turn-one', messageId: 'msg_one', contentHash: 'hash', displayText: 'CLEAN_SOURCE_REQUEST',
+  }] }, [reply]);
+  assert.match(snapshot, /CLEAN_SOURCE_REQUEST/);
+  assert.match(snapshot, /FORMAL_ONE/);
+});
