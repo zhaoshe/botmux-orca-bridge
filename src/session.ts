@@ -47,7 +47,7 @@ import { contentHash, type SessionState } from './state/store.js';
 import { CoordinatorLock, type Reservation } from './state/coordinator-lock.js';
 import { coordinatorReply, coordinatorTurnBody, formalReply, renderCoordinatorScreen } from './coordinator.js';
 import { COORDINATOR_PROGRESS_LIMIT, coordinatorProgress } from './coordinator-progress.js';
-import { bindingMatches, itemBindingFromMail, itemLabel, itemUpdates, verifyItemOwner, type CoordinatorItemBinding } from './coordinator-item.js';
+import { bindingMatches, itemBindingFromMail, itemLabel, itemStateLabel, itemStatus, itemUpdates, verifyItemOwner, type CoordinatorItemBinding } from './coordinator-item.js';
 import { publicCoordinatorSummary } from './coordinator-display.js';
 import {
   cleanQuestionBody,
@@ -1651,7 +1651,7 @@ export class SessionController {
             this.deps.emit(turnCotEvent(turnId, [...turn.coordinatorDisplay], this.activeTurn?.dispatchAttempt));
           }
           displayRestored = true;
-          for (const content of item.contents) this.emitCoordinatorProgress(state, turnId, content);
+          for (const content of item.contents) this.emitCoordinatorProgress(state, turnId, content.text, content.identity);
         }
         const hashes = turn.coordinatorProgressHashes ??= [];
         for (const body of coordinatorProgress(inbox, expected, messageId)) {
@@ -1675,11 +1675,11 @@ export class SessionController {
     }
   }
 
-  private emitCoordinatorProgress(state: SessionState, turnId: string, content: string): void {
+  private emitCoordinatorProgress(state: SessionState, turnId: string, content: string, identity?: string): void {
     const turn = state.lastTurn;
     if (!turn || turn.turnId !== turnId) return;
     const hashes = turn.coordinatorProgressHashes ??= [];
-    const hash = contentHash(content);
+    const hash = contentHash(identity ?? content);
     if (hashes.length >= COORDINATOR_PROGRESS_LIMIT || hashes.includes(hash)) return;
     hashes.push(hash);
     const summary = publicCoordinatorSummary(content);
@@ -1699,7 +1699,7 @@ export class SessionController {
 
   private async readCoordinatorItem(
     state: SessionState, inbox: OrchestrationMail[], expected: BotChatTurnProtocol, questionId: string, signal: AbortSignal, deadline: number,
-  ): Promise<{ binding?: CoordinatorItemBinding; contents: string[] } | undefined> {
+  ): Promise<{ binding?: CoordinatorItemBinding; contents: Array<{ text: string; identity?: string }> } | undefined> {
     try {
       const selected = itemBindingFromMail(inbox, expected, questionId, state.botName!);
       const stored = state.lastTurn?.coordinatorItem;
@@ -1713,20 +1713,25 @@ export class SessionController {
         { signal, timeoutMs: Math.max(1, Math.min(5000, deadline - Date.now())) });
       verifyItemOwner(snapshot, binding);
       const update = itemUpdates(snapshot, binding, !stored);
-      const label = itemLabel(snapshot);
-      const contents: string[] = [];
-      const stateHash = contentHash(label);
+      const contents: Array<{ text: string; identity?: string }> = [];
+      const stateHash = contentHash(itemStateLabel(snapshot));
       if (binding.reportedState !== stateHash) {
-        contents.push(`${label}\n${stored ? 'Recorded Item state changed.' : 'Following recorded milestones; no earlier comments replayed.'}\n`);
+        const first = binding.reportedState === undefined;
+        contents.push({
+          text: `${first ? `${itemLabel(snapshot)}\n` : ''}${itemStatus(snapshot)}\n`,
+          identity: `${binding.itemUid}:state:${snapshot.status}:${update.cursor}`,
+        });
         binding.reportedState = stateHash;
       }
-      contents.push(...update.milestones);
+      contents.push(...update.milestones.map((milestone) => ({
+        text: milestone.text, identity: `${binding.itemUid}:event:${milestone.eventId}`,
+      })));
       binding.afterEventId = update.cursor;
       return { binding, contents };
     } catch (error) {
       signal.throwIfAborted();
       this.deps.logger.warn('coordinator Item progress unavailable', { message: error instanceof Error ? error.message : String(error) });
-      return { contents: ['Item progress unavailable: the public binding, permissions or event cursor could not be verified.\n'] };
+      return { contents: [{ text: '暂时无法读取事项进展。\n' }] };
     }
   }
 

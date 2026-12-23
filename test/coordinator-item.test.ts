@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
   COORDINATOR_ITEM_SCHEMA, ITEM_BIND_SUBJECT, ITEM_MILESTONE_PREFIX, bindingMatches,
-  itemBindingFromMail, itemLabel, itemUpdates, parseItemSnapshot, validItemBinding, verifyItemOwner,
+  itemBindingFromMail, itemLabel, itemStateLabel, itemStatus, itemUpdates, parseItemSnapshot, validItemBinding, verifyItemOwner,
   type CoordinatorItemBinding, type ItemEvent, type ItemSnapshot,
 } from '../src/coordinator-item.js';
 import type { OrchestrationMail } from '../src/orca/adapter.js';
@@ -73,13 +73,13 @@ test('Item events emit only explicit source-authorized public milestones and ded
   const first = itemUpdates({ ...snapshot, events }, binding, true);
   assert.equal(first.cursor, 'e34');
   assert.deepEqual(first.milestones, [
-    'Item #1 · Deliverable · In progress\ne33: Completed one check\n',
-    'Item #1 · Deliverable · In progress\ne34: Completed one check\n',
+    { eventId: 'e33', text: 'Completed one check\n' },
+    { eventId: 'e34', text: 'Completed one check\n' },
   ]);
   assert.deepEqual(itemUpdates({ ...snapshot, events }, { ...binding, afterEventId: first.cursor }, false),
     { cursor: 'e34', milestones: [] });
   assert.deepEqual(itemUpdates({ ...snapshot, events: [milestone('e35')] }, { ...binding, afterEventId: 'e34' }, false),
-    { cursor: 'e35', milestones: ['Item #1 · Deliverable · In progress\ne35: Completed one check\n'] });
+    { cursor: 'e35', milestones: [{ eventId: 'e35', text: 'Completed one check\n' }] });
 });
 
 test('missing initial cursor fails closed; empty/sliding incremental history never replays older records', () => {
@@ -89,5 +89,17 @@ test('missing initial cursor fails closed; empty/sliding incremental history nev
   assert.deepEqual(itemUpdates({ ...snapshot, events: [milestone('e19')] }, binding, false), { cursor: 'e20', milestones: [] });
   assert.equal(validItemBinding({ ...binding, afterEventId: '' }), false);
   assert.equal(validItemBinding({ ...binding, reportedState: 'raw private content' }), false);
-  assert.equal(itemLabel({ ...snapshot, title: 'private\ntrace', status: 'needs_you' }), 'Item #1 · (title omitted) · Needs you');
+  assert.equal(itemLabel({ ...snapshot, title: 'private\ntrace', status: 'needs_you' }), '事项 1 · （标题已省略）');
+});
+
+test('Item formatting uses Chinese labels, keeps event IDs internal and preserves milestone API names', () => {
+  assert.equal(itemLabel(snapshot), '事项 1 · Deliverable');
+  assert.equal(itemStateLabel(snapshot), 'Item #1 · Deliverable · In progress', 'persisted status digest is unchanged');
+  for (const [status, text] of [
+    ['planned', '待开始'], ['in_progress', '处理中'], ['waiting', '等待中'],
+    ['needs_you', '待你确认'], ['done', '已完成'], ['cancelled', '已取消'],
+  ]) assert.equal(itemStatus({ ...snapshot, status: status! }), text);
+  const text = '已核对 onTurn、StateStore.load 和 ORCA_BRIDGE_BOT，不改 API 名称';
+  assert.deepEqual(itemUpdates({ ...snapshot, events: [...snapshot.events, milestone('e106', { text })] }, binding, true),
+    { cursor: 'e106', milestones: [{ eventId: 'e106', text: `${text}\n` }] });
 });

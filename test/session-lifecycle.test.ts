@@ -187,21 +187,21 @@ test('two source topics follow the same real Item and an unrelated source follow
       await h.next((e) => e.type === 'ready');
     }
     h1.send({ ...turn('one', 'one-turn', 'first deliverable'), dispatchAttempt: 0 });
-    await h1.next((e) => e.type === 'progress' && e.content.includes('Following recorded milestones'));
+    await h1.next((e) => e.type === 'progress' && e.content.includes('事项 1'));
     h2.send({ ...turn('two', 'two-turn', 'continue that deliverable'), dispatchAttempt: 0 });
     await h1.next((e) => e.type === 'final');
     await h2.next((e) => e.type === 'final');
     h3.send(turn('other', 'other-turn', 'an unrelated deliverable'));
     await h3.next((e) => e.type === 'final');
     const texts = [h1, h2, h3].map((h) => h.events.filter((e) => e.type === 'progress').map((e) => e.content).join(''));
-    assert.match(texts[0]!, /Item #1.*In progress/);
+    assert.match(texts[0]!, /事项 1.*\n处理中/);
     assert.match(texts[0]!, /ONE_PUBLIC_CHECK/);
-    assert.match(texts[0]!, /Needs you/);
+    assert.match(texts[0]!, /待你确认/);
     assert.doesNotMatch(texts[0]!, /TWO_PUBLIC_CONTINUATION|UNRELATED_CHECK|PRIVATE_|LATE_ITEM/);
-    assert.match(texts[1]!, /Item #1.*Needs you/);
+    assert.match(texts[1]!, /事项 1.*\n待你确认/);
     assert.match(texts[1]!, /TWO_PUBLIC_CONTINUATION/);
     assert.doesNotMatch(texts[1]!, /ONE_PUBLIC_CHECK|UNRELATED_CHECK|PRIVATE_|LATE_ITEM/);
-    assert.match(texts[2]!, /Item #2/);
+    assert.match(texts[2]!, /事项 2/);
     assert.match(texts[2]!, /UNRELATED_CHECK/);
     assert.doesNotMatch(texts[2]!, /ONE_PUBLIC_CHECK|TWO_PUBLIC_CONTINUATION|PRIVATE_|LATE_ITEM/);
     assert.equal(h1.world().items.length, 2);
@@ -218,6 +218,9 @@ test('two source topics follow the same real Item and an unrelated source follow
       assert.equal(last.entries.length, h.events.filter((e) => e.type === 'progress').length);
       const finalIndex = h.events.findIndex((e) => e.type === 'final');
       assert.ok(h.events.slice(finalIndex + 1).every((e) => e.type !== 'turn_cot' && e.type !== 'progress'));
+      const text = h.events.filter((e) => e.type === 'progress').map((e) => e.content).join('');
+      assert.equal((text.match(/事项 \d+ · /g) ?? []).length, 1);
+      assert.doesNotMatch(text, /Following recorded|Recorded Item|In progress|Needs you|\be\d+:/);
     }
   } finally { await Promise.all([h1.close(), h2.close(), h3.close()]); }
 });
@@ -256,8 +259,28 @@ test('a bound Item with no new events produces only its real initial state, not 
     await h.next((e) => e.type === 'final');
     const progress = h.events.filter((e) => e.type === 'progress');
     assert.equal(progress.length, 1);
-    assert.match(progress[0]!.content, /Following recorded milestones/);
+    assert.equal(progress[0]!.content, '事项 1 · Public deliverable\n处理中\n');
     assert.doesNotMatch(progress[0]!.content, /e[0-9]+:|PRIVATE_OLD_ANALYSIS|[0-9]+%/);
+  } finally { await h.close(); }
+});
+
+test('Item display keeps its heading once and identical text from different recorded events stays distinct', async () => {
+  const text = '已核对 onTurn、StateStore.load 和 ORCA_BRIDGE_BOT';
+  const h = new Harness({ target: 'bot-chat', coordinator: true, env: {
+    FAKE_ORCA_COORDINATOR_ITEM: itemUid, FAKE_ORCA_TURN_REPLY_DELAY_MS: '3000',
+    FAKE_ORCA_ITEM_TITLE: '恢复边界', FAKE_ORCA_ITEM_STATUS: 'needs_you',
+    FAKE_ORCA_ITEM_REPLAY: '1', FAKE_ORCA_ITEM_MILESTONES: JSON.stringify([text, text]),
+  } });
+  try {
+    h.send(start('s1', h.repoDir)); await h.next((e) => e.type === 'ready');
+    h.send(turn('t', 'format-item', 'work'));
+    await h.next((e) => e.type === 'final');
+    const progress = h.events.filter((e) => e.type === 'progress').map((e) => e.content);
+    assert.deepEqual(progress, ['事项 1 · 恢复边界\n处理中\n', `${text}\n`, '待你确认\n', `${text}\n`]);
+    const display = h.events.filter((e) => e.type === 'turn_cot').at(-1)!;
+    assert.deepEqual(display.entries.map((e) => e.kind === 'thinking' ? e.text : ''), progress.map((s) => s.trim()));
+    assert.equal(new Set(display.entries.map((e) => e.id)).size, 4);
+    assert.doesNotMatch(progress.join(''), /Following|Recorded|Needs you|In progress|\be\d+:/);
   } finally { await h.close(); }
 });
 
@@ -283,7 +306,7 @@ test('bound Item watermark and event dedupe survive timeout and provider resume'
     const text = h2.events.filter((e) => e.type === 'progress').map((e) => e.content).join('');
     assert.match(text, /AFTER_ITEM_TIMEOUT/);
     assert.match(text, /AFTER_ITEM_REATTACH/);
-    assert.doesNotMatch(text, /BEFORE_ITEM_TIMEOUT|PRIVATE_|Following recorded/);
+    assert.doesNotMatch(text, /BEFORE_ITEM_TIMEOUT|PRIVATE_|Following recorded|事项 1/);
     const display = h2.events.filter((e) => e.type === 'turn_cot');
     assert.ok(display.length > 0 && display.every((e) => e.dispatchAttempt === 3));
     assert.ok(display.at(-1)!.entries.some((entry) => entry.kind === 'thinking' && entry.text.includes('BEFORE_ITEM_TIMEOUT')),
@@ -370,7 +393,7 @@ test('Item reattach re-waits the original question and resumes watching its save
     h.send(turn('retry', 'reattach-item', 'work'));
     await h.next((e) => e.type === 'final');
     const progress = h.events.filter((e) => e.type === 'progress').map((e) => e.content);
-    assert.equal(progress.filter((s) => s.includes('Following recorded milestones')).length, 1);
+    assert.equal(progress.filter((s) => s.includes('事项 1')).length, 1);
     assert.equal(progress.filter((s) => s.includes('AFTER_LOCAL_REATTACH')).length, 1);
     assert.equal(h.world().orchestrationMessages.filter((m) => m.type === 'question').length, 1);
   } finally { await h.close(); }
@@ -386,8 +409,8 @@ test('Item permissions are rechecked after binding and later native final still 
     h.send(turn('t', 'denied-item', 'work'));
     await h.next((e) => e.type === 'final');
     const text = h.events.filter((e) => e.type === 'progress').map((e) => e.content).join('');
-    assert.match(text, /Item #1/);
-    assert.match(text, /Item progress unavailable/);
+    assert.match(text, /事项 1/);
+    assert.match(text, /暂时无法读取事项进展/);
     assert.doesNotMatch(text, /NO_LONGER_AUTHORIZED/);
   } finally { await h.close(); }
 });

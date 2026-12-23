@@ -76,8 +76,11 @@ The Item can have another responsible chat. The provider neither reparents
 it nor creates/comments/closes Items. Each request persists its own binding,
 event watermark and display receipts. While the question is pending, public
 `item show <UID> --after <eventId>` reads new events (at most 256 per
-snapshot) and rechecks the owner. It displays a bounded title/status once,
-then real status changes and explicitly marked public milestones. On stable
+snapshot) and rechecks the owner. It displays `事项 N · 标题` once per source
+request, followed by Chinese status changes and the original public milestone
+text. Event IDs remain internal cursor/deduplication keys, never display
+prefixes; retries and reattach do not append the heading again. Existing
+persisted state digests and cumulative display prefixes are preserved. On stable
 botmux 3.86.0, ordinary `progress` events are terminal-only. Item updates also
 use negotiated `turn_cot` **public summary** snapshots, which the host routes
 through `thinking_update` to its visible native/process display. The host's

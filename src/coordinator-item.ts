@@ -13,6 +13,10 @@ const STATUS_LABELS: Record<string, string> = {
   planned: 'Planned', in_progress: 'In progress', waiting: 'Waiting',
   needs_you: 'Needs you', done: 'Done', cancelled: 'Cancelled',
 };
+const STATUS_TEXT: Record<string, string> = {
+  planned: '待开始', in_progress: '处理中', waiting: '等待中',
+  needs_you: '待你确认', done: '已完成', cancelled: '已取消',
+};
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -112,20 +116,29 @@ function publicLine(text: unknown, max: number): text is string {
 }
 
 export function itemLabel(snapshot: ItemSnapshot): string {
-  // The explicit bind authorizes a bounded title/status, not the Item description or history.
+  const title = publicLine(snapshot.title, 120) ? snapshot.title : '（标题已省略）';
+  return `事项 ${snapshot.number} · ${title}`;
+}
+
+export function itemStatus(snapshot: ItemSnapshot): string {
+  return STATUS_TEXT[snapshot.status]!;
+}
+
+/** Keep the persisted digest compatible; this identity is never displayed. */
+export function itemStateLabel(snapshot: ItemSnapshot): string {
   const title = publicLine(snapshot.title, 120) ? snapshot.title : '(title omitted)';
   return `Item #${snapshot.number} · ${title} · ${STATUS_LABELS[snapshot.status]}`;
 }
 
 export function itemUpdates(
   snapshot: ItemSnapshot, binding: CoordinatorItemBinding, initial: boolean,
-): { cursor: string; milestones: string[] } {
+): { cursor: string; milestones: Array<{ eventId: string; text: string }> } {
   verifyItemOwner(snapshot, binding);
   if (initial && !snapshot.events.some((e) => e.id === binding.afterEventId)) {
     throw new BridgeError(ErrorCodes.read_failed, 'the selected Item baseline cursor is not present in its public history');
   }
   let cursor = binding.afterEventId;
-  const milestones: string[] = [];
+  const milestones: Array<{ eventId: string; text: string }> = [];
   const events = [...snapshot.events].sort((a, b) => {
     const x = BigInt(a.id.slice(1)), y = BigInt(b.id.slice(1));
     return x < y ? -1 : x > y ? 1 : 0;
@@ -140,7 +153,7 @@ export function itemUpdates(
     if (!p || p.runId !== binding.runId || p.questionId !== binding.questionId || p.turnId !== binding.turnId
       || p.requestTag !== binding.requestTag || p.generation !== binding.generation || p.itemUid !== binding.itemUid
       || p.botId !== binding.botId || !publicLine(p.text, 240)) continue;
-    milestones.push(`${itemLabel(snapshot)}\n${e.id}: ${p.text}\n`);
+    milestones.push({ eventId: e.id, text: `${p.text}\n` });
   }
   return { cursor, milestones };
 }

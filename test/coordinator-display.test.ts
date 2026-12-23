@@ -4,8 +4,8 @@ import { publicCoordinatorSummary, validCoordinatorDisplay } from '../src/coordi
 import { turnCotEvent } from '../src/protocol/validate.js';
 
 test('Item status text is a public display summary, not a fabricated tool entry', () => {
-  const text = publicCoordinatorSummary('Item #1 · Deliverable · In progress\ne21: Completed a check\n');
-  assert.equal(text, 'Item #1 · Deliverable · In progress\ne21: Completed a check');
+  const text = publicCoordinatorSummary('事项 1 · Deliverable\n处理中\n');
+  assert.equal(text, '事项 1 · Deliverable\n处理中');
   const entries = [{ kind: 'thinking' as const, id: `item-${'a'.repeat(32)}`, text: text! }];
   assert.equal(validCoordinatorDisplay(entries), true);
   assert.deepEqual(turnCotEvent('one', entries, 0), {
