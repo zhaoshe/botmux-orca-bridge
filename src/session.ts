@@ -1168,16 +1168,49 @@ export class SessionController {
       });
     }
     const tracker = new BotChatProgressTracker(baseline !== undefined ? { baseline } : {});
-    return startBotChatProgressPolling({
+    let poller: { stop(): void } | undefined;
+    const finalAlreadyInRun = async (): Promise<boolean> => {
+      const runId = state.runId;
+      const chatId = state.chatId;
+      const turn = state.lastTurn;
+      if (!runId || !chatId || !turn || turn.turnId !== turnId || !turn.messageId) return false;
+      const expected: BotChatExpectedTurn = {
+        runId,
+        chatId,
+        turnId,
+        generation: state.generation,
+        questionId: turn.messageId,
+        subject: botChatTurnSubject(turnId),
+        ...(turn.protocolVersion === 1 && turn.requestTag ? { requestTag: turn.requestTag } : {}),
+      };
+      try {
+        const inbox = await this.deps.adapter.orchestrationInbox(runId);
+        return findBotChatFinalInMail(inbox, expected) !== undefined;
+      } catch (error) {
+        this.deps.logger.warn('bot-chat progress final check failed; continuing progress', {
+          message: error instanceof Error ? error.message : String(error),
+        });
+        return false;
+      }
+    };
+    poller = startBotChatProgressPolling({
       pollMs,
       tracker,
       read: async () => filter((await this.deps.adapter.agentRead(chatId, TRANSCRIPT_AGENT_LIMIT)).entries),
-      emit: (content) => {
+      emit: async (content) => {
         if (this.activeTurn?.turnId !== turnId) return;
+        // The chat records the bot's answer as an assistant message too. Once
+        // the final is already in the Run inbox, stop polling instead of
+        // streaming that answer a second time as a progress event.
+        if (await finalAlreadyInRun()) {
+          poller?.stop();
+          return;
+        }
         this.deps.emit(progressEvent(turnId, formatProgressEventContent(content)));
       },
       logger: this.deps.logger,
     });
+    return poller;
   }
 
   private async submitBotChatTurn(state: SessionState, turnId: string, content: string, trustedCaller?: TrustedCaller): Promise<string> {

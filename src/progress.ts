@@ -128,7 +128,7 @@ export interface BotChatProgressPollerOptions {
   pollMs: number;
   tracker: BotChatProgressTracker;
   read: () => Promise<readonly ReadEntry[]>;
-  emit: (content: string) => void;
+  emit: (content: string) => void | Promise<void>;
   logger: Logger;
 }
 
@@ -160,7 +160,7 @@ export function startBotChatProgressPolling(options: BotChatProgressPollerOption
       const lines = options.tracker.diff(entries);
       if (lines.length > 0) {
         try {
-          options.emit(formatProgressEventContent(lines.join('\n')));
+          await options.emit(formatProgressEventContent(lines.join('\n')));
         } catch (error) {
           options.logger.warn('bot-chat progress emit failed; stopping progress polling', {
             message: error instanceof Error ? error.message : String(error),

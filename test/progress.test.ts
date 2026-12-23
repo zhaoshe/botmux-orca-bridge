@@ -130,7 +130,9 @@ test('progress poller streams growing entries and stops cleanly', async () => {
       reads += 1;
       return snapshot ?? [];
     },
-    emit: (content) => emitted.push(content),
+    emit: (content) => {
+      emitted.push(content);
+    },
     logger: fakeLogger(warnings),
   });
   await sleep(80);
@@ -154,7 +156,9 @@ test('progress poller logs read failures and keeps polling', async () => {
       if (reads === 1) throw new Error('simulated read failure');
       return [{ kind: 'tool', name: 'search', state: 'completed' }];
     },
-    emit: (content) => emitted.push(content),
+    emit: (content) => {
+      emitted.push(content);
+    },
     logger: fakeLogger(warnings),
   });
   await sleep(80);
