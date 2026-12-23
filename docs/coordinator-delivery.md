@@ -61,9 +61,55 @@ a coarse activity in a milestone, but it is not a tool-call count. `cancel`
 refuses an active local turn; otherwise it closes only that provider session.
 It never closes the shared chat or clears another session's reservation.
 
-For an upgrade from the original shared coordinator release (`52fc367`),
+## Item Progress
+
+For a real deliverable, the Bot binds the original question to the selected
+**Item UID**, owner Bot UUID and an event cursor it actually read. The binding
+is a `status` message with schema
+`botmux-orca-bridge.coordinator-item.v1`, addressed to the source Run and
+threaded to its original question. The bridge also verifies chat, turn,
+generation, nonce and Bot name. It then uses public `orca bot item show <UID>`
+to check the actual Item owner and the observed baseline event. A numeric
+Item number, chat equality or title similarity is never a binding.
+
+The Item can have another responsible chat. The provider neither reparents
+it nor creates/comments/closes Items. Each request persists its own binding,
+event watermark and display receipts. While the question is pending, public
+`item show <UID> --after <eventId>` reads new events (at most 256 per
+snapshot) and rechecks the owner. It displays a bounded title/status once,
+then real status changes and explicitly marked public milestones, using
+remote-runner `progress` events. The botmux accepted-turn progress callback
+feeds these to the live Feishu card as `botmux_remote_progress` plain text;
+this is not a native tool/TODO count. The provider does not misuse
+`turn_activity`, `turn_cot` or `turn_todos` for Item comments.
+
+Only a short native `commented` event with a verified owning Bot actor and a
+`BOTMUX_ITEM_MILESTONE_V1` JSON envelope can be a milestone. The envelope
+must match this question's Run, question ID, turn, nonce, generation and
+Item UID. Only its one-line `text` field (up to 240 characters) is published.
+All other comments, analysis, attachments and raw execution records are
+omitted. Each event ID is processed once; old comments never become progress
+on a follow-up. No new event means no invented milestone. Display is capped
+at 32 updates per request, shared with its explicit Run-progress channel.
+
+Unknown `--after` cursors may return an empty list; the CLI exposes no gap
+proof in that result. A missing initial baseline, permission refusal,
+conflicting binding or unverifiable owner produces a generic limitation
+without exposing the Item's content. History gaps cannot be reconstructed.
+The watcher stops at timeout/detach/final; reattach continues at its saved
+watermark. Item status and Needs you never substitute for the original
+question's native formal final or human acceptance. A final is rechecked
+after Item I/O before any buffered updates are published.
+
+Rules ask the responsible executor/Bot to record real public milestones.
+Prompt instructions, polling, fake-Orca tests and the card callback contract
+do not prove real Bot compliance or Feishu delivery. Owner verification must
+check actual Item events and both topic cards.
+
+For an upgrade from a shipped shared coordinator release (`52fc367` or `d88ef81`),
 drain sends and waits before switching binaries. Keep the same selector,
 working root and state directory. The provider accepts that release's known
 rules digest on an otherwise unchanged binding and writes the new digest
 after verifying the binding. Do not run old and new providers against the
-same shared chat during the switch.
+same shared chat during the switch. Changed rules cannot safely replay a
+saved send whose acceptance is still unknown; settle it before upgrading.

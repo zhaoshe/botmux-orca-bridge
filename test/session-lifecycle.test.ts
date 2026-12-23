@@ -144,11 +144,12 @@ class Harness {
       thread_id?: string | null;
     }>;
     pendingBotReplies: Array<unknown>;
+    items: Array<{ uid: string; events: Array<{ id: string }> }>;
   } {
     try {
       return JSON.parse(readFileSync(this.worldPath, 'utf8'));
     } catch {
-      return { worktrees: [], agents: [], terminals: [], calls: [], runs: [], botChats: [], orchestrationMessages: [], pendingBotReplies: [] };
+      return { worktrees: [], agents: [], terminals: [], calls: [], runs: [], botChats: [], orchestrationMessages: [], pendingBotReplies: [], items: [] };
     }
   }
 
@@ -161,6 +162,150 @@ class Harness {
 const hello = (requestId: string) => ({ type: 'hello', requestId, sessionId: 's1', requiredCapabilities: ['start', 'resume', 'turn', 'cancel', 'detach', 'reattach', 'status'] });
 const start = (requestId: string, cwd: string) => ({ type: 'start', requestId, sessionId: 's1', cwd });
 const turn = (requestId: string, turnId: string, content: string) => ({ type: 'turn', requestId, turnId, content });
+
+const itemUid = '33333333-3333-4333-8333-333333333333';
+const unrelatedItemUid = '66666666-6666-4666-8666-666666666666';
+
+test('two source topics follow the same real Item and an unrelated source follows a different Item', async () => {
+  const h1 = new Harness({ target: 'bot-chat', coordinator: true, env: {
+    FAKE_ORCA_COORDINATOR_ITEM: itemUid, FAKE_ORCA_TURN_REPLY_DELAY_MS: '1800',
+    FAKE_ORCA_ITEM_MILESTONES: JSON.stringify(['ONE_PUBLIC_CHECK']),
+    FAKE_ORCA_ITEM_STATUS: 'needs_you', FAKE_ORCA_ITEM_LATE: '1',
+  } });
+  const h2 = new Harness({ target: 'bot-chat', coordinator: true, dir: h1.dir, env: {
+    FAKE_ORCA_COORDINATOR_ITEM: itemUid, FAKE_ORCA_TURN_REPLY_DELAY_MS: '1800',
+    FAKE_ORCA_ITEM_MILESTONES: JSON.stringify(['TWO_PUBLIC_CONTINUATION']),
+    FAKE_ORCA_ITEM_REPLAY: '1', FAKE_ORCA_ITEM_LATE: '1',
+  } });
+  const h3 = new Harness({ target: 'bot-chat', coordinator: true, dir: h1.dir, env: {
+    FAKE_ORCA_COORDINATOR_ITEM: unrelatedItemUid, FAKE_ORCA_TURN_REPLY_DELAY_MS: '1500',
+    FAKE_ORCA_ITEM_MILESTONES: JSON.stringify(['UNRELATED_CHECK']),
+  } });
+  try {
+    for (const [h, id] of [[h1, 's1'], [h2, 's2'], [h3, 's3']] as const) {
+      h.send({ ...start(id, h.repoDir), sessionId: id });
+      await h.next((e) => e.type === 'ready');
+    }
+    h1.send(turn('one', 'one-turn', 'first deliverable'));
+    await h1.next((e) => e.type === 'progress' && e.content.includes('Following recorded milestones'));
+    h2.send(turn('two', 'two-turn', 'continue that deliverable'));
+    await h1.next((e) => e.type === 'final');
+    await h2.next((e) => e.type === 'final');
+    h3.send(turn('other', 'other-turn', 'an unrelated deliverable'));
+    await h3.next((e) => e.type === 'final');
+    const texts = [h1, h2, h3].map((h) => h.events.filter((e) => e.type === 'progress').map((e) => e.content).join(''));
+    assert.match(texts[0]!, /Item #1.*In progress/);
+    assert.match(texts[0]!, /ONE_PUBLIC_CHECK/);
+    assert.match(texts[0]!, /Needs you/);
+    assert.doesNotMatch(texts[0]!, /TWO_PUBLIC_CONTINUATION|UNRELATED_CHECK|PRIVATE_|LATE_ITEM/);
+    assert.match(texts[1]!, /Item #1.*Needs you/);
+    assert.match(texts[1]!, /TWO_PUBLIC_CONTINUATION/);
+    assert.doesNotMatch(texts[1]!, /ONE_PUBLIC_CHECK|UNRELATED_CHECK|PRIVATE_|LATE_ITEM/);
+    assert.match(texts[2]!, /Item #2/);
+    assert.match(texts[2]!, /UNRELATED_CHECK/);
+    assert.doesNotMatch(texts[2]!, /ONE_PUBLIC_CHECK|TWO_PUBLIC_CONTINUATION|PRIVATE_|LATE_ITEM/);
+    assert.equal(h1.world().items.length, 2);
+    const calls = h1.world().calls.filter((c) => c.args.slice(0, 3).join(' ') === 'bot item show');
+    assert.ok(calls.some((c) => c.args.includes('--after')));
+    assert.equal(h1.world().calls.some((c) => c.args[2] === 'add' || c.args[2] === 'comment' || c.args[0] === 'agent'), false);
+    for (const h of [h1, h2, h3]) {
+      assert.equal(h.events.filter((e) => e.type === 'final').length, 1);
+      assert.equal(h.events.some((e) => e.type === 'turn_activity' || e.type === 'turn_cot' || e.type === 'failure'), false);
+    }
+  } finally { await Promise.all([h1.close(), h2.close(), h3.close()]); }
+});
+
+for (const [name, env, expectedReads] of [
+  ['wrong source Bot', { FAKE_ORCA_ITEM_BIND_OVERRIDE: JSON.stringify({ botName: 'other' }) }, false],
+  ['wrong Item owner', { FAKE_ORCA_ITEM_BIND_OVERRIDE: JSON.stringify({ botId: unrelatedItemUid }) }, true],
+  ['permission refused', { FAKE_ORCA_ITEM_DENY: '1' }, true],
+  ['missing baseline cursor', { FAKE_ORCA_ITEM_BAD_CURSOR: '1' }, true],
+  ['sliding baseline lost', { FAKE_ORCA_ITEM_SLIDING: '1', FAKE_ORCA_ITEM_BAD_CURSOR: '1' }, true],
+] as const) {
+  test(`invalid Item progress ${name} never exposes content or prevents a native final`, async () => {
+    const h = new Harness({ target: 'bot-chat', coordinator: true, env: {
+      FAKE_ORCA_COORDINATOR_ITEM: itemUid, FAKE_ORCA_ITEM_TITLE: 'PRIVATE_ITEM_TITLE',
+      FAKE_ORCA_TURN_REPLY_DELAY_MS: '900', ...env,
+    } });
+    try {
+      h.send(start('s1', h.repoDir)); await h.next((e) => e.type === 'ready');
+      h.send(turn('t', 'item-turn', 'work'));
+      await h.next((e) => e.type === 'final');
+      const text = h.events.filter((e) => e.type === 'progress').map((e) => e.content).join('');
+      assert.doesNotMatch(text, /PRIVATE_ITEM_TITLE|PRIVATE_OLD_ANALYSIS/);
+      assert.equal(h.world().calls.some((c) => c.args.slice(0, 3).join(' ') === 'bot item show'), expectedReads);
+      assert.equal(h.events.filter((e) => e.type === 'final').length, 1);
+    } finally { await h.close(); }
+  });
+}
+
+test('a bound Item with no new events produces only its real initial state, not invented milestones', async () => {
+  const h = new Harness({ target: 'bot-chat', coordinator: true, env: {
+    FAKE_ORCA_COORDINATOR_ITEM: itemUid, FAKE_ORCA_TURN_REPLY_DELAY_MS: '900',
+  } });
+  try {
+    h.send(start('s1', h.repoDir)); await h.next((e) => e.type === 'ready');
+    h.send(turn('t', 'quiet-turn', 'work'));
+    await h.next((e) => e.type === 'final');
+    const progress = h.events.filter((e) => e.type === 'progress');
+    assert.equal(progress.length, 1);
+    assert.match(progress[0]!.content, /Following recorded milestones/);
+    assert.doesNotMatch(progress[0]!.content, /e[0-9]+:|PRIVATE_OLD_ANALYSIS|[0-9]+%/);
+  } finally { await h.close(); }
+});
+
+test('bound Item watermark and event dedupe survive timeout and provider resume', async () => {
+  const h1 = new Harness({ target: 'bot-chat', coordinator: true, env: {
+    FAKE_ORCA_COORDINATOR_ITEM: itemUid, FAKE_ORCA_TURN_REPLY_DELAY_MS: '5000',
+    ORCA_BRIDGE_MAX_TURN_WAIT_S: '2', FAKE_ORCA_ITEM_REPLAY: '1',
+    FAKE_ORCA_ITEM_MILESTONES: JSON.stringify(['BEFORE_ITEM_TIMEOUT', 'AFTER_ITEM_TIMEOUT', 'AFTER_ITEM_REATTACH']),
+  } });
+  let saved: Extract<Event, { type: 'ready' }>['state'];
+  try {
+    h1.send(start('s1', h1.repoDir));
+    const ready = await h1.next((e) => e.type === 'ready');
+    assert.equal(ready.type, 'ready'); saved = ready.state;
+    h1.send(turn('t', 'item-recovery', 'work'));
+    await h1.next((e) => e.type === 'progress' && e.content.includes('BEFORE_ITEM_TIMEOUT'));
+    await h1.next((e) => e.type === 'failure' && e.code === 'turn_timeout');
+  } finally { await h1.close(); }
+  const h2 = new Harness({ target: 'bot-chat', coordinator: true, dir: h1.dir, env: { FAKE_ORCA_ITEM_REPLAY: '1' } });
+  try {
+    h2.send({ type: 'resume', requestId: 'r', sessionId: 's1', cwd: h2.repoDir, state: saved });
+    await h2.next((e) => e.type === 'final');
+    const text = h2.events.filter((e) => e.type === 'progress').map((e) => e.content).join('');
+    assert.match(text, /AFTER_ITEM_TIMEOUT/);
+    assert.match(text, /AFTER_ITEM_REATTACH/);
+    assert.doesNotMatch(text, /BEFORE_ITEM_TIMEOUT|PRIVATE_|Following recorded/);
+    assert.equal(h2.world().orchestrationMessages.filter((m) => m.type === 'question').length, 1);
+  } finally { await h2.close(); }
+});
+
+test('detach stops the Item watcher and session-only cancel never changes the shared Item or chat', async () => {
+  const h = new Harness({ target: 'bot-chat', coordinator: true, env: {
+    FAKE_ORCA_COORDINATOR_ITEM: itemUid, FAKE_ORCA_TURN_REPLY_DELAY_MS: '4200',
+    ORCA_BRIDGE_DRAIN_TIMEOUT_S: '1', FAKE_ORCA_ITEM_MILESTONES: JSON.stringify(['DETACHED_ITEM_UPDATE']),
+  } });
+  try {
+    h.send(start('s1', h.repoDir)); await h.next((e) => e.type === 'ready');
+    h.send(turn('t', 'item-detach', 'work'));
+    await h.next((e) => e.type === 'progress');
+    h.send({ type: 'cancel', requestId: 'busy-cancel' });
+    await h.next((e) => e.type === 'failure' && e.requestId === 'busy-cancel' && e.code === 'cancel_unsupported');
+    h.send({ type: 'detach', requestId: 'detach' });
+    await h.next((e) => e.type === 'status' && e.requestId === 'detach');
+    const reads = () => h.world().calls.filter((c) => c.args.slice(0, 3).join(' ') === 'bot item show').length;
+    const before = reads(), events = h.events.length;
+    h.send({ type: 'status', requestId: 'settled' });
+    await h.next((e) => e.type === 'status' && e.requestId === 'settled');
+    assert.equal(reads(), before);
+    assert.equal(h.events.slice(events).some((e) => e.type === 'progress' || e.type === 'final'), false);
+    h.send({ type: 'cancel', requestId: 'idle-cancel' });
+    await h.next((e) => e.type === 'status' && e.requestId === 'idle-cancel' && e.status === 'closed');
+    assert.equal(h.world().botChats[0]?.closed, false);
+    assert.equal(h.world().calls.some((c) => ['comment', 'set', 'done', 'cancel'].includes(c.args[2] ?? '')), false);
+  } finally { await h.close(); }
+});
 test('delivery mode uses an existing coordinator, sends rules each turn and shows only source records', async () => {
   const h = new Harness({ target: 'bot-chat', coordinator: true, env: { FAKE_ORCA_BOT_REPLY_TEXT: 'OWNER_RESULT' } });
   try {
@@ -195,6 +340,62 @@ test('delivery mode uses an existing coordinator, sends rules each turn and show
       readdirSync(join(h.dir, 'state')).find((f) => f.endsWith('.json'))!), 'utf8'));
     assert.match(persisted.coordinator.rulesHash, /^[a-f0-9]{64}$/);
     assert.equal(persisted.coordinatorRequests.length, 2);
+  } finally { await h.close(); }
+});
+
+test('Item reattach re-waits the original question and resumes watching its saved cursor', async () => {
+  const h = new Harness({ target: 'bot-chat', coordinator: true, env: {
+    FAKE_ORCA_COORDINATOR_ITEM: itemUid, FAKE_ORCA_TURN_REPLY_DELAY_MS: '4200',
+    ORCA_BRIDGE_DRAIN_TIMEOUT_S: '1', FAKE_ORCA_ITEM_MILESTONES: JSON.stringify(['AFTER_LOCAL_REATTACH']),
+  } });
+  try {
+    h.send(start('s1', h.repoDir)); await h.next((e) => e.type === 'ready');
+    h.send(turn('t', 'reattach-item', 'work'));
+    await h.next((e) => e.type === 'progress');
+    h.send({ type: 'detach', requestId: 'detach' });
+    await h.next((e) => e.type === 'status' && e.requestId === 'detach');
+    h.send({ type: 'reattach', requestId: 'reattach' });
+    await h.next((e) => e.type === 'status' && e.requestId === 'reattach');
+    h.send(turn('retry', 'reattach-item', 'work'));
+    await h.next((e) => e.type === 'final');
+    const progress = h.events.filter((e) => e.type === 'progress').map((e) => e.content);
+    assert.equal(progress.filter((s) => s.includes('Following recorded milestones')).length, 1);
+    assert.equal(progress.filter((s) => s.includes('AFTER_LOCAL_REATTACH')).length, 1);
+    assert.equal(h.world().orchestrationMessages.filter((m) => m.type === 'question').length, 1);
+  } finally { await h.close(); }
+});
+
+test('Item permissions are rechecked after binding and later native final still wins', async () => {
+  const h = new Harness({ target: 'bot-chat', coordinator: true, env: {
+    FAKE_ORCA_COORDINATOR_ITEM: itemUid, FAKE_ORCA_TURN_REPLY_DELAY_MS: '1100',
+    FAKE_ORCA_ITEM_DENY_AFTER: '1', FAKE_ORCA_ITEM_MILESTONES: JSON.stringify(['NO_LONGER_AUTHORIZED']),
+  } });
+  try {
+    h.send(start('s1', h.repoDir)); await h.next((e) => e.type === 'ready');
+    h.send(turn('t', 'denied-item', 'work'));
+    await h.next((e) => e.type === 'final');
+    const text = h.events.filter((e) => e.type === 'progress').map((e) => e.content).join('');
+    assert.match(text, /Item #1/);
+    assert.match(text, /Item progress unavailable/);
+    assert.doesNotMatch(text, /NO_LONGER_AUTHORIZED/);
+  } finally { await h.close(); }
+});
+
+test('Item updates already behind a native final are fenced even on lost-send replay', async () => {
+  const h = new Harness({ target: 'bot-chat', coordinator: true, env: {
+    FAKE_ORCA_COORDINATOR_ITEM: itemUid, FAKE_ORCA_ITEM_LATE: '1',
+    FAKE_ORCA_LOST_REPLY: 'orchestration-send-existing', FAKE_ORCA_LOST_REPLY_ONCE: '1',
+  } });
+  try {
+    h.send(start('s1', h.repoDir)); await h.next((e) => e.type === 'ready');
+    h.send(turn('t', 'late-item', 'work'));
+    await h.next((e) => e.type === 'failure' && e.code === 'send_failed');
+    h.send(turn('retry', 'late-item', 'work'));
+    await h.next((e) => e.type === 'final');
+    assert.equal(h.events.filter((e) => e.type === 'final').length, 1);
+    assert.equal(h.events.some((e) => e.type === 'progress'), false);
+    assert.equal(h.world().orchestrationMessages.filter((m) => m.type === 'question').length, 1);
+    assert.equal(h.world().calls.some((c) => c.args.slice(0, 3).join(' ') === 'bot item show'), false);
   } finally { await h.close(); }
 });
 

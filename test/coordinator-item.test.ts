@@ -1,0 +1,93 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import {
+  COORDINATOR_ITEM_SCHEMA, ITEM_BIND_SUBJECT, ITEM_MILESTONE_PREFIX, bindingMatches,
+  itemBindingFromMail, itemLabel, itemUpdates, parseItemSnapshot, validItemBinding, verifyItemOwner,
+  type CoordinatorItemBinding, type ItemEvent, type ItemSnapshot,
+} from '../src/coordinator-item.js';
+import type { OrchestrationMail } from '../src/orca/adapter.js';
+
+const itemUid = '33333333-3333-4333-8333-333333333333';
+const botId = '44444444-4444-4444-8444-444444444444';
+const expected = { runId: 'run_one', chatId: 'shared', turnId: 'one', requestTag: 'nonce-one', generation: 1 };
+const binding: CoordinatorItemBinding = { ...expected, questionId: 'msg_one', botName: 'test-bot', botId,
+  itemUid, bindingMessageId: 'bind_one', afterEventId: 'e20' };
+const mail: OrchestrationMail = {
+  id: 'bind_one', type: 'status', subject: ITEM_BIND_SUBJECT, from: 'orca_session_id:shared',
+  to: 'run:run_one', threadId: 'msg_one', raw: { run_id: 'run_one' },
+  payload: { schema: COORDINATOR_ITEM_SCHEMA, kind: 'bind', ...binding },
+};
+const snapshot: ItemSnapshot = { uid: itemUid, botId, botName: 'test-bot', title: 'Deliverable', number: 1,
+  status: 'in_progress', events: [{ id: 'e20', kind: 'made' }] };
+const milestone = (id: string, fields: Record<string, unknown> = {}): ItemEvent => ({
+  id, kind: 'commented', actor: { kind: 'bot', botId },
+  data: { text: ITEM_MILESTONE_PREFIX + JSON.stringify({ ...binding, text: 'Completed one check', ...fields }) },
+});
+
+test('Item binding requires exact source channel, stable UID, Bot, generation and nonce', () => {
+  assert.deepEqual(itemBindingFromMail([mail], expected, 'msg_one', 'test-bot'), binding);
+  const wrong: OrchestrationMail[] = [
+    { ...mail, raw: { run_id: 'run_two' } }, { ...mail, raw: {} }, { ...mail, to: 'run:run_two' },
+    { ...mail, from: 'orca_session_id:other' }, { ...mail, type: 'question' },
+    { ...mail, threadId: 'msg_two' }, { ...mail, threadId: '' },
+    ...[
+      { turnId: 'two' }, { requestTag: 'nonce-two' }, { generation: 2 }, { runId: 'run_two' },
+      { botName: 'other-bot' }, { itemUid: '1' }, { botId: 'other' }, { questionId: 'msg_two' },
+      { afterEventId: '' }, { afterEventId: 'e0' }, { botAnswer: {} },
+    ].map((patch) => ({ ...mail, payload: { ...mail.payload, ...patch } })),
+  ];
+  assert.equal(itemBindingFromMail(wrong, expected, 'msg_one', 'test-bot'), undefined);
+  assert.throws(() => itemBindingFromMail([mail, { ...mail, id: 'bind_two', payload: {
+    ...mail.payload, itemUid: '55555555-5555-4555-8555-555555555555',
+  } }], expected, 'msg_one', 'test-bot'));
+  assert.equal(bindingMatches(binding, expected, 'msg_one', 'test-bot'), true);
+  assert.equal(bindingMatches(binding, { ...expected, requestTag: 'changed' }, 'msg_one', 'test-bot'), false);
+});
+
+test('public Item owner and UID are verified without requiring the same responsible chat', () => {
+  const raw = { item: { uid: itemUid, number: 1, title: 'Deliverable', status: 'in_progress',
+    owner: { name: 'test-bot', botId }, chat: { id: 'another-responsible-chat' } }, events: snapshot.events };
+  assert.deepEqual(parseItemSnapshot(raw), snapshot);
+  verifyItemOwner(snapshot, binding);
+  for (const wrong of [{ ...snapshot, uid: 'other' }, { ...snapshot, botId: 'other' }, { ...snapshot, botName: 'other' }]) {
+    assert.throws(() => verifyItemOwner(wrong, binding));
+  }
+  for (const patch of [
+    { events: undefined }, { events: [{ kind: 'made' }] }, { events: [{ id: 'bad', kind: 'made' }] },
+    { events: [...snapshot.events, ...snapshot.events] }, { item: { ...raw.item, uid: '1' } },
+    { item: { ...raw.item, owner: null } }, { item: { ...raw.item, status: 'unknown' } },
+  ]) assert.throws(() => parseItemSnapshot({ ...raw, ...patch }));
+});
+
+test('Item events emit only explicit source-authorized public milestones and dedupe by cursor, not text', () => {
+  const privateComment = { id: 'e21', kind: 'commented', data: { text: 'PRIVATE_ANALYSIS '.repeat(500) } };
+  const wrong: ItemEvent[] = [
+    milestone('e22', { questionId: 'other' }), milestone('e23', { requestTag: 'other' }),
+    milestone('e24', { runId: 'other' }), milestone('e25', { turnId: 'other' }),
+    milestone('e26', { generation: 2 }), milestone('e27', { itemUid: 'other' }), milestone('e28', { botId: 'other' }),
+    milestone('e29', { text: 'x'.repeat(241) }), milestone('e30', { text: 'raw\ncommand' }),
+    { ...milestone('e31'), actor: { kind: 'user', botId } },
+    { ...milestone('e32'), actor: { kind: 'bot', botId: 'other' } },
+  ];
+  const events = [...snapshot.events, privateComment, ...wrong, milestone('e33'), milestone('e34')];
+  const first = itemUpdates({ ...snapshot, events }, binding, true);
+  assert.equal(first.cursor, 'e34');
+  assert.deepEqual(first.milestones, [
+    'Item #1 · Deliverable · In progress\ne33: Completed one check\n',
+    'Item #1 · Deliverable · In progress\ne34: Completed one check\n',
+  ]);
+  assert.deepEqual(itemUpdates({ ...snapshot, events }, { ...binding, afterEventId: first.cursor }, false),
+    { cursor: 'e34', milestones: [] });
+  assert.deepEqual(itemUpdates({ ...snapshot, events: [milestone('e35')] }, { ...binding, afterEventId: 'e34' }, false),
+    { cursor: 'e35', milestones: ['Item #1 · Deliverable · In progress\ne35: Completed one check\n'] });
+});
+
+test('missing initial cursor fails closed; empty/sliding incremental history never replays older records', () => {
+  assert.throws(() => itemUpdates({ ...snapshot, events: [] }, binding, true));
+  assert.throws(() => itemUpdates({ ...snapshot, events: [milestone('e21')] }, binding, true));
+  assert.deepEqual(itemUpdates({ ...snapshot, events: [] }, binding, false), { cursor: 'e20', milestones: [] });
+  assert.deepEqual(itemUpdates({ ...snapshot, events: [milestone('e19')] }, binding, false), { cursor: 'e20', milestones: [] });
+  assert.equal(validItemBinding({ ...binding, afterEventId: '' }), false);
+  assert.equal(validItemBinding({ ...binding, reportedState: 'raw private content' }), false);
+  assert.equal(itemLabel({ ...snapshot, title: 'private\ntrace', status: 'needs_you' }), 'Item #1 · (title omitted) · Needs you');
+});

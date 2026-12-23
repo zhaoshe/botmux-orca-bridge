@@ -1,4 +1,5 @@
 import { BridgeError, ErrorCodes } from '../errors.js';
+import { parseItemSnapshot, type ItemSnapshot } from '../coordinator-item.js';
 import type { OrcaCli, OrcaJsonResult } from './cli.js';
 
 export interface RepoRow {
@@ -295,6 +296,11 @@ export class OrcaAdapter {
   constructor(private readonly cli: OrcaCli, private readonly options: AdapterOptions) {}
 
   // ------------------------------------------------------- bot-chat / Run
+
+  async botItemShow(uid: string, after: string | undefined, options: { signal: AbortSignal; timeoutMs: number }): Promise<ItemSnapshot> {
+    const result = await this.cli.run(['bot', 'item', 'show', uid, ...(after ? ['--after', after] : [])], options);
+    return parseItemSnapshot(expectOkValue(result, ErrorCodes.read_failed, 'bot item show'));
+  }
 
   async runCreate(objective: string, retryRequest?: string): Promise<RunCreateResult> {
     const args = [

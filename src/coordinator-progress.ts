@@ -6,7 +6,7 @@ export const COORDINATOR_PROGRESS_LIMIT = 32;
 const PROGRESS_SUBJECT = 'botmux coordinator progress';
 const MAX_BYTES = 2048;
 
-function shellQuote(value: string): string {
+export function shellQuote(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
@@ -43,4 +43,16 @@ export function coordinatorProgress(
     // No terminal controls or oversized/raw dumps. Only the explicit public body is emitted.
     return body && Buffer.byteLength(body) <= MAX_BYTES && !/[\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(body) ? [body] : [];
   });
+}
+
+/** Full Run mail is required: compact check results omit destination and Run. */
+export function matchesCoordinatorChannel(
+  mail: OrchestrationMail, expected: BotChatTurnProtocol, questionId: string, subject: string, schema: string,
+): boolean {
+  const p = mail.payload;
+  return mail.id !== questionId && mail.type === 'status' && mail.subject === subject
+    && mail.from === `orca_session_id:${normalizeChatId(expected.chatId)}`
+    && mail.to === `run:${expected.runId}` && mail.raw.run_id === expected.runId && mail.threadId === questionId
+    && p?.schema === schema && p.chatId === expected.chatId && p.turnId === expected.turnId
+    && p.generation === expected.generation && p.requestTag === expected.requestTag && p.botAnswer === undefined;
 }

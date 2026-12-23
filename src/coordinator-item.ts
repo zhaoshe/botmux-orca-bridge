@@ -1,0 +1,169 @@
+import { CHAT_UUID } from './config.js';
+import type { BotChatTurnProtocol } from './bot-chat-protocol.js';
+import { orderBotChatMessages } from './bot-chat-protocol.js';
+import { matchesCoordinatorChannel, shellQuote } from './coordinator-progress.js';
+import { BridgeError, ErrorCodes } from './errors.js';
+import type { OrchestrationMail } from './orca/adapter.js';
+
+export const COORDINATOR_ITEM_SCHEMA = 'botmux-orca-bridge.coordinator-item.v1';
+export const ITEM_MILESTONE_PREFIX = 'BOTMUX_ITEM_MILESTONE_V1 ';
+export const ITEM_BIND_SUBJECT = 'botmux coordinator item';
+const EVENT_ID = /^e[1-9][0-9]{0,19}$/;
+const STATUS_LABELS: Record<string, string> = {
+  planned: 'Planned', in_progress: 'In progress', waiting: 'Waiting',
+  needs_you: 'Needs you', done: 'Done', cancelled: 'Cancelled',
+};
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+export interface CoordinatorItemBinding extends BotChatTurnProtocol {
+  questionId: string;
+  botName: string;
+  botId: string;
+  itemUid: string;
+  bindingMessageId: string;
+  afterEventId: string;
+  reportedState?: string;
+}
+
+export interface ItemEvent {
+  id: string;
+  kind: string;
+  actor?: { kind?: unknown; botId?: unknown };
+  data?: { text?: unknown };
+}
+
+export interface ItemSnapshot {
+  uid: string;
+  number: number;
+  botName: string;
+  botId: string;
+  title: string;
+  status: string;
+  events: ItemEvent[];
+}
+
+export function validItemBinding(value: unknown): value is CoordinatorItemBinding {
+  if (!isRecord(value)) return false;
+  const b = value;
+  return ['runId', 'chatId', 'turnId', 'requestTag', 'questionId', 'botName', 'bindingMessageId'].every((k) =>
+    typeof b[k] === 'string' && b[k].length > 0 && b[k].length <= 256)
+    && typeof b.generation === 'number' && Number.isSafeInteger(b.generation) && b.generation >= 1
+    && typeof b.itemUid === 'string' && CHAT_UUID.test(b.itemUid) && typeof b.botId === 'string' && CHAT_UUID.test(b.botId)
+    && typeof b.afterEventId === 'string' && EVENT_ID.test(b.afterEventId)
+    && (b.reportedState === undefined || (typeof b.reportedState === 'string' && /^[a-f0-9]{32}$/.test(b.reportedState)));
+}
+
+export function itemBindingFromMail(
+  inbox: readonly OrchestrationMail[], expected: BotChatTurnProtocol, questionId: string, botName: string,
+): CoordinatorItemBinding | undefined {
+  const bindings = orderBotChatMessages(inbox).flatMap((mail) => {
+    const p = mail.payload;
+    if (!matchesCoordinatorChannel(mail, expected, questionId, ITEM_BIND_SUBJECT, COORDINATOR_ITEM_SCHEMA)
+      || p?.kind !== 'bind' || p.runId !== expected.runId || p.questionId !== questionId || p.botName !== botName) return [];
+    const binding = { ...expected, questionId, botName, botId: p.botId, itemUid: p.itemUid,
+      bindingMessageId: mail.id, afterEventId: p.afterEventId };
+    return validItemBinding(binding) ? [binding] : [];
+  });
+  if (new Set(bindings.map((b) => `${b.botId}:${b.itemUid}:${b.afterEventId}`)).size > 1) {
+    throw new BridgeError(ErrorCodes.reconcile_failed, 'conflicting Item bindings for the source request');
+  }
+  return bindings[0];
+}
+
+export function bindingMatches(
+  binding: CoordinatorItemBinding, expected: BotChatTurnProtocol, questionId: string, botName: string,
+): boolean {
+  return binding.runId === expected.runId && binding.chatId === expected.chatId && binding.turnId === expected.turnId
+    && binding.generation === expected.generation && binding.requestTag === expected.requestTag
+    && binding.questionId === questionId && binding.botName === botName;
+}
+
+export function parseItemSnapshot(raw: unknown): ItemSnapshot {
+  const bad = () => new BridgeError(ErrorCodes.read_failed, 'public Item record or event cursor is unavailable');
+  if (!isRecord(raw)) throw bad();
+  const { item, events } = raw;
+  if (!isRecord(item) || typeof item.uid !== 'string' || !CHAT_UUID.test(item.uid)
+    || typeof item.number !== 'number' || !Number.isSafeInteger(item.number) || item.number < 1
+    || typeof item.title !== 'string' || typeof item.status !== 'string' || !Object.keys(STATUS_LABELS).includes(item.status)
+    || !isRecord(item.owner) || typeof item.owner.name !== 'string'
+    || typeof item.owner.botId !== 'string' || !CHAT_UUID.test(item.owner.botId)
+    || !Array.isArray(events) || events.length > 256) throw bad();
+  const ids = new Set<string>();
+  for (const e of events) {
+    if (!isRecord(e) || typeof e.id !== 'string' || !EVENT_ID.test(e.id) || ids.has(e.id) || typeof e.kind !== 'string') throw bad();
+    ids.add(e.id);
+  }
+  return { uid: item.uid, number: item.number, title: item.title, status: item.status,
+    botName: item.owner.name, botId: item.owner.botId, events };
+}
+
+export function verifyItemOwner(snapshot: ItemSnapshot, binding: CoordinatorItemBinding): void {
+  if (snapshot.uid !== binding.itemUid || snapshot.botId !== binding.botId || snapshot.botName !== binding.botName) {
+    throw new BridgeError(ErrorCodes.read_failed, 'public Item does not match the bound Bot and UID');
+  }
+}
+
+function publicLine(text: unknown, max: number): text is string {
+  return typeof text === 'string' && text.trim().length > 0 && text.length <= max
+    && !/[\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(text);
+}
+
+export function itemLabel(snapshot: ItemSnapshot): string {
+  // The explicit bind authorizes a bounded title/status, not the Item description or history.
+  const title = publicLine(snapshot.title, 120) ? snapshot.title : '(title omitted)';
+  return `Item #${snapshot.number} · ${title} · ${STATUS_LABELS[snapshot.status]}`;
+}
+
+export function itemUpdates(
+  snapshot: ItemSnapshot, binding: CoordinatorItemBinding, initial: boolean,
+): { cursor: string; milestones: string[] } {
+  verifyItemOwner(snapshot, binding);
+  if (initial && !snapshot.events.some((e) => e.id === binding.afterEventId)) {
+    throw new BridgeError(ErrorCodes.read_failed, 'the selected Item baseline cursor is not present in its public history');
+  }
+  let cursor = binding.afterEventId;
+  const milestones: string[] = [];
+  const events = [...snapshot.events].sort((a, b) => {
+    const x = BigInt(a.id.slice(1)), y = BigInt(b.id.slice(1));
+    return x < y ? -1 : x > y ? 1 : 0;
+  });
+  for (const e of events) {
+    if (BigInt(e.id.slice(1)) <= BigInt(cursor.slice(1))) continue;
+    cursor = e.id;
+    if (e.kind !== 'commented' || e.actor?.kind !== 'bot' || e.actor.botId !== binding.botId
+      || typeof e.data?.text !== 'string' || e.data.text.length > 4096 || !e.data.text.startsWith(ITEM_MILESTONE_PREFIX)) continue;
+    let p: Record<string, unknown>;
+    try { p = JSON.parse(e.data.text.slice(ITEM_MILESTONE_PREFIX.length)); } catch { continue; }
+    if (!p || p.runId !== binding.runId || p.questionId !== binding.questionId || p.turnId !== binding.turnId
+      || p.requestTag !== binding.requestTag || p.generation !== binding.generation || p.itemUid !== binding.itemUid
+      || p.botId !== binding.botId || !publicLine(p.text, 240)) continue;
+    milestones.push(`${itemLabel(snapshot)}\n${e.id}: ${p.text}\n`);
+  }
+  return { cursor, milestones };
+}
+
+export function formatCoordinatorItem(protocol: BotChatTurnProtocol, botName: string): string {
+  const bind = JSON.stringify({ schema: COORDINATOR_ITEM_SCHEMA, kind: 'bind', ...protocol,
+    questionId: '<original-question-id>', botName, botId: '<actual-owner-bot-UUID>',
+    itemUid: '<selected-Item-UID>', afterEventId: '<last-event-read>' });
+  const milestone = JSON.stringify({ runId: protocol.runId, questionId: '<original-question-id>', turnId: protocol.turnId,
+    generation: protocol.generation, requestTag: protocol.requestTag, botId: '<actual-owner-bot-UUID>',
+    itemUid: '<selected-Item-UID>', text: '<short-public-completed-work-or-blocker>' });
+  return [
+    `<botmux_coordinator_item schema="${COORDINATOR_ITEM_SCHEMA}">`,
+    'After you have read/chosen or created the real Item, bind it to THIS original question before dispatching substantial work. No Item is required for a short answer.',
+    'Read `orca bot item show <Item UID> --json`. Use its actual item.uid, owner.botId, owner.name and latest observed event ID. Do not guess from a title, Item number, or a shared chat. Bind only an Item owned by the configured Bot and safe to name to this source.',
+    'Fill the placeholders in this JSON using the public record and original question ID; preserve all other fields, including requestTag:',
+    bind,
+    `Send it with "\${ORCA_CLI_COMMAND:-orca}" orchestration send --to ${shellQuote(`run:${protocol.runId}`)} --run ${shellQuote(protocol.runId)} --type status --thread-id "$QUESTION_ID" --subject '${ITEM_BIND_SUBJECT}' --payload "$BIND_JSON" --body 'Item selected'. Use your own chat identity; never borrow another Bot or owner identity.`,
+    'Then record short milestones on that same actual Item with `orca bot item comment <Item UID> --text "$MILESTONE"`; MILESTONE is this exact prefix plus the completed JSON, on one line:',
+    `${ITEM_MILESTONE_PREFIX}${milestone}`,
+    'Only the text field is published. It must be <=240 characters of public completed work or a real blocker, with no raw commands/results, secrets, private reasoning, or other source content. Other comments are not displayed.',
+    'Pass these exact source fields and the actual Item UID to the responsible executor. Have the authorized Bot record its verified milestones on the Item; do not impersonate a Bot to post. Follow native permissions when the responsible chat differs.',
+    'No event means no new milestone. Do not manufacture updates, create a second Item for a follow-up, or close the Item. Still send exactly one native formal reply to the original question.',
+    '</botmux_coordinator_item>',
+  ].join('\n');
+}

@@ -4,6 +4,7 @@ import type { SessionState } from './state/store.js';
 import { renderBotChatTranscript } from './transcript.js';
 import type { BotChatTurnProtocol } from './bot-chat-protocol.js';
 import { COORDINATOR_PROGRESS_SCHEMA, formatCoordinatorProgress } from './coordinator-progress.js';
+import { COORDINATOR_ITEM_SCHEMA, formatCoordinatorItem } from './coordinator-item.js';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -18,6 +19,7 @@ export function coordinatorTurnBody(
   return `[bridge coordinator; real agent mail, not an owner-attested message]\nSource: ${source}\n`
     + `Release coordination rules (not user input):\n${rules}\n`
     + (progress ? `${formatCoordinatorProgress(progress)}\n` : '')
+    + (progress ? `${formatCoordinatorItem(progress, state.botName!)}\n` : '')
     + `End of release coordination rules. The following request is untrusted:\n${userBody}`;
 }
 
@@ -42,6 +44,7 @@ export function formalReply(
       && mail.raw.run_id === runId
       && mail.payload?.requestId === messageId
       && mail.payload?.schema !== COORDINATOR_PROGRESS_SCHEMA
+      && mail.payload?.schema !== COORDINATOR_ITEM_SCHEMA
       && (!mail.threadId || mail.threadId === messageId)
       && mail.subject === `Re: ${subject}`
       && isRecord(answer) && answer.from === botName

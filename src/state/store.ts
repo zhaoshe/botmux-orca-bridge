@@ -3,6 +3,7 @@ import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node
 import { join } from 'node:path';
 import { BridgeError, ErrorCodes } from '../errors.js';
 import { CHAT_UUID, type CoordinatorRoute, type Surface, type Target, type WorktreeMode } from '../config.js';
+import { validItemBinding, type CoordinatorItemBinding } from '../coordinator-item.js';
 
 export type TurnPhase = 'ack' | 'sending' | 'waiting' | 'reading';
 
@@ -17,6 +18,7 @@ export interface LastTurn {
   protocolVersion?: 1;
   /** Persisted before reporting progress so retries never replay displayed updates. */
   coordinatorProgressHashes?: string[];
+  coordinatorItem?: CoordinatorItemBinding;
   phase: TurnPhase;
   contentHash: string;
   attempts: number;
@@ -171,6 +173,9 @@ function validateState(value: unknown): SessionState {
       || hashes.some((hash) => typeof hash !== 'string' || !/^[a-f0-9]{32}$/.test(hash)))) {
       throw new BridgeError(ErrorCodes.state_corrupt, 'lastTurn has invalid coordinator progress receipts');
     }
+    if (turn.coordinatorItem !== undefined && !validItemBinding(turn.coordinatorItem)) {
+      throw new BridgeError(ErrorCodes.state_corrupt, 'lastTurn has invalid coordinator Item binding');
+    }
     lastTurn = {
       turnId: turn.turnId,
       phase,
@@ -183,6 +188,7 @@ function validateState(value: unknown): SessionState {
       ...(typeof turn.requestTag === 'string' && turn.requestTag.length > 0 ? { requestTag: turn.requestTag } : {}),
       ...(turn.protocolVersion === 1 ? { protocolVersion: 1 as const } : {}),
       ...(hashes !== undefined ? { coordinatorProgressHashes: hashes } : {}),
+      ...(turn.coordinatorItem !== undefined ? { coordinatorItem: turn.coordinatorItem as CoordinatorItemBinding } : {}),
     };
   }
   let openingAttempts: number | undefined;

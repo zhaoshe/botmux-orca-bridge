@@ -109,6 +109,9 @@ function loadWorld() {
     orchestrationMessages: [],
     pendingBotReplies: [],
     pendingChatEntries: [],
+    items: [],
+    pendingItemEvents: [],
+    nextItemEvent: 1,
     orchestrationRetries: {},
     lostReplyConsumed: {},
   };
@@ -208,6 +211,20 @@ function materializeChatEntries(world) {
 function materializePending(world) {
   materializeChatEntries(world);
   materializeBotReplies(world);
+  const remaining = [];
+  for (const pending of [...world.pendingItemEvents].sort((a, b) => a.deliverAt - b.deliverAt)) {
+    if (pending.deliverAt > Date.now()) {
+      remaining.push(pending);
+      continue;
+    }
+    const item = world.items.find((i) => i.uid === pending.uid);
+    if (item) {
+      pending.event.id = `e${world.nextItemEvent++}`;
+      item.events.push(pending.event);
+      if (pending.event.kind === 'status') item.status = pending.event.data.to;
+    }
+  }
+  world.pendingItemEvents = remaining;
 }
 
 function parseChatGrowth() {
@@ -541,6 +558,56 @@ function dispatch(args, world) {
       });
     };
     if (coordinator) {
+      const itemUid = process.env.FAKE_ORCA_COORDINATOR_ITEM;
+      if (itemUid) {
+        const botId = '44444444-4444-4444-8444-444444444444';
+        let item = world.items.find((i) => i.uid === itemUid);
+        if (!item) {
+          item = { uid: itemUid, number: world.items.length + 1, owner: { botId, name: botName },
+            title: process.env.FAKE_ORCA_ITEM_TITLE ?? 'Public deliverable', status: 'in_progress',
+            chat: { id: '55555555-5555-4555-8555-555555555555' }, events: [
+              { id: `e${world.nextItemEvent++}`, kind: 'made', data: {} },
+              { id: `e${world.nextItemEvent++}`, kind: 'commented', data: { text: 'PRIVATE_OLD_ANALYSIS' } },
+            ] };
+          world.items.push(item);
+        }
+        const latestEvent = item.events.at(-1).id;
+        const binding = {
+          ...makeLegacyReply('Item selected'), subject: 'botmux coordinator item',
+          payload: { schema: 'botmux-orca-bridge.coordinator-item.v1', kind: 'bind', ...coordinator,
+            questionId: messageId, botName, botId, itemUid,
+            afterEventId: process.env.FAKE_ORCA_ITEM_BAD_CURSOR === '1' ? 'e999999' : latestEvent },
+        };
+        if (process.env.FAKE_ORCA_ITEM_BIND_OVERRIDE) {
+          Object.assign(binding.payload, JSON.parse(process.env.FAKE_ORCA_ITEM_BIND_OVERRIDE));
+        }
+        scheduleMessage(binding, false, sentAt);
+        const texts = parseStringArrayEnv('FAKE_ORCA_ITEM_MILESTONES');
+        texts.forEach((text, i) => {
+          const fields = { runId, questionId: messageId, turnId: coordinator.turnId, generation: coordinator.generation,
+            requestTag: coordinator.requestTag, botId, itemUid, text };
+          if (process.env.FAKE_ORCA_ITEM_MILESTONE_OVERRIDE) {
+            Object.assign(fields, JSON.parse(process.env.FAKE_ORCA_ITEM_MILESTONE_OVERRIDE));
+          }
+          world.pendingItemEvents.push({ uid: itemUid,
+            event: { kind: 'commented',
+              actor: { kind: 'bot', botId, chatId: item.chat.id },
+              data: { text: `BOTMUX_ITEM_MILESTONE_V1 ${JSON.stringify(fields)}` } },
+            deliverAt: sentAt + Math.round(delay * (i + 1) / (texts.length + 1)) });
+        });
+        if (process.env.FAKE_ORCA_ITEM_STATUS) {
+          world.pendingItemEvents.push({ uid: itemUid,
+            event: { kind: 'status', data: { to: process.env.FAKE_ORCA_ITEM_STATUS } },
+            deliverAt: sentAt + Math.round(delay / 2) });
+        }
+        if (process.env.FAKE_ORCA_ITEM_LATE === '1') {
+          world.pendingItemEvents.push({ uid: itemUid, deliverAt: sentAt + delay,
+            event: { kind: 'commented', actor: { kind: 'bot', botId },
+              data: { text: 'BOTMUX_ITEM_MILESTONE_V1 ' + JSON.stringify({ runId, questionId: messageId,
+                turnId: coordinator.turnId, generation: coordinator.generation, requestTag: coordinator.requestTag,
+                botId, itemUid, text: 'LATE_ITEM_MILESTONE' }) } } });
+        }
+      }
       const makeProgress = (text) => {
         const mail = makeLegacyReply(text);
         mail.subject = 'botmux coordinator progress';
@@ -702,6 +769,22 @@ function dispatch(args, world) {
     chat.title = name;
     if (shouldLoseReply(world, ['chat-rename'])) return lostReply('transport failure after rename');
     return { applied: true, name };
+  }
+  if (group === 'bot' && action === 'item' && rest[0] === 'show') {
+    const count = world.calls.filter((c) => c.args.slice(0, 3).join(' ') === 'bot item show').length;
+    if (process.env.FAKE_ORCA_ITEM_DENY === '1' || count > Number(process.env.FAKE_ORCA_ITEM_DENY_AFTER ?? Infinity)) {
+      fail('permission_denied', 'Item is not readable');
+    }
+    const uid = rest[1];
+    const item = world.items.find((i) => i.uid === uid);
+    if (!item) fail('item_not_found', 'Item is unavailable');
+    const after = flag(args, '--after');
+    let events = item.events;
+    if (after && process.env.FAKE_ORCA_ITEM_REPLAY !== '1') events = events.filter((e) => BigInt(e.id.slice(1)) > BigInt(after.slice(1)));
+    if (process.env.FAKE_ORCA_ITEM_SLIDING) events = events.slice(-Number(process.env.FAKE_ORCA_ITEM_SLIDING));
+    if (process.env.FAKE_ORCA_ITEM_NO_EVENTS === '1') events = [];
+    const { events: omitted, ...publicItem } = item;
+    return { item: publicItem, events };
   }
   if (group === 'bot' && action === 'chats') {
     if (rest[0] === 'open') {

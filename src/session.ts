@@ -47,6 +47,7 @@ import { contentHash, type SessionState } from './state/store.js';
 import { CoordinatorLock, type Reservation } from './state/coordinator-lock.js';
 import { coordinatorReply, coordinatorTurnBody, formalReply, renderCoordinatorScreen } from './coordinator.js';
 import { COORDINATOR_PROGRESS_LIMIT, coordinatorProgress } from './coordinator-progress.js';
+import { bindingMatches, itemBindingFromMail, itemLabel, itemUpdates, verifyItemOwner, type CoordinatorItemBinding } from './coordinator-item.js';
 import {
   cleanQuestionBody,
   renderBotChatTranscript,
@@ -60,6 +61,7 @@ import {
 const execFileAsync = promisify(execFile);
 // Only the shipped 52fc367 bundle is eligible for this in-place rules update.
 const PREVIOUS_COORDINATOR_RULES_HASH = 'ce5f1da7cd2fadebe4f235bccc186e80d6ff021b057e24b7ba4282d3c2b146ad';
+const DEPLOYED_COORDINATOR_RULES_HASH = '704d61c7fd54b327a5c8aa72504b07e1562e93d44fe7539c9e536547d37fd0d5';
 
 interface ActiveTurn {
   turnId: string;
@@ -394,8 +396,8 @@ export class SessionController {
 
   private verifyCoordinatorIdentity(state: SessionState | undefined, cwd: string): void {
     const route = this.deps.config.coordinator;
-    const previousRules = state?.coordinator?.rulesHash === PREVIOUS_COORDINATOR_RULES_HASH
-      && state.lastTurn?.phase !== 'sending';
+    const previousRules = [PREVIOUS_COORDINATOR_RULES_HASH, DEPLOYED_COORDINATOR_RULES_HASH].includes(state?.coordinator?.rulesHash ?? '')
+      && state?.lastTurn?.phase !== 'sending';
     if (state && (state.coordinator?.chatId !== route?.chatId
       || state.coordinator?.title !== route?.title || state.coordinator?.root !== route?.root
       || (state.coordinator?.rulesHash !== route?.rulesHash && !previousRules)
@@ -413,7 +415,7 @@ export class SessionController {
   }
 
   private upgradeCoordinatorRules(state: SessionState): void {
-    if (state.coordinator?.rulesHash === PREVIOUS_COORDINATOR_RULES_HASH) {
+    if ([PREVIOUS_COORDINATOR_RULES_HASH, DEPLOYED_COORDINATOR_RULES_HASH].includes(state.coordinator?.rulesHash ?? '')) {
       state.coordinator = this.deps.config.coordinator!;
     }
   }
@@ -1615,14 +1617,30 @@ export class SessionController {
     const expected = turn?.turnId === turnId && turn.messageId === messageId && turn.requestTag
       ? { runId: state.runId!, chatId: state.chatId!, turnId, generation: state.generation, requestTag: turn.requestTag }
       : undefined;
+    let followingItem = Boolean(turn?.coordinatorItem);
     for (;;) {
       signal.throwIfAborted();
-      const inbox = await this.deps.adapter.orchestrationInbox(state.runId!, { full: true, limit: 1000, signal });
+      const inbox = await this.deps.adapter.orchestrationInbox(state.runId!, { full: true, limit: 1000, signal,
+        timeoutMs: Math.max(250, Math.min(5000, deadline - Date.now())) });
       const reply = coordinatorReply(inbox, state, turnId, messageId);
       if (reply?.body !== undefined) return reply.body;
       // Full inbox records carry routing fields that compact check omits.
       // A final in the same snapshot fences all as-yet undisplayed updates.
       if (expected && turn && !signal.aborted && this.activeTurn?.abort.signal === signal) {
+        const item = await this.readCoordinatorItem(state, inbox, expected, messageId, signal, deadline);
+        // Item I/O can overlap the formal reply. Reconcile again before publishing.
+        if (item) {
+          followingItem = true;
+          signal.throwIfAborted();
+          const latest = await this.deps.adapter.orchestrationInbox(state.runId!, { full: true, limit: 1000, signal,
+            timeoutMs: Math.max(250, Math.min(5000, deadline - Date.now())) });
+          const final = coordinatorReply(latest, state, turnId, messageId);
+          if (final?.body !== undefined) return final.body;
+          if (this.activeTurn?.abort.signal !== signal) throw new BridgeError(ErrorCodes.cancelled, 'Item watcher detached');
+          if (item.binding) turn.coordinatorItem = item.binding;
+          this.save(state);
+          for (const content of item.contents) this.emitCoordinatorProgress(state, turnId, content);
+        }
         const hashes = turn.coordinatorProgressHashes ??= [];
         for (const body of coordinatorProgress(inbox, expected, messageId)) {
           if (hashes.length >= COORDINATOR_PROGRESS_LIMIT) break;
@@ -1639,8 +1657,54 @@ export class SessionController {
       });
       // Compact check records are wake signals, not reply evidence.
       const check = await this.deps.adapter.orchestrationCheck(state.runId!, true,
-        Math.min(this.deps.config.waitTimeoutS * 1000, remaining), signal);
+        Math.min(this.deps.config.waitTimeoutS * 1000, remaining,
+          followingItem ? Math.max(250, Math.min(1000, this.deps.config.pollMs)) : Infinity), signal);
       if (!check.timedOut && !check.messages.length) await sleep(Math.min(this.deps.config.pollMs, remaining));
+    }
+  }
+
+  private emitCoordinatorProgress(state: SessionState, turnId: string, content: string): void {
+    const turn = state.lastTurn;
+    if (!turn || turn.turnId !== turnId) return;
+    const hashes = turn.coordinatorProgressHashes ??= [];
+    const hash = contentHash(content);
+    if (hashes.length >= COORDINATOR_PROGRESS_LIMIT || hashes.includes(hash)) return;
+    hashes.push(hash);
+    this.save(state);
+    // The host's progress event feeds both the terminal and its accepted-turn plain-text card.
+    this.deps.emit(progressEvent(turnId, formatProgressEventContent(content)));
+  }
+
+  private async readCoordinatorItem(
+    state: SessionState, inbox: OrchestrationMail[], expected: BotChatTurnProtocol, questionId: string, signal: AbortSignal, deadline: number,
+  ): Promise<{ binding?: CoordinatorItemBinding; contents: string[] } | undefined> {
+    try {
+      const selected = itemBindingFromMail(inbox, expected, questionId, state.botName!);
+      const stored = state.lastTurn?.coordinatorItem;
+      if (!selected && !stored) return;
+      if (stored && (!bindingMatches(stored, expected, questionId, state.botName!)
+        || (selected && (selected.itemUid !== stored.itemUid || selected.botId !== stored.botId)))) {
+        throw new BridgeError(ErrorCodes.read_failed, 'Item binding changed during the source request');
+      }
+      const binding = { ...(stored ?? selected!) };
+      const snapshot = await this.deps.adapter.botItemShow(binding.itemUid, stored ? binding.afterEventId : undefined,
+        { signal, timeoutMs: Math.max(1, Math.min(5000, deadline - Date.now())) });
+      verifyItemOwner(snapshot, binding);
+      const update = itemUpdates(snapshot, binding, !stored);
+      const label = itemLabel(snapshot);
+      const contents: string[] = [];
+      const stateHash = contentHash(label);
+      if (binding.reportedState !== stateHash) {
+        contents.push(`${label}\n${stored ? 'Recorded Item state changed.' : 'Following recorded milestones; no earlier comments replayed.'}\n`);
+        binding.reportedState = stateHash;
+      }
+      contents.push(...update.milestones);
+      binding.afterEventId = update.cursor;
+      return { binding, contents };
+    } catch (error) {
+      signal.throwIfAborted();
+      this.deps.logger.warn('coordinator Item progress unavailable', { message: error instanceof Error ? error.message : String(error) });
+      return { contents: ['Item progress unavailable: the public binding, permissions or event cursor could not be verified.\n'] };
     }
   }
 
