@@ -186,9 +186,9 @@ test('two source topics follow the same real Item and an unrelated source follow
       h.send({ ...start(id, h.repoDir), sessionId: id });
       await h.next((e) => e.type === 'ready');
     }
-    h1.send(turn('one', 'one-turn', 'first deliverable'));
+    h1.send({ ...turn('one', 'one-turn', 'first deliverable'), dispatchAttempt: 0 });
     await h1.next((e) => e.type === 'progress' && e.content.includes('Following recorded milestones'));
-    h2.send(turn('two', 'two-turn', 'continue that deliverable'));
+    h2.send({ ...turn('two', 'two-turn', 'continue that deliverable'), dispatchAttempt: 0 });
     await h1.next((e) => e.type === 'final');
     await h2.next((e) => e.type === 'final');
     h3.send(turn('other', 'other-turn', 'an unrelated deliverable'));
@@ -210,7 +210,14 @@ test('two source topics follow the same real Item and an unrelated source follow
     assert.equal(h1.world().calls.some((c) => c.args[2] === 'add' || c.args[2] === 'comment' || c.args[0] === 'agent'), false);
     for (const h of [h1, h2, h3]) {
       assert.equal(h.events.filter((e) => e.type === 'final').length, 1);
-      assert.equal(h.events.some((e) => e.type === 'turn_activity' || e.type === 'turn_cot' || e.type === 'failure'), false);
+      assert.equal(h.events.some((e) => e.type === 'turn_activity' || e.type === 'failure'), false);
+      const display = h.events.filter((e) => e.type === 'turn_cot');
+      assert.ok(display.length > 0);
+      assert.ok(display.every((e) => e.entries.every((entry) => entry.kind === 'thinking')));
+      const last = display.at(-1)!;
+      assert.equal(last.entries.length, h.events.filter((e) => e.type === 'progress').length);
+      const finalIndex = h.events.findIndex((e) => e.type === 'final');
+      assert.ok(h.events.slice(finalIndex + 1).every((e) => e.type !== 'turn_cot' && e.type !== 'progress'));
     }
   } finally { await Promise.all([h1.close(), h2.close(), h3.close()]); }
 });
@@ -225,7 +232,7 @@ for (const [name, env, expectedReads] of [
   test(`invalid Item progress ${name} never exposes content or prevents a native final`, async () => {
     const h = new Harness({ target: 'bot-chat', coordinator: true, env: {
       FAKE_ORCA_COORDINATOR_ITEM: itemUid, FAKE_ORCA_ITEM_TITLE: 'PRIVATE_ITEM_TITLE',
-      FAKE_ORCA_TURN_REPLY_DELAY_MS: '900', ...env,
+      FAKE_ORCA_TURN_REPLY_DELAY_MS: '2200', ...env,
     } });
     try {
       h.send(start('s1', h.repoDir)); await h.next((e) => e.type === 'ready');
@@ -265,7 +272,7 @@ test('bound Item watermark and event dedupe survive timeout and provider resume'
     h1.send(start('s1', h1.repoDir));
     const ready = await h1.next((e) => e.type === 'ready');
     assert.equal(ready.type, 'ready'); saved = ready.state;
-    h1.send(turn('t', 'item-recovery', 'work'));
+    h1.send({ ...turn('t', 'item-recovery', 'work'), dispatchAttempt: 3 });
     await h1.next((e) => e.type === 'progress' && e.content.includes('BEFORE_ITEM_TIMEOUT'));
     await h1.next((e) => e.type === 'failure' && e.code === 'turn_timeout');
   } finally { await h1.close(); }
@@ -277,6 +284,10 @@ test('bound Item watermark and event dedupe survive timeout and provider resume'
     assert.match(text, /AFTER_ITEM_TIMEOUT/);
     assert.match(text, /AFTER_ITEM_REATTACH/);
     assert.doesNotMatch(text, /BEFORE_ITEM_TIMEOUT|PRIVATE_|Following recorded/);
+    const display = h2.events.filter((e) => e.type === 'turn_cot');
+    assert.ok(display.length > 0 && display.every((e) => e.dispatchAttempt === 3));
+    assert.ok(display.at(-1)!.entries.some((entry) => entry.kind === 'thinking' && entry.text.includes('BEFORE_ITEM_TIMEOUT')),
+      'resume restores the cumulative display prefix but does not replay terminal chunks');
     assert.equal(h2.world().orchestrationMessages.filter((m) => m.type === 'question').length, 1);
   } finally { await h2.close(); }
 });
@@ -2181,7 +2192,7 @@ test('bot-chat progress stays with its own turn and does not leak into the next 
   const h = new Harness({
     target: 'bot-chat',
     env: {
-      FAKE_ORCA_TURN_REPLY_DELAY_MS: '700',
+      FAKE_ORCA_TURN_REPLY_DELAY_MS: '2000',
       FAKE_ORCA_CHAT_GROWTH: JSON.stringify(growth),
       FAKE_ORCA_BOT_REPLY_TEXT: 'turn reply',
       ORCA_BRIDGE_PROGRESS_POLL_MS: '50',

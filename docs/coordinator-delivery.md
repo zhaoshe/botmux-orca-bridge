@@ -77,11 +77,14 @@ it nor creates/comments/closes Items. Each request persists its own binding,
 event watermark and display receipts. While the question is pending, public
 `item show <UID> --after <eventId>` reads new events (at most 256 per
 snapshot) and rechecks the owner. It displays a bounded title/status once,
-then real status changes and explicitly marked public milestones, using
-remote-runner `progress` events. The botmux accepted-turn progress callback
-feeds these to the live Feishu card as `botmux_remote_progress` plain text;
-this is not a native tool/TODO count. The provider does not misuse
-`turn_activity`, `turn_cot` or `turn_todos` for Item comments.
+then real status changes and explicitly marked public milestones. On stable
+botmux 3.86.0, ordinary `progress` events are terminal-only. Item updates also
+use negotiated `turn_cot` **public summary** snapshots, which the host routes
+through `thinking_update` to its visible native/process display. The host's
+entry kind is named `thinking`, but the text is authorized public Item
+status/milestones, never private reasoning or a fabricated tool/TODO count.
+The provider does not misuse `turn_activity` or `turn_todos` for Item comments.
+See [the exact stable-host contract](stable-host-display.md) for display gates.
 
 Only a short native `commented` event with a verified owning Bot actor and a
 `BOTMUX_ITEM_MILESTONE_V1` JSON envelope can be a milestone. The envelope
@@ -97,13 +100,16 @@ proof in that result. A missing initial baseline, permission refusal,
 conflicting binding or unverifiable owner produces a generic limitation
 without exposing the Item's content. History gaps cannot be reconstructed.
 The watcher stops at timeout/detach/final; reattach continues at its saved
-watermark. Item status and Needs you never substitute for the original
+watermark, restoring the cumulative public-summary prefix with the accepted
+dispatch attempt. Item status and Needs you never substitute for the original
 question's native formal final or human acceptance. A final is rechecked
 after Item I/O before any buffered updates are published.
 
 Rules ask the responsible executor/Bot to record real public milestones.
 Prompt instructions, polling, fake-Orca tests and the card callback contract
-do not prove real Bot compliance or Feishu delivery. Owner verification must
+do not prove real Bot compliance or Feishu delivery. The stable-host offline
+consumer check uses the exact official tag, not an old candidate builder.
+Owner verification must
 check actual Item events and both topic cards.
 
 For an upgrade from a shipped shared coordinator release (`52fc367` or `d88ef81`),

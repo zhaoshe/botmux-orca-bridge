@@ -171,8 +171,9 @@ export interface TurnActivityEvent extends EventBase {
   kind: TurnActivityKind;
 }
 
-/** Only public tool metadata is emitted; no thinking, arguments or results. */
+/** Provider-authored public summaries and tool metadata, never private reasoning. */
 export type TurnCotEntry =
+  | { kind: 'thinking'; id: string; text: string }
   | { kind: 'tool_call'; id: string; name: string }
   | { kind: 'tool_result'; id: string };
 

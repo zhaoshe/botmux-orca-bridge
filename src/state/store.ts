@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { BridgeError, ErrorCodes } from '../errors.js';
 import { CHAT_UUID, type CoordinatorRoute, type Surface, type Target, type WorktreeMode } from '../config.js';
 import { validItemBinding, type CoordinatorItemBinding } from '../coordinator-item.js';
+import { validCoordinatorDisplay, type CoordinatorDisplayEntry } from '../coordinator-display.js';
 
 export type TurnPhase = 'ack' | 'sending' | 'waiting' | 'reading';
 
@@ -19,6 +20,8 @@ export interface LastTurn {
   /** Persisted before reporting progress so retries never replay displayed updates. */
   coordinatorProgressHashes?: string[];
   coordinatorItem?: CoordinatorItemBinding;
+  coordinatorDisplay?: CoordinatorDisplayEntry[];
+  coordinatorDispatchAttempt?: number;
   phase: TurnPhase;
   contentHash: string;
   attempts: number;
@@ -176,6 +179,13 @@ function validateState(value: unknown): SessionState {
     if (turn.coordinatorItem !== undefined && !validItemBinding(turn.coordinatorItem)) {
       throw new BridgeError(ErrorCodes.state_corrupt, 'lastTurn has invalid coordinator Item binding');
     }
+    if (turn.coordinatorDisplay !== undefined && !validCoordinatorDisplay(turn.coordinatorDisplay)) {
+      throw new BridgeError(ErrorCodes.state_corrupt, 'lastTurn has invalid public Item display receipts');
+    }
+    if (turn.coordinatorDispatchAttempt !== undefined
+      && (!Number.isSafeInteger(turn.coordinatorDispatchAttempt) || Number(turn.coordinatorDispatchAttempt) < 0)) {
+      throw new BridgeError(ErrorCodes.state_corrupt, 'lastTurn has invalid Item display dispatch attempt');
+    }
     lastTurn = {
       turnId: turn.turnId,
       phase,
@@ -189,6 +199,8 @@ function validateState(value: unknown): SessionState {
       ...(turn.protocolVersion === 1 ? { protocolVersion: 1 as const } : {}),
       ...(hashes !== undefined ? { coordinatorProgressHashes: hashes } : {}),
       ...(turn.coordinatorItem !== undefined ? { coordinatorItem: turn.coordinatorItem as CoordinatorItemBinding } : {}),
+      ...(turn.coordinatorDisplay !== undefined ? { coordinatorDisplay: turn.coordinatorDisplay as CoordinatorDisplayEntry[] } : {}),
+      ...(turn.coordinatorDispatchAttempt !== undefined ? { coordinatorDispatchAttempt: Number(turn.coordinatorDispatchAttempt) } : {}),
     };
   }
   let openingAttempts: number | undefined;

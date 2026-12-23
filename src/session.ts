@@ -48,6 +48,7 @@ import { CoordinatorLock, type Reservation } from './state/coordinator-lock.js';
 import { coordinatorReply, coordinatorTurnBody, formalReply, renderCoordinatorScreen } from './coordinator.js';
 import { COORDINATOR_PROGRESS_LIMIT, coordinatorProgress } from './coordinator-progress.js';
 import { bindingMatches, itemBindingFromMail, itemLabel, itemUpdates, verifyItemOwner, type CoordinatorItemBinding } from './coordinator-item.js';
+import { publicCoordinatorSummary } from './coordinator-display.js';
 import {
   cleanQuestionBody,
   renderBotChatTranscript,
@@ -1093,7 +1094,9 @@ export class SessionController {
   private async resumeRecoveredBotChatTurn(state: SessionState): Promise<void> {
     const turn = state.lastTurn;
     if (!turn?.messageId || this.activeTurn) return;
-    const active: ActiveTurn = { turnId: turn.turnId, cancelIntent: false, cancelled: false, abandoned: false, abort: new AbortController(), done: Promise.resolve() };
+    const active: ActiveTurn = { turnId: turn.turnId, ...(turn.coordinatorDispatchAttempt !== undefined
+      ? { dispatchAttempt: turn.coordinatorDispatchAttempt } : {}),
+    cancelIntent: false, cancelled: false, abandoned: false, abort: new AbortController(), done: Promise.resolve() };
     this.activeTurn = active;
     active.done = this.runBotChatTurn(active, turn.turnId, turn.messageId, true);
   }
@@ -1259,6 +1262,10 @@ export class SessionController {
       };
     }
     state.status = 'busy';
+    if (state.coordinator && state.lastTurn) {
+      if (dispatchAttempt !== undefined) state.lastTurn.coordinatorDispatchAttempt = dispatchAttempt;
+      else delete state.lastTurn.coordinatorDispatchAttempt;
+    }
     this.save(state);
     this.deps.emit(statusEvent(requestId, 'busy', this.toBackendState(state)));
     const active: ActiveTurn = {
@@ -1618,6 +1625,7 @@ export class SessionController {
       ? { runId: state.runId!, chatId: state.chatId!, turnId, generation: state.generation, requestTag: turn.requestTag }
       : undefined;
     let followingItem = Boolean(turn?.coordinatorItem);
+    let displayRestored = false;
     for (;;) {
       signal.throwIfAborted();
       const inbox = await this.deps.adapter.orchestrationInbox(state.runId!, { full: true, limit: 1000, signal,
@@ -1639,6 +1647,10 @@ export class SessionController {
           if (this.activeTurn?.abort.signal !== signal) throw new BridgeError(ErrorCodes.cancelled, 'Item watcher detached');
           if (item.binding) turn.coordinatorItem = item.binding;
           this.save(state);
+          if (!displayRestored && turn.coordinatorDisplay?.length) {
+            this.deps.emit(turnCotEvent(turnId, [...turn.coordinatorDisplay], this.activeTurn?.dispatchAttempt));
+          }
+          displayRestored = true;
           for (const content of item.contents) this.emitCoordinatorProgress(state, turnId, content);
         }
         const hashes = turn.coordinatorProgressHashes ??= [];
@@ -1670,8 +1682,18 @@ export class SessionController {
     const hash = contentHash(content);
     if (hashes.length >= COORDINATOR_PROGRESS_LIMIT || hashes.includes(hash)) return;
     hashes.push(hash);
+    const summary = publicCoordinatorSummary(content);
+    if (!summary) {
+      this.save(state);
+      this.deps.logger.warn('omitted unsafe public Item display summary');
+      return;
+    }
+    const display = turn.coordinatorDisplay ??= [];
+    display.push({ kind: 'thinking', id: `item-${hash}`, text: summary });
     this.save(state);
-    // The host's progress event feeds both the terminal and its accepted-turn plain-text card.
+    // Stable 3.86.0 routes public turn_cot snapshots to visible process UI;
+    // ordinary progress is terminal-only. Neither entry represents a tool call.
+    this.deps.emit(turnCotEvent(turnId, [...display], this.activeTurn?.dispatchAttempt));
     this.deps.emit(progressEvent(turnId, formatProgressEventContent(content)));
   }
 
