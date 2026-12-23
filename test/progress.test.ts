@@ -4,6 +4,7 @@ import type { Logger } from '../src/log.js';
 import type { ReadEntry } from '../src/orca/adapter.js';
 import {
   BotChatProgressTracker,
+  BotChatToolTracker,
   formatProgressEventContent,
   isBotChatProgressEntry,
   newEntriesSince,
@@ -42,6 +43,47 @@ test('newEntriesSince aligns a full 100-entry window that slides', () => {
   const fresh: ReadEntry[] = Array.from({ length: 3 }, (_, i) => ({ kind: 'tool', name: `n${i}`, state: 'completed' }));
   const next = [...entries.slice(3), ...fresh];
   assert.deepEqual(newEntriesSince(entries, next).map((entry) => entry.name), ['n0', 'n1', 'n2']);
+});
+
+test('tool tracker preserves identity across a sliding window and does not replay the baseline', () => {
+  const baseline: ReadEntry = { kind: 'tool', name: 'read', state: 'running' };
+  const anchor: ReadEntry = { kind: 'message', role: 'user', text: 'new request' };
+  const search: ReadEntry = { kind: 'tool', name: 'search', state: 'running' };
+  const tracker = new BotChatToolTracker([baseline]);
+  const first = tracker.diff([{ ...baseline, state: 'completed' }, anchor, search]);
+  assert.deepEqual(first, {
+    activities: ['search'],
+    cot: [{ kind: 'tool_call', id: 'tool-1', name: 'search' }],
+  });
+  const shifted = [anchor, { ...search, state: 'completed' }, { kind: 'tool', name: 'edit_file', state: 'running' }];
+  assert.deepEqual(tracker.diff(shifted), {
+    activities: ['edit_file'],
+    cot: [
+      { kind: 'tool_call', id: 'tool-1', name: 'search' },
+      { kind: 'tool_result', id: 'tool-1' },
+      { kind: 'tool_call', id: 'tool-2', name: 'edit_file' },
+    ],
+  });
+  assert.deepEqual(tracker.diff(shifted), { activities: [] });
+});
+
+test('tool snapshots reserve result slots and only include identifier-shaped names', () => {
+  const tracker = new BotChatToolTracker([]);
+  const calls: ReadEntry[] = Array.from({ length: 65 }, (_, i) => ({
+    kind: 'tool',
+    name: i === 0 ? 'shell --token PRIVATE' : i === 1 ? 'token:PRIVATE' : `${i}${'x'.repeat(118)}`,
+    state: 'running',
+  }));
+  const first = tracker.diff(calls);
+  assert.equal(first.activities.length, 65);
+  assert.equal(first.cot?.length, 64);
+  assert.deepEqual(first.cot?.[0], { kind: 'tool_call', id: 'tool-1', name: 'tool' });
+  assert.deepEqual(first.cot?.[1], { kind: 'tool_call', id: 'tool-2', name: 'tool' });
+  const completed = tracker.diff(calls.map((call) => ({ ...call, state: 'completed' })));
+  assert.deepEqual(completed.activities, []);
+  assert.equal(completed.cot?.length, 128);
+  assert.deepEqual(completed.cot?.slice(0, 64), first.cot);
+  assert.ok(Buffer.byteLength(JSON.stringify(completed.cot)) < 64 * 1024);
 });
 
 test('progress tracker emits only new entries and renders them like the transcript', () => {

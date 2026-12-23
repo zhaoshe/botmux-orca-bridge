@@ -192,7 +192,13 @@ function materializeChatEntries(world) {
     const chat = world.botChats.find((candidate) => candidate.id === entry.chatId);
     if (chat) {
       if (!Array.isArray(chat.entries)) chat.entries = [];
-      chat.entries.push(entry.entry);
+      const { updatePreviousTool, ...next } = entry.entry;
+      if (updatePreviousTool) {
+        const index = chat.entries.findLastIndex((candidate) => candidate.kind === 'tool' && candidate.name === next.name);
+        if (index !== -1) chat.entries[index] = { ...chat.entries[index], ...next };
+      } else {
+        chat.entries.push(next);
+      }
       chat.lastActivityAt = now;
     }
   }

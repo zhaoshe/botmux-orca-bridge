@@ -16,6 +16,10 @@ import {
   type ReadyEvent,
   type StatusEvent,
   type TerminalScreenEvent,
+  type TurnActivityEvent,
+  type TurnActivityKind,
+  type TurnCotEntry,
+  type TurnCotEvent,
   type TrustedCaller,
   type JsonObject,
   type JsonValue,
@@ -328,6 +332,17 @@ export function progressEvent(turnId: string, content: string): ProgressEvent {
   return { protocol: PROTOCOL, version: PROTOCOL_VERSION, type: 'progress', turnId, content };
 }
 
+export function turnActivityEvent(turnId: string, kind: TurnActivityKind): TurnActivityEvent {
+  return { protocol: PROTOCOL, version: PROTOCOL_VERSION, type: 'turn_activity', turnId, kind };
+}
+
+export function turnCotEvent(turnId: string, entries: readonly TurnCotEntry[], dispatchAttempt?: number): TurnCotEvent {
+  return {
+    protocol: PROTOCOL, version: PROTOCOL_VERSION, type: 'turn_cot', turnId, entries,
+    ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
+  };
+}
+
 export function finalEvent(turnId: string, content: string, state?: BackendState): FinalEvent {
   return {
     protocol: PROTOCOL,
@@ -388,7 +403,7 @@ export function capabilitiesFor(surface: 'chat' | 'terminal', target: 'agent' | 
   if (target === 'bot-chat') {
     // The bot-chat target publishes a read-only transcript for the botmux Web
     // Terminal; it never accepts terminal input or resize.
-    return [...BASE_CAPABILITIES.filter((capability) => capability !== 'cancel'), 'terminal_screen'];
+    return [...BASE_CAPABILITIES.filter((capability) => capability !== 'cancel'), 'terminal_screen', 'turn_activity', 'turn_cot'];
   }
   return BASE_CAPABILITIES.filter((capability) => capability !== 'cancel' || surface === 'terminal');
 }

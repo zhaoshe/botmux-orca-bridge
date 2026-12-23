@@ -1308,6 +1308,64 @@ function agentReadCalls(h: Harness): number {
   return h.world().calls.filter((call) => call.args[0] === 'agent' && call.args[1] === 'read').length;
 }
 
+test('bot-chat emits public tool activity and cumulative tool snapshots only during the accepted turn', async () => {
+  const h = new Harness({
+    target: 'bot-chat',
+    env: {
+      FAKE_ORCA_TURN_REPLY_DELAY_MS: '2400',
+      FAKE_ORCA_CHAT_GROWTH: JSON.stringify([
+        { kind: 'tool', name: 'shell', state: 'running', args: 'PRIVATE_COMMAND' },
+        { kind: 'tool', name: 'shell', state: 'completed', updatePreviousTool: true, result: 'PRIVATE_OUTPUT' },
+        { kind: 'tool', name: 'shell', state: 'completed' },
+        { kind: 'tool', name: 'custom_tool', state: 'completed' },
+      ]),
+      ORCA_BRIDGE_PROGRESS_POLL_MS: '50',
+    },
+  });
+  try {
+    h.send(hello('h1'));
+    const handshake = await h.next((event) => event.type === 'hello');
+    assert.equal(handshake.type, 'hello');
+    for (const kind of ['turn_activity', 'turn_cot']) {
+      assert.equal(handshake.capabilities.filter((capability) => capability === kind).length, 1);
+    }
+    h.send(start('s1', h.repoDir));
+    await h.next((event) => event.type === 'terminal_screen');
+    h.send({ ...turn('t1', 'turn-1', 'run tools'), dispatchAttempt: 7 });
+    const busy = await h.next((event) => event.type === 'status' && event.status === 'busy');
+    const first = await h.next((event) => event.type === 'turn_cot');
+    const call1 = { kind: 'tool_call', id: 'tool-1', name: 'shell' };
+    const result1 = { kind: 'tool_result', id: 'tool-1' };
+    const call2 = { kind: 'tool_call', id: 'tool-2', name: 'shell' };
+    const result2 = { kind: 'tool_result', id: 'tool-2' };
+    const call3 = { kind: 'tool_call', id: 'tool-3', name: 'custom_tool' };
+    const result3 = { kind: 'tool_result', id: 'tool-3' };
+    assert.equal(first.type, 'turn_cot');
+    assert.deepEqual(first.entries, [call1]);
+    const final = await h.next((event) => event.type === 'final');
+    await h.next((event) => event.type === 'terminal_screen' && h.events.indexOf(event) > h.events.indexOf(final));
+    const readsAfterFinal = agentReadCalls(h);
+    await new Promise((resolve) => setTimeout(resolve, 350));
+    assert.equal(agentReadCalls(h), readsAfterFinal, 'no polls after final');
+    const display = h.events.filter((event) => event.type === 'turn_activity' || event.type === 'turn_cot');
+    assert.ok(display.every((event) => event.turnId === 'turn-1'
+      && h.events.indexOf(event) > h.events.indexOf(busy) && h.events.indexOf(event) < h.events.indexOf(final)));
+    assert.deepEqual(display.flatMap((event) => event.type === 'turn_activity' ? [event.kind] : []), [
+      'command', 'command', 'tool',
+    ]);
+    const snapshots = display.filter((event) => event.type === 'turn_cot');
+    assert.ok(snapshots.every((event) => event.dispatchAttempt === 7));
+    assert.deepEqual(snapshots.map((event) => event.entries), [
+      [call1],
+      [call1, result1],
+      [call1, result1, call2, result2],
+      [call1, result1, call2, result2, call3, result3],
+    ]);
+  } finally {
+    await h.close();
+  }
+});
+
 test('bot-chat streams assistant progress but filters raw prompts and tool states during a turn', async () => {
   const growth = [
     {

@@ -157,6 +157,32 @@ export interface ProgressEvent extends EventBase {
   content: string;
 }
 
+export const TURN_ACTIVITY_KINDS = [
+  'lark_im', 'lark_docs', 'lark_calendar', 'lark_contact', 'lark',
+  'send_message', 'botmux', 'git', 'http', 'test', 'python', 'node', 'build',
+  'process', 'file_ops', 'search', 'read', 'wait', 'command', 'wait_command',
+  'edit_file', 'plan', 'view_image', 'web_search', 'mcp_tool', 'tool',
+] as const;
+export type TurnActivityKind = (typeof TURN_ACTIVITY_KINDS)[number];
+
+export interface TurnActivityEvent extends EventBase {
+  type: 'turn_activity';
+  turnId: string;
+  kind: TurnActivityKind;
+}
+
+/** Only public tool metadata is emitted; no thinking, arguments or results. */
+export type TurnCotEntry =
+  | { kind: 'tool_call'; id: string; name: string }
+  | { kind: 'tool_result'; id: string };
+
+export interface TurnCotEvent extends EventBase {
+  type: 'turn_cot';
+  turnId: string;
+  dispatchAttempt?: number;
+  entries: readonly TurnCotEntry[];
+}
+
 export interface FinalEvent extends EventBase {
   type: 'final';
   turnId: string;
@@ -200,6 +226,8 @@ export type Event =
   | HelloEvent
   | ReadyEvent
   | ProgressEvent
+  | TurnActivityEvent
+  | TurnCotEvent
   | FinalEvent
   | FailureEvent
   | TerminalScreenEvent

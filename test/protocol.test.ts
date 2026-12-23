@@ -71,11 +71,11 @@ test('cancel is only advertised where a stop can be proven', () => {
   }
 });
 
-test('only bot-chat advertises terminal_screen and no target advertises terminal_input', () => {
+test('only bot-chat advertises terminal_screen and turn display capabilities', () => {
   assert.deepEqual(capabilitiesFor('chat'), ['start', 'resume', 'turn', 'detach', 'reattach', 'status']);
   assert.deepEqual(capabilitiesFor('terminal'), ['start', 'resume', 'turn', 'cancel', 'detach', 'reattach', 'status']);
   for (const surface of ['chat', 'terminal'] as const) {
-    assert.deepEqual(capabilitiesFor(surface, 'bot-chat'), ['start', 'resume', 'turn', 'detach', 'reattach', 'status', 'terminal_screen']);
+    assert.deepEqual(capabilitiesFor(surface, 'bot-chat'), ['start', 'resume', 'turn', 'detach', 'reattach', 'status', 'terminal_screen', 'turn_activity', 'turn_cot']);
     assert.ok(!capabilitiesFor(surface).includes('terminal_screen'));
     assert.ok(!capabilitiesFor(surface, 'bot-chat').includes('terminal_input'));
     assert.ok(!capabilitiesFor(surface, 'bot-chat').includes('terminal_resize'));

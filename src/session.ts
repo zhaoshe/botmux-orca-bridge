@@ -23,11 +23,14 @@ import {
   readyEvent,
   statusEvent,
   terminalScreenEvent,
+  turnActivityEvent,
+  turnCotEvent,
   capabilitiesFor,
 } from './protocol/validate.js';
 import type { BackendState, Command, Event, TrustedCaller } from './protocol/types.js';
 import {
   BotChatProgressTracker,
+  BotChatToolTracker,
   formatProgressEventContent,
   isBotChatProgressEntry,
   startBotChatProgressPolling,
@@ -54,6 +57,7 @@ const execFileAsync = promisify(execFile);
 
 interface ActiveTurn {
   turnId: string;
+  dispatchAttempt?: number;
   /** Set before the close attempt so the turn ends as cancelled even if the
    * close races the in-flight send or wait. The wait itself is not aborted
    * until the close receipt proves the stop. */
@@ -189,7 +193,7 @@ export class SessionController {
       case 'hello': return this.onHello(command);
       case 'start': return this.onStart(command.requestId, command.sessionId, command.cwd);
       case 'resume': return this.onResume(command);
-      case 'turn': return this.onTurn(command.requestId, command.turnId, command.content, command.trustedCaller);
+      case 'turn': return this.onTurn(command.requestId, command.turnId, command.content, command.trustedCaller, command.dispatchAttempt);
       case 'cancel': return this.onCancel(command.requestId);
       case 'detach': return this.onDetach(command.requestId);
       case 'reattach': return this.onReattach(command.requestId);
@@ -932,14 +936,14 @@ export class SessionController {
 
   // ---------------------------------------------------------------- turn
 
-  private async onTurn(requestId: string, turnId: string, content: string, trustedCaller?: TrustedCaller): Promise<void> {
+  private async onTurn(requestId: string, turnId: string, content: string, trustedCaller?: TrustedCaller, dispatchAttempt?: number): Promise<void> {
     const state = this.state;
     if (!state) {
       this.fail({ requestId, turnId, code: 'not_ready', message: 'no session has been started' });
       return;
     }
     if (state.target === 'bot-chat') {
-      await this.onBotChatTurn(requestId, turnId, content, trustedCaller);
+      await this.onBotChatTurn(requestId, turnId, content, trustedCaller, dispatchAttempt);
       return;
     }
     if (state.controlOnly) {
@@ -989,7 +993,7 @@ export class SessionController {
     active.done = this.runTurn(active, turnId, rewait, false, rewait ? undefined : content);
   }
 
-  private async onBotChatTurn(requestId: string, turnId: string, content: string, trustedCaller?: TrustedCaller): Promise<void> {
+  private async onBotChatTurn(requestId: string, turnId: string, content: string, trustedCaller?: TrustedCaller, dispatchAttempt?: number): Promise<void> {
     const state = this.state;
     if (!state) {
       this.fail({ requestId, turnId, code: 'not_ready', message: 'no session has been started' });
@@ -1046,7 +1050,10 @@ export class SessionController {
     state.status = 'busy';
     this.save(state);
     this.deps.emit(statusEvent(requestId, 'busy', this.toBackendState(state)));
-    const active: ActiveTurn = { turnId, cancelIntent: false, cancelled: false, abandoned: false, abort: new AbortController(), done: Promise.resolve() };
+    const active: ActiveTurn = {
+      turnId, ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
+      cancelIntent: false, cancelled: false, abandoned: false, abort: new AbortController(), done: Promise.resolve(),
+    };
     this.activeTurn = active;
     const rewaitMessageId = pending && pending.turnId === turnId && pending.phase === 'waiting' ? pending.messageId : undefined;
     active.done = this.runBotChatTurn(active, turnId, rewaitMessageId, false, rewaitMessageId ? undefined : content, trustedCaller);
@@ -1069,7 +1076,7 @@ export class SessionController {
     try {
       const structuredProgress = state.lastTurn?.protocolVersion === 1
         && Boolean(state.lastTurn.requestTag);
-      const progress = await this.startBotChatProgress(state, turnId, structuredProgress);
+      const progress = await this.startBotChatProgress(state, active, structuredProgress);
       stopProgress = progress.stop;
       let messageId = knownMessageId;
       if (!messageId) {
@@ -1077,7 +1084,7 @@ export class SessionController {
         messageId = await this.submitBotChatTurn(state, turnId, content, trustedCaller);
       }
       const reply = await this.awaitBotChatReply(state, turnId, messageId, active.abort.signal);
-      // No progress may follow the turn's terminal event.
+      // No progress or tool activity may follow the turn's terminal event.
       stopProgress();
       this.clearBotChatProgressState(turnId);
       if (active.cancelled || active.abandoned) return;
@@ -1146,28 +1153,29 @@ export class SessionController {
     }
   }
 
-  /** Poll the Orca chat while a bot-chat turn waits and stream new entries as
-   * `progress`. The entries present when the turn starts are the baseline; a
+  /** Poll the Orca chat while a bot-chat turn waits and stream progress and
+   * tool activity. The entries present when the turn starts are the baseline; a
    * failed baseline read lets the first poll establish it instead. */
   private async startBotChatProgress(
     state: SessionState,
-    turnId: string,
+    active: ActiveTurn,
     structured: boolean,
   ): Promise<{ stop(): void }> {
     const pollMs = this.deps.config.progressPollMs;
     const chatId = state.chatId;
     if (!chatId || pollMs <= 0) return { stop: () => {} };
-    const filter = (entries: readonly ReadEntry[]): ReadEntry[] =>
-      structured ? entries.filter(isBotChatProgressEntry) : [...entries];
+    const { turnId, dispatchAttempt } = active;
+    const filter = (entries: readonly ReadEntry[]): readonly ReadEntry[] =>
+      structured ? entries.filter(isBotChatProgressEntry) : entries;
     let baseline: ReadEntry[] | undefined;
     try {
-      baseline = filter((await this.deps.adapter.agentRead(chatId, TRANSCRIPT_AGENT_LIMIT)).entries);
+      baseline = (await this.deps.adapter.agentRead(chatId, TRANSCRIPT_AGENT_LIMIT)).entries;
     } catch (error) {
       this.deps.logger.warn('bot-chat progress baseline read failed; the first poll will set the baseline', {
         message: error instanceof Error ? error.message : String(error),
       });
     }
-    const tracker = new BotChatProgressTracker(baseline !== undefined ? { baseline } : {});
+    const tracker = new BotChatProgressTracker(baseline !== undefined ? { baseline: filter(baseline) } : {});
     let poller: { stop(): void } | undefined;
     const finalAlreadyInRun = async (): Promise<boolean> => {
       const runId = state.runId;
@@ -1196,9 +1204,12 @@ export class SessionController {
     poller = startBotChatProgressPolling({
       pollMs,
       tracker,
-      read: async () => filter((await this.deps.adapter.agentRead(chatId, TRANSCRIPT_AGENT_LIMIT)).entries),
-      emit: async (content) => {
-        if (this.activeTurn?.turnId !== turnId) return;
+      filterProgress: filter,
+      tools: new BotChatToolTracker(baseline),
+      read: async () => (await this.deps.adapter.agentRead(chatId, TRANSCRIPT_AGENT_LIMIT)).entries,
+      emit: async (content, tools) => {
+        const isActive = () => this.activeTurn === active && !active.abandoned && !active.cancelled;
+        if (!isActive()) return;
         // The chat records the bot's answer as an assistant message too. Once
         // the final is already in the Run inbox, stop polling instead of
         // streaming that answer a second time as a progress event.
@@ -1206,7 +1217,10 @@ export class SessionController {
           poller?.stop();
           return;
         }
-        this.deps.emit(progressEvent(turnId, formatProgressEventContent(content)));
+        if (!isActive()) return;
+        if (content) this.deps.emit(progressEvent(turnId, content));
+        for (const kind of tools?.activities ?? []) this.deps.emit(turnActivityEvent(turnId, kind));
+        if (tools?.cot) this.deps.emit(turnCotEvent(turnId, tools.cot, dispatchAttempt));
       },
       logger: this.deps.logger,
     });
