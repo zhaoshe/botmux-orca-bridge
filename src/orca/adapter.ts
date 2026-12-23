@@ -455,6 +455,14 @@ export class OrcaAdapter {
     };
   }
 
+  async chatRename(chatId: string, name: string): Promise<void> {
+    const result = await this.cli.run(['chat', 'rename', '--session', `orca_session_id:${normalizeChatId(chatId)}`, '--name', name]);
+    const body = expectMutationOk(result, ErrorCodes.reconcile_failed, 'chat rename');
+    if (body.applied !== true || body.name !== name) {
+      throw new BridgeError(ErrorCodes.reconcile_failed, 'Orca did not confirm the requested chat name', { status: 'ambiguous' });
+    }
+  }
+
   async listRepos(): Promise<RepoRow[]> {
     const result = expectOk(await this.cli.run(['repo', 'list']), ErrorCodes.repo_resolve_failed, 'repo list');
     const repos = Array.isArray(result.repos) ? result.repos : [];

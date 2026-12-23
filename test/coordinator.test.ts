@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { loadConfig } from '../src/config.js';
 import { coordinatorReply, coordinatorTurnBody, renderCoordinatorScreen } from '../src/coordinator.js';
+import { COORDINATOR_PROGRESS_SCHEMA, coordinatorProgress } from '../src/coordinator-progress.js';
 import { BUNDLED_COORDINATION_RULES, COORDINATION_RULES_MAX_BYTES, loadCoordinationRules } from '../src/coordination-rules.js';
 import type { OrchestrationMail } from '../src/orca/adapter.js';
 import type { SessionState } from '../src/state/store.js';
@@ -100,10 +101,41 @@ test('formal coordinator reply requires source Run, original request, turn, bot 
     { ...reply, payload: { requestId: 'msg_other', botAnswer: { from: 'test-bot' } } },
     { ...reply, payload: { requestId: 'msg_one' }, body: 'ended its turn without answering your question' },
     { ...reply, payload: { requestId: 'msg_one', botAnswer: { from: 'other-bot' } } },
+    { ...reply, payload: { ...reply.payload, schema: COORDINATOR_PROGRESS_SCHEMA, kind: 'progress' } },
   ];
   for (const mail of bad) assert.equal(coordinatorReply([mail], state, 'turn-one', 'msg_one'), undefined);
   assert.equal(coordinatorReply([reply], state, 'turn-other', 'msg_one'), undefined);
   assert.throws(() => coordinatorReply([reply, { ...reply, body: 'CONFLICT' }], state, 'turn-one', 'msg_one'));
+});
+
+test('coordinator progress requires full routing metadata, original thread, turn, generation and nonce', () => {
+  const expected = { runId: 'run_one', chatId: 'shared', turnId: 'turn-one', generation: 1, requestTag: 'nonce-one' };
+  const payload = { schema: COORDINATOR_PROGRESS_SCHEMA, kind: 'progress', chatId: 'shared',
+    turnId: 'turn-one', generation: 1, requestTag: 'nonce-one' };
+  const progress: OrchestrationMail = {
+    ...reply, id: 'progress', subject: 'botmux coordinator progress', body: 'Public milestone', payload,
+  };
+  assert.deepEqual(coordinatorProgress([progress], expected, 'msg_one'), ['Public milestone']);
+  const wrong: OrchestrationMail[] = [
+    { ...progress, payload: { ...payload, kind: 'final' } },
+    { ...progress, payload: { ...payload, chatId: 'incorrect' } },
+    { ...progress, payload: { ...payload, turnId: 'turn-two' } },
+    { ...progress, payload: { ...payload, generation: 2 } },
+    { ...progress, payload: { ...payload, requestTag: 'nonce-two' } },
+    { ...progress, payload: { ...payload, requestId: 'msg_two' } },
+    { ...progress, payload: { ...payload, botAnswer: { from: 'test-bot' } } },
+    { ...progress, threadId: 'msg_two' },
+    { ...progress, threadId: '' },
+    { ...progress, from: 'orca_session_id:wrong' },
+    { ...progress, to: 'run:run_two' },
+    { ...progress, raw: { run_id: 'run_two' } },
+    { ...progress, raw: {} },
+    { ...progress, type: 'question' },
+    { ...progress, body: '\x1b[31mcommand log' },
+    { ...progress, body: 'x'.repeat(2049) },
+    reply,
+  ];
+  assert.deepEqual(coordinatorProgress(wrong, expected, 'msg_one'), []);
 });
 
 test('interleaved source replies and screen never expose another topic or shared history', () => {

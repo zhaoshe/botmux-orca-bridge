@@ -46,6 +46,7 @@ import {
 import { contentHash, type SessionState } from './state/store.js';
 import { CoordinatorLock, type Reservation } from './state/coordinator-lock.js';
 import { coordinatorReply, coordinatorTurnBody, formalReply, renderCoordinatorScreen } from './coordinator.js';
+import { COORDINATOR_PROGRESS_LIMIT, coordinatorProgress } from './coordinator-progress.js';
 import {
   cleanQuestionBody,
   renderBotChatTranscript,
@@ -57,6 +58,8 @@ import {
 } from './transcript.js';
 
 const execFileAsync = promisify(execFile);
+// Only the shipped 52fc367 bundle is eligible for this in-place rules update.
+const PREVIOUS_COORDINATOR_RULES_HASH = 'ce5f1da7cd2fadebe4f235bccc186e80d6ff021b057e24b7ba4282d3c2b146ad';
 
 interface ActiveTurn {
   turnId: string;
@@ -391,9 +394,11 @@ export class SessionController {
 
   private verifyCoordinatorIdentity(state: SessionState | undefined, cwd: string): void {
     const route = this.deps.config.coordinator;
+    const previousRules = state?.coordinator?.rulesHash === PREVIOUS_COORDINATOR_RULES_HASH
+      && state.lastTurn?.phase !== 'sending';
     if (state && (state.coordinator?.chatId !== route?.chatId
       || state.coordinator?.title !== route?.title || state.coordinator?.root !== route?.root
-      || state.coordinator?.rulesHash !== route?.rulesHash
+      || (state.coordinator?.rulesHash !== route?.rulesHash && !previousRules)
       || (route && (state.chatId !== state.coordinatorChatId || (route.chatId && state.chatId !== route.chatId))))) {
       throw new BridgeError(ErrorCodes.state_mismatch, 'coordinator configuration, rules hash or chat does not match persisted routing identity');
     }
@@ -407,12 +412,19 @@ export class SessionController {
     }
   }
 
+  private upgradeCoordinatorRules(state: SessionState): void {
+    if (state.coordinator?.rulesHash === PREVIOUS_COORDINATOR_RULES_HASH) {
+      state.coordinator = this.deps.config.coordinator!;
+    }
+  }
+
   private async recoverBotChatStart(requestId: string): Promise<void> {
     const state = this.state;
     if (!state) throw new BridgeError(ErrorCodes.internal_error, 'no state to recover');
     if (state.status !== 'starting') {
-      const verified = await this.verifyBotChatRemote(state, true);
+      const verified = await this.verifyBotChatRemote(state, true, true);
       if (!verified.ok) throw new BridgeError(ErrorCodes.remote_gone, verified.detail);
+      this.upgradeCoordinatorRules(state);
       state.status = 'ready';
       state.remoteGone = false;
       this.save(state);
@@ -426,8 +438,9 @@ export class SessionController {
   private async startBotChat(requestId: string, state: SessionState): Promise<void> {
     if (state.coordinator) {
       if (state.coordinator.title && !state.chatId) await this.resolveCoordinatorChat(state, state.coordinator.title);
-      const verified = await this.verifyBotChatRemote(state, true);
+      const verified = await this.verifyBotChatRemote(state, true, true);
       if (!verified.ok) throw new BridgeError(ErrorCodes.remote_gone, verified.detail);
+      this.upgradeCoordinatorRules(state);
       await this.ensureBotChatRun(state);
       state.status = 'ready';
       state.remoteGone = false;
@@ -667,6 +680,7 @@ export class SessionController {
           }
           chatLock.write(pending);
           state.chatId = state.coordinatorChatId = chatId;
+          state.coordinatorTitlePending = true;
           this.save(state);
           lock.clear();
         } finally {
@@ -687,14 +701,29 @@ export class SessionController {
     return chatId;
   }
 
-  private async verifyBotChatRemote(state: SessionState, reopenClosed = false): Promise<{ ok: boolean; detail: string }> {
+  private async verifyBotChatRemote(state: SessionState, reopenClosed = false, refreshTitle = false): Promise<{ ok: boolean; detail: string }> {
     if (state.status === 'closed') return { ok: false, detail: 'the session was closed by cancel' };
     if (!state.botName || !state.chatId) return { ok: false, detail: 'bot-chat state is missing botName or chatId' };
     const rows = await this.deps.adapter.botChats(state.botName, true);
     const row = findBotChatById(rows, state.chatId);
     if (!row) return { ok: false, detail: `bot chat ${state.chatId} is no longer listed in Orca` };
     if (state.coordinator) {
-      if (row.home === false && row.closed === false) return { ok: true, detail: '' };
+      if (row.home === false && row.closed === false) {
+        const title = state.coordinator.title;
+        if (refreshTitle && title && row.title === title) {
+          delete state.coordinatorTitlePending;
+        } else if (refreshTitle && title && (titleMatches(row.title, title) || state.coordinatorTitlePending)) {
+          // Binding was saved before this cosmetic mutation. On a lost reply,
+          // the next start/resume reads the name and can set it again by UUID.
+          try {
+            await this.deps.adapter.chatRename(state.chatId, title);
+            delete state.coordinatorTitlePending;
+          } catch (error) {
+            this.deps.logger.warn('coordinator chat rename was not confirmed; keeping its existing binding', { message: String(error) });
+          }
+        }
+        return { ok: true, detail: '' };
+      }
       return { ok: false, detail: `coordinator chat ${state.chatId} must be a verified open non-Home chat` };
     }
     if (reopenClosed && row.closed === true) {
@@ -1011,7 +1040,7 @@ export class SessionController {
     }
     const verified = state.coordinator && mode === 'close-control'
       ? { ok: true, detail: '' }
-      : await this.verifyBotChatRemote(state);
+      : await this.verifyBotChatRemote(state, false, true);
     if (mode === 'close-control') {
       this.state = state;
       state.controlOnly = true;
@@ -1024,6 +1053,7 @@ export class SessionController {
     }
     if (!verified.ok) throw new BridgeError(ErrorCodes.remote_gone, verified.detail);
     this.state = state;
+    this.upgradeCoordinatorRules(state);
     state.status = 'ready';
     state.remoteGone = false;
     this.save(state);
@@ -1187,6 +1217,10 @@ export class SessionController {
       return;
     }
     const pending = state.lastTurn;
+    if (pending?.turnId !== turnId && state.coordinatorRequests?.some((entry) => entry.turnId === turnId)) {
+      this.fail({ requestId, turnId, code: 'turn_refused', message: 'this coordinator turn already sent its question; refusing to send it again' });
+      return;
+    }
     const hash = contentHash(content);
     if (pending && pending.turnId === turnId) {
       if (pending.contentHash !== hash) {
@@ -1280,8 +1314,6 @@ export class SessionController {
       }
       const reply = await this.awaitBotChatReply(state, turnId, messageId, active.abort.signal);
       coordinatorLock?.clear();
-      unlock?.();
-      unlock = undefined;
       // No progress or tool activity may follow the turn's terminal event.
       stopProgress();
       this.clearBotChatProgressState(turnId);
@@ -1289,6 +1321,8 @@ export class SessionController {
       delete state.lastTurn;
       state.status = 'ready';
       this.save(state);
+      unlock?.();
+      unlock = undefined;
       // Release the turn before the transcript refresh so an immediate next
       // turn is not refused as busy while the inbox is read.
       if (this.activeTurn === active) this.activeTurn = undefined;
@@ -1481,7 +1515,7 @@ export class SessionController {
         chat: chatId,
         subject: botChatTurnSubject(turnId),
         body: state.coordinator
-          ? coordinatorTurnBody(state, turnId, this.deps.config.coordinatorRules!, botChatTurnBody(content, trustedCaller))
+          ? coordinatorTurnBody(state, turnId, this.deps.config.coordinatorRules!, botChatTurnBody(content, trustedCaller), protocol)
           : botChatTurnBody(content, trustedCaller, protocol),
         run: runId,
         ...(turn.retryRequestId ? { retryRequest: turn.retryRequestId } : {}),
@@ -1577,11 +1611,28 @@ export class SessionController {
 
   private async awaitCoordinatorReply(state: SessionState, turnId: string, messageId: string, signal: AbortSignal): Promise<string> {
     const deadline = Date.now() + this.deps.config.maxTurnWaitS * 1000;
+    const turn = state.lastTurn;
+    const expected = turn?.turnId === turnId && turn.messageId === messageId && turn.requestTag
+      ? { runId: state.runId!, chatId: state.chatId!, turnId, generation: state.generation, requestTag: turn.requestTag }
+      : undefined;
     for (;;) {
       signal.throwIfAborted();
       const inbox = await this.deps.adapter.orchestrationInbox(state.runId!, { full: true, limit: 1000, signal });
       const reply = coordinatorReply(inbox, state, turnId, messageId);
       if (reply?.body !== undefined) return reply.body;
+      // Full inbox records carry routing fields that compact check omits.
+      // A final in the same snapshot fences all as-yet undisplayed updates.
+      if (expected && turn && !signal.aborted && this.activeTurn?.abort.signal === signal) {
+        const hashes = turn.coordinatorProgressHashes ??= [];
+        for (const body of coordinatorProgress(inbox, expected, messageId)) {
+          if (hashes.length >= COORDINATOR_PROGRESS_LIMIT) break;
+          const hash = contentHash(body);
+          if (hashes.includes(hash)) continue;
+          hashes.push(hash);
+          this.save(state);
+          this.deps.emit(progressEvent(turnId, formatProgressEventContent(body)));
+        }
+      }
       const remaining = deadline - Date.now();
       if (remaining <= 0) throw new BridgeError(ErrorCodes.turn_timeout, 'no source-correlated formal coordinator answer within wait budget', {
         status: 'ambiguous', retryable: true,

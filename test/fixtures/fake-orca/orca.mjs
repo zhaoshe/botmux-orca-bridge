@@ -232,12 +232,12 @@ function parseStringArrayEnv(name) {
   }
 }
 
-function parseBotChatProtocol(body) {
+function parseBotChatProtocol(body, tag = 'botmux_bridge_protocol') {
   if (typeof body !== 'string') return undefined;
-  const open = body.indexOf('<botmux_bridge_protocol');
+  const open = body.indexOf(`<${tag}`);
   if (open === -1) return undefined;
   const openEnd = body.indexOf('>', open);
-  const close = body.indexOf('</botmux_bridge_protocol>', openEnd + 1);
+  const close = body.indexOf(`</${tag}>`, openEnd + 1);
   if (openEnd === -1 || close === -1) return undefined;
   const block = body.slice(openEnd + 1, close);
   const line = block.split('\n').map((candidate) => candidate.trim()).find((candidate) => candidate.startsWith('{'));
@@ -475,7 +475,8 @@ function dispatch(args, world) {
       : (process.env.FAKE_ORCA_TURN_REPLY_DELAY_MS ?? process.env.FAKE_ORCA_BOT_REPLY_DELAY_MS ?? 0));
     const replyBody = process.env.FAKE_ORCA_BOT_REPLY_TEXT
       ?? (process.env.FAKE_ORCA_BOT_REPLY_ECHO === '1' ? `Echo: ${body}` : 'pong');
-    const protocol = chatArg === 'new' ? undefined : parseBotChatProtocol(body);
+    const coordinator = chatArg === 'new' ? undefined : parseBotChatProtocol(body, 'botmux_coordinator_progress');
+    const protocol = chatArg === 'new' || coordinator ? undefined : parseBotChatProtocol(body);
     const structured = !!protocol && process.env.FAKE_ORCA_BOT_REPLY_PROTOCOL !== 'legacy';
     const sentAt = Date.now();
     const makeLegacyReply = (text) => ({
@@ -539,7 +540,35 @@ function dispatch(args, world) {
         });
       });
     };
-    if (structured) {
+    if (coordinator) {
+      const makeProgress = (text) => {
+        const mail = makeLegacyReply(text);
+        mail.subject = 'botmux coordinator progress';
+        mail.payload = {
+          schema: 'botmux-orca-bridge.coordinator-progress.v1', kind: 'progress',
+          chatId: coordinator.chatId, turnId: coordinator.turnId, generation: coordinator.generation,
+          requestTag: coordinator.requestTag,
+        };
+        return mail;
+      };
+      const updates = parseStringArrayEnv('FAKE_ORCA_COORDINATOR_PROGRESS');
+      for (const [i, text] of updates.entries()) {
+        scheduleMessage(makeProgress(text), false, sentAt + Math.round(delay * (i + 1) / (updates.length + 1)));
+      }
+      if (process.env.FAKE_ORCA_EARLY_ENDED_NOTICE === '1') {
+        pushOrchestrationMessage(world, {
+          ...makeLegacyReply('ended its turn without answering your question'), payload: { requestId: messageId },
+        });
+      }
+      scheduleMessage(makeLegacyReply(replyBody), true, sentAt + delay);
+      const late = process.env.FAKE_ORCA_LATE_COORDINATOR_PROGRESS;
+      if (late) {
+        const lateAt = sentAt + delay + (late === 'same-batch' ? 0 : 100);
+        scheduleMessage(makeProgress('LATE_PROGRESS'), false, lateAt);
+        scheduleMessage(makeLegacyReply(replyBody), false, lateAt);
+      }
+      scheduleChatGrowth();
+    } else if (structured) {
       const beforeFinal = [];
       const legacyProgressText = process.env.FAKE_ORCA_BOT_LEGACY_PROGRESS_TEXT;
       if (legacyProgressText) beforeFinal.push({ message: makeLegacyReply(legacyProgressText), updateChat: false });
@@ -663,6 +692,16 @@ function dispatch(args, world) {
       .reverse()
       .slice(0, limit);
     return { messages: messages.map((message) => publicInboxMail(message, full)), count: messages.length };
+  }
+  if (group === 'chat' && action === 'rename') {
+    if (process.env.FAKE_ORCA_CHAT_RENAME_FAIL === '1') fail('incompatible_runtime', 'Cannot rename chats');
+    const chatId = normalizeChatId(flag(args, '--session') ?? '');
+    const name = flag(args, '--name');
+    const chat = world.botChats.find((candidate) => candidate.id === chatId && !candidate.closed && !candidate.home);
+    if (!chat || !name) fail('invalid_argument', 'Expected an open chat ID and name');
+    chat.title = name;
+    if (shouldLoseReply(world, ['chat-rename'])) return lostReply('transport failure after rename');
+    return { applied: true, name };
   }
   if (group === 'bot' && action === 'chats') {
     if (rest[0] === 'open') {

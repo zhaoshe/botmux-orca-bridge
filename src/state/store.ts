@@ -15,6 +15,8 @@ export interface LastTurn {
   requestTag?: string;
   /** Present on protocol-v1 bot-chat turns; absent on pre-protocol turns. */
   protocolVersion?: 1;
+  /** Persisted before reporting progress so retries never replay displayed updates. */
+  coordinatorProgressHashes?: string[];
   phase: TurnPhase;
   contentHash: string;
   attempts: number;
@@ -32,6 +34,7 @@ export interface SessionState {
   botName?: string;
   coordinator?: CoordinatorRoute;
   coordinatorChatId?: string;
+  coordinatorTitlePending?: true;
   coordinatorRequests?: Array<{ turnId: string; messageId: string; contentHash: string; displayText: string }>;
   runId?: string;
   runCreateRetryId?: string;
@@ -163,6 +166,11 @@ function validateState(value: unknown): SessionState {
     if (phase !== 'ack' && phase !== 'sending' && phase !== 'waiting' && phase !== 'reading') {
       throw new BridgeError(ErrorCodes.state_corrupt, 'lastTurn has an invalid phase');
     }
+    const hashes = turn.coordinatorProgressHashes;
+    if (hashes !== undefined && (!Array.isArray(hashes) || hashes.length > 32
+      || hashes.some((hash) => typeof hash !== 'string' || !/^[a-f0-9]{32}$/.test(hash)))) {
+      throw new BridgeError(ErrorCodes.state_corrupt, 'lastTurn has invalid coordinator progress receipts');
+    }
     lastTurn = {
       turnId: turn.turnId,
       phase,
@@ -174,6 +182,7 @@ function validateState(value: unknown): SessionState {
       ...(typeof turn.messageId === 'string' ? { messageId: turn.messageId } : {}),
       ...(typeof turn.requestTag === 'string' && turn.requestTag.length > 0 ? { requestTag: turn.requestTag } : {}),
       ...(turn.protocolVersion === 1 ? { protocolVersion: 1 as const } : {}),
+      ...(hashes !== undefined ? { coordinatorProgressHashes: hashes } : {}),
     };
   }
   let openingAttempts: number | undefined;
@@ -229,6 +238,7 @@ function validateState(value: unknown): SessionState {
     if (typeof raw.coordinatorChatId === 'string' && CHAT_UUID.test(raw.coordinatorChatId)) {
       state.coordinatorChatId = raw.coordinatorChatId;
     }
+    if (raw.coordinatorTitlePending === true) state.coordinatorTitlePending = true;
     if (raw.coordinatorRequests !== undefined) {
       if (!Array.isArray(raw.coordinatorRequests) || raw.coordinatorRequests.length > 200
         || raw.coordinatorRequests.some((entry) => !entry || typeof entry.turnId !== 'string'

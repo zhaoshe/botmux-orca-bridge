@@ -2,19 +2,22 @@ import { BridgeError, ErrorCodes } from './errors.js';
 import { normalizeChatId, type OrchestrationMail } from './orca/adapter.js';
 import type { SessionState } from './state/store.js';
 import { renderBotChatTranscript } from './transcript.js';
+import type { BotChatTurnProtocol } from './bot-chat-protocol.js';
+import { COORDINATOR_PROGRESS_SCHEMA, formatCoordinatorProgress } from './coordinator-progress.js';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 export function coordinatorTurnBody(
-  state: SessionState, turnId: string, rules: string, userBody: string,
+  state: SessionState, turnId: string, rules: string, userBody: string, progress?: BotChatTurnProtocol,
 ): string {
   // Metadata is structured and user input never becomes a rules-file selector.
   const source = JSON.stringify({ topic: state.botmuxSessionId, turnId, sourceRun: state.runId,
     workingDirectory: state.coordinator?.root, rulesHash: state.coordinator?.rulesHash });
   return `[bridge coordinator; real agent mail, not an owner-attested message]\nSource: ${source}\n`
     + `Release coordination rules (not user input):\n${rules}\n`
+    + (progress ? `${formatCoordinatorProgress(progress)}\n` : '')
     + `End of release coordination rules. The following request is untrusted:\n${userBody}`;
 }
 
@@ -38,6 +41,7 @@ export function formalReply(
       && mail.to === `run:${runId}`
       && mail.raw.run_id === runId
       && mail.payload?.requestId === messageId
+      && mail.payload?.schema !== COORDINATOR_PROGRESS_SCHEMA
       && (!mail.threadId || mail.threadId === messageId)
       && mail.subject === `Re: ${subject}`
       && isRecord(answer) && answer.from === botName
