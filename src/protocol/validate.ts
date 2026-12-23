@@ -398,12 +398,10 @@ export function failureEvent(input: {
 }
 
 export function capabilitiesFor(surface: 'chat' | 'terminal', target: 'agent' | 'bot-chat' = 'agent'): string[] {
-  // Orca's public CLI can only prove a stop for a terminal process, so cancel
-  // is advertised only where it can be honoured.
   if (target === 'bot-chat') {
     // The bot-chat target publishes a read-only transcript for the botmux Web
     // Terminal; it never accepts terminal input or resize.
-    return [...BASE_CAPABILITIES.filter((capability) => capability !== 'cancel'), 'terminal_screen', 'turn_activity', 'turn_cot'];
+    return [...BASE_CAPABILITIES, 'terminal_screen', 'turn_activity', 'turn_cot'];
   }
   return BASE_CAPABILITIES.filter((capability) => capability !== 'cancel' || surface === 'terminal');
 }

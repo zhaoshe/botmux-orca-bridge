@@ -836,7 +836,7 @@ function dispatch(args, world) {
     }
     const chat = world.botChats.find((candidate) => normalizeChatId(candidate.id) === id);
     if (!chat) fail('not_found', `no agent ${id}`);
-    return { orcaSessionId: chat.id, entries: chatEntriesForRead(chat).slice(-limit), state: 'done' };
+    return { orcaSessionId: chat.id, entries: chatEntriesForRead(chat).slice(-limit), state: process.env.FAKE_ORCA_BOT_CHAT_STATE ?? 'done' };
   }
   if (group === 'terminal' && action === 'send') {
     const retryRequest = flag(args, '--retry-request');

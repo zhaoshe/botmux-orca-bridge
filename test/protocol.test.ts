@@ -61,10 +61,10 @@ test('failure events only carry host-safe codes', () => {
   assert.throws(() => failureEvent({ code: 'Bad Code', message: 'x', status: 'failed', retryable: false }));
 });
 
-test('cancel is only advertised where a stop can be proven', () => {
+test('cancel is advertised for terminal agents and bot-chat', () => {
   assert.ok(capabilitiesFor('terminal').includes('cancel'));
   assert.ok(!capabilitiesFor('chat').includes('cancel'));
-  assert.ok(!capabilitiesFor('terminal', 'bot-chat').includes('cancel'));
+  assert.ok(capabilitiesFor('terminal', 'bot-chat').includes('cancel'));
   for (const capability of ['start', 'resume', 'turn', 'detach', 'reattach', 'status']) {
     assert.ok(capabilitiesFor('chat').includes(capability));
     assert.ok(capabilitiesFor('terminal', 'bot-chat').includes(capability));
@@ -75,7 +75,7 @@ test('only bot-chat advertises terminal_screen and turn display capabilities', (
   assert.deepEqual(capabilitiesFor('chat'), ['start', 'resume', 'turn', 'detach', 'reattach', 'status']);
   assert.deepEqual(capabilitiesFor('terminal'), ['start', 'resume', 'turn', 'cancel', 'detach', 'reattach', 'status']);
   for (const surface of ['chat', 'terminal'] as const) {
-    assert.deepEqual(capabilitiesFor(surface, 'bot-chat'), ['start', 'resume', 'turn', 'detach', 'reattach', 'status', 'terminal_screen', 'turn_activity', 'turn_cot']);
+    assert.deepEqual(capabilitiesFor(surface, 'bot-chat'), ['start', 'resume', 'turn', 'cancel', 'detach', 'reattach', 'status', 'terminal_screen', 'turn_activity', 'turn_cot']);
     assert.ok(!capabilitiesFor(surface).includes('terminal_screen'));
     assert.ok(!capabilitiesFor(surface, 'bot-chat').includes('terminal_input'));
     assert.ok(!capabilitiesFor(surface, 'bot-chat').includes('terminal_resize'));

@@ -20,9 +20,9 @@ src/errors.ts           structured error codes
 src/config.ts           environment parsing with range checks
 ```
 
-Commands are processed in arrival order through a promise queue. A `turn` returns after its `busy` acknowledgement and continues in the background, so `cancel` (agent terminal only) and `detach` can run while the turn is in flight.
+Commands are processed in arrival order through a promise queue. A `turn` returns after its `busy` acknowledgement and continues in the background, so `cancel` and `detach` can run while the turn is in flight.
 
-Each in-flight turn owns an `AbortController`, and every wait loop checks it before each call. `detach` waits for the turn up to `ORCA_BRIDGE_DRAIN_TIMEOUT_S`, then aborts the controller, which stops the local `orca agent wait`, `orca terminal wait` or `orca orchestration check --wait` process; the abandoned turn reports no `final`. Agent `cancel` aborts only after the close receipt proves the stop, so a refused close leaves the turn waiting normally instead of spinning on an aborted signal. Bot-chat has no cancel path.
+Each in-flight turn owns an `AbortController`, and every wait loop checks it before each call. `detach` waits for the turn up to `ORCA_BRIDGE_DRAIN_TIMEOUT_S`, then aborts the controller, which stops the local `orca agent wait`, `orca terminal wait` or `orca orchestration check --wait` process; the abandoned turn reports no `final`. Terminal agent `cancel` aborts only after the close receipt proves the stop, so a refused close leaves the turn waiting normally instead of spinning on an aborted signal. Bot-chat `cancel` never aborts a turn: it closes the bridge session only if no local turn is active and `orca agent read` reports a non-working state.
 
 ## State mapping
 

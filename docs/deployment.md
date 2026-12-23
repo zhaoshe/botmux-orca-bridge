@@ -24,9 +24,8 @@ Run the botmux daemon, this provider and the Orca runtime on one machine. Creati
 }
 ```
 
-Keep `cancel` out of `remoteRunner.requiredCapabilities` for this target. The
-provider never advertises it, because the public Orca CLI cannot stop a Bot
-turn.
+The bot-chat target advertises `cancel`, so you can include it in
+`remoteRunner.requiredCapabilities`. Cancellation only closes idle bridge sessions.
 
 ### Terminal identity
 
@@ -73,8 +72,9 @@ Bot-chat mode makes the bridge a privilege channel:
   chat through `bot chats --all` and returns the same generation. `rebuild`
   creates a new chat in the same Run and advances the generation; the old chat
   remains in Orca as history.
-- There is no bridge `cancel` for a Bot turn. Stop or close the work in Orca if
-  a person needs to intervene.
+- `cancel` leaves the Orca chat intact. An active turn or unavailable turn
+  state is a retryable failure. Wait for the turn to finish or intervene in
+  Orca before retrying.
 
 The live CLI shapes and caveats that informed this section are recorded in
 [docs/bot-chat-spike.md](bot-chat-spike.md).

@@ -545,6 +545,7 @@ export class SessionController {
   }
 
   private async verifyBotChatRemote(state: SessionState, reopenClosed = false): Promise<{ ok: boolean; detail: string }> {
+    if (state.status === 'closed') return { ok: false, detail: 'the session was closed by cancel' };
     if (!state.botName || !state.chatId) return { ok: false, detail: 'bot-chat state is missing botName or chatId' };
     const rows = await this.deps.adapter.botChats(state.botName, true);
     const row = findBotChatById(rows, state.chatId);
@@ -836,6 +837,10 @@ export class SessionController {
   private async resumeBotChat(requestId: string, state: SessionState, mode: NonNullable<Extract<Command, { type: 'resume' }>['resumeMode']>): Promise<void> {
     if (mode === 'rebuild') {
       await this.rebuildBotChat(requestId, state);
+      return;
+    }
+    if (mode === 'close-control' && state.status === 'closed') {
+      this.deps.emit(readyEvent(requestId, this.toBackendState(state)));
       return;
     }
     const verified = await this.verifyBotChatRemote(state);
@@ -1520,8 +1525,7 @@ export class SessionController {
       return;
     }
     if (state.target === 'bot-chat' || this.deps.config.target === 'bot-chat') {
-      this.fail({ requestId, code: 'cancel_unsupported', message: 'Orca\'s public CLI cannot stop a Bot turn; cancel is not offered for bot-chat sessions' });
-      return;
+      return this.cancelBotChat(requestId, state);
     }
     const active = this.activeTurn;
     if (state.actualSurface !== 'terminal' || !state.orcaTerminalHandle) {
@@ -1559,6 +1563,40 @@ export class SessionController {
     } catch (error) {
       this.failFrom(error, requestId);
     }
+  }
+
+  private async cancelBotChat(requestId: string, state: SessionState): Promise<void> {
+    if (state.status !== 'closed') {
+      if (this.activeTurn) {
+        this.fail({ requestId, code: 'cancel_unsupported', message: 'Orca\'s public CLI cannot stop an active Bot turn', retryable: true });
+        return;
+      }
+      if (!state.chatId) {
+        this.fail({ requestId, code: 'cancel_unproven', message: 'bot-chat session has no chat ID to check', retryable: true });
+        return;
+      }
+      let chatState: string | undefined;
+      try {
+        chatState = (await this.deps.adapter.agentRead(state.chatId, 1)).state;
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        this.fail({ requestId, code: 'cancel_unproven', message, retryable: true });
+        return;
+      }
+      if (chatState === 'working') {
+        this.fail({ requestId, code: 'cancel_unsupported', message: 'Orca\'s public CLI cannot stop an active Bot turn', retryable: true });
+        return;
+      }
+      if (!chatState) {
+        this.fail({ requestId, code: 'cancel_unproven', message: 'Orca did not report the Bot turn state', retryable: true });
+        return;
+      }
+      state.status = 'closed';
+      state.remoteGone = true;
+      delete state.lastTurn;
+      this.save(state);
+    }
+    this.deps.emit(statusEvent(requestId, 'closed', this.toBackendState(state)));
   }
 
   // ---------------------------------------------------------------- detach / reattach / status

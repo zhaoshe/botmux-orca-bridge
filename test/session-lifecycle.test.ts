@@ -705,20 +705,23 @@ function botQuestions(h: Harness): Array<{ id: string; from: string; to: string;
   return h.world().orchestrationMessages.filter((message) => message.type === 'question');
 }
 
-test('bot-chat handshake advertises no cancel even on a terminal surface, and status has no side effects', async () => {
+test('bot-chat advertises cancel and closes an idle session without closing the Orca chat', async () => {
   const h = new Harness({ target: 'bot-chat', surface: 'terminal' });
+  let state: Extract<Event, { type: 'ready' }>['state'];
   try {
     h.send(hello('h1'));
     const helloEvent = await h.next((event) => event.type === 'hello');
     assert.equal(helloEvent.type, 'hello');
     if (helloEvent.type === 'hello') {
-      assert.ok(!helloEvent.capabilities.includes('cancel'));
+      assert.ok(helloEvent.capabilities.includes('cancel'));
       assert.ok(helloEvent.capabilities.includes('turn'));
       assert.ok(helloEvent.capabilities.includes('terminal_screen'));
       assert.ok(!helloEvent.capabilities.includes('terminal_input'));
     }
     h.send(start('s1', h.repoDir));
-    await h.next((event) => event.type === 'ready');
+    const ready = await h.next((event) => event.type === 'ready');
+    assert.equal(ready.type, 'ready');
+    state = ready.state;
     await h.next((event) => event.type === 'terminal_screen');
     const callsBeforeStatus = h.world().calls.length;
     h.send({ type: 'status', requestId: 'st1' });
@@ -726,12 +729,63 @@ test('bot-chat handshake advertises no cancel even on a terminal surface, and st
     assert.equal(status.type, 'status');
     assert.equal(h.world().calls.length, callsBeforeStatus, 'status must not call Orca');
     h.send({ type: 'cancel', requestId: 'c1' });
-    const failure = await h.next((event) => event.type === 'failure' && event.requestId === 'c1');
-    if (failure.type === 'failure') assert.equal(failure.code, 'cancel_unsupported');
+    const closed = await h.next((event) => 'requestId' in event && event.requestId === 'c1');
+    assert.equal(closed.type, 'status');
+    assert.equal(closed.status, 'closed');
+    assert.deepEqual(closed.state, state);
+    assert.deepEqual(h.world().calls.slice(callsBeforeStatus).map((call) => call.args.slice(0, 2)), [['agent', 'read']]);
+    const dir = join(h.dir, 'state');
+    const saved = JSON.parse(readFileSync(join(dir, readdirSync(dir)[0]!), 'utf8'));
+    assert.equal(saved.status, 'closed');
+    assert.equal(saved.remoteGone, true);
+    assert.equal(saved.lastTurn, undefined);
   } finally {
     await h.close();
   }
+
+  const control = new Harness({ target: 'bot-chat', surface: 'terminal', dir: h.dir });
+  try {
+    const callsBeforeRetry = control.world().calls.length;
+    control.send({ type: 'resume', requestId: 'rs1', sessionId: 's1', cwd: h.repoDir, state, resumeMode: 'close-control' });
+    await control.next((event) => event.type === 'ready');
+    control.send({ type: 'cancel', requestId: 'c2' });
+    const closed = await control.next((event) => 'requestId' in event && event.requestId === 'c2');
+    assert.equal(closed.type, 'status');
+    assert.equal(closed.status, 'closed');
+    assert.equal(control.world().calls.length, callsBeforeRetry, 'already closed sessions need no Orca call');
+  } finally {
+    await control.close();
+  }
 });
+
+for (const [env, code] of [
+  [{ FAKE_ORCA_BOT_CHAT_STATE: 'working' }, 'cancel_unsupported'],
+  [{ FAKE_ORCA_BOT_CHAT_STATE: '' }, 'cancel_unproven'],
+  [{ FAKE_ORCA_AGENT_READ_FAIL: '1' }, 'cancel_unproven'],
+] as const) {
+  test(`bot-chat cancel preserves the session with ${JSON.stringify(env)}`, async () => {
+    const h = new Harness({ target: 'bot-chat', env });
+    try {
+      h.send(hello('h1'));
+      await h.next((event) => event.type === 'hello');
+      h.send(start('s1', h.repoDir));
+      await h.next((event) => event.type === 'ready');
+      await h.next((event) => event.type === 'terminal_screen');
+      h.send({ type: 'cancel', requestId: 'c1' });
+      const failure = await h.next((event) => 'requestId' in event && event.requestId === 'c1');
+      assert.equal(failure.type, 'failure');
+      assert.equal(failure.code, code);
+      assert.equal(failure.status, 'failed');
+      assert.equal(failure.retryable, true);
+      const dir = join(h.dir, 'state');
+      const saved = JSON.parse(readFileSync(join(dir, readdirSync(dir)[0]!), 'utf8'));
+      assert.equal(saved.status, 'ready');
+      assert.notEqual(saved.remoteGone, true);
+    } finally {
+      await h.close();
+    }
+  });
+}
 
 test('bot-chat start creates a Run and a chat; a turn returns the bot reply as final', async () => {
   const h = new Harness({ target: 'bot-chat', env: { FAKE_ORCA_BOT_REPLY_TEXT: 'pong' } });

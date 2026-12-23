@@ -29,7 +29,7 @@ Logs go to stderr as JSON lines. Prompt text passed to `--prompt`, `--text` or
 - A bot-chat start or turn whose send outcome cannot be proven is refused rather than resent. Title or inbox reconciliation must prove the existing chat/question before the bridge proceeds.
 - A turn whose outcome cannot be attributed (`shared`, `unproven`) ends in `ambiguous`, never in a fabricated `final`.
 - A chat `cancel` is refused because no public Orca CLI can prove the stop.
-- A bot-chat `cancel` is refused and never advertised because the public Orca CLI cannot stop a Bot turn.
+- A bot-chat `cancel` closes only the bridge session and only when there is no active bridge turn and Orca reports a non-working turn state. Otherwise it fails without changing session state, and the failure is retryable.
 - A terminal `cancel` is only reported `closed` after `orca terminal show` reports `exited`.
 
 ## Deployment guidance

@@ -6,7 +6,7 @@ botmux keeps doing what it is good at: IM routing, groups and topics, per-user p
 
 ## Status
 
-Early, same-host only. The default `agent` target implements the base capability set `start`, `resume`, `turn`, `detach`, `reattach` and `status`, plus `cancel` where a stop can be proven. The opt-in `bot-chat` target maps the session to an Orca Bot chat, never advertises `cancel`, and advertises `terminal_screen` so the botmux Web Terminal shows a read-only transcript of the Orca conversation. See [Limitations](#limitations) before deploying.
+Early, same-host only. The default `agent` target implements `start`, `resume`, `turn`, `detach`, `reattach` and `status`, plus `cancel` for terminal sessions. The opt-in `bot-chat` target maps the session to an Orca Bot chat, supports `cancel` for idle sessions, and advertises `terminal_screen` so the botmux Web Terminal shows a read-only transcript of the Orca conversation. See [Limitations](#limitations) before deploying.
 
 ## How it fits
 
@@ -64,10 +64,10 @@ Field names follow the botmux version you run; this is the shape the provider ex
 }
 ```
 
-In agent mode, add `"cancel"` to `requiredCapabilities` only when `ORCA_BRIDGE_SURFACE` is `terminal`. A chat surface does not advertise `cancel`, so a handshake that requires it fails closed instead of promising a stop the public Orca CLI cannot prove. The bot-chat target never advertises `cancel`.
+In agent mode, add `"cancel"` to `requiredCapabilities` only when `ORCA_BRIDGE_SURFACE` is `terminal`. A chat surface does not advertise `cancel`, so a handshake that requires it fails closed instead of promising a stop the public Orca CLI cannot prove.
 
-For the opt-in bot-chat target, replace the env block and keep `cancel` out of
-`requiredCapabilities`:
+For the opt-in bot-chat target, replace the env block. This target advertises
+`cancel` regardless of `ORCA_BRIDGE_SURFACE`:
 
 ```json
 {
@@ -113,7 +113,7 @@ its Run; see [docs/deployment.md](docs/deployment.md).
 - Bot-chat `progress`: after the `status: busy` acknowledgement, the bridge polls `orca agent read <chatId> --limit 100` for new transcript entries. Protocol-v1 turns use visible assistant messages as a fallback to structured progress. Polled text has a 64 KB or 100-entry limit; read failures only log, and polling stops at the turn's terminal event.
 - Bot-chat `turn_activity` and `turn_cot`: botmux 3.86.0 uses these events to show tool activity in the card. The same poll emits a category for each new tool and an append-only snapshot of call names and completion markers (up to 64 calls and their results). No private reasoning, arguments, or tool output is included. Orca exposes no call IDs, so tracking is best effort across the newest 100 entries; calls missed between polls cannot be recovered.
 - Bot-chat `terminal_screen`: after `ready` on `start` and `resume`, and after every turn's `final`, the bridge reads `orca orchestration inbox --run <runId> --full --limit 200` and `orca agent read <chatId> --limit 100`, then publishes a compact text transcript. The Run mail section has a header with bot, chat and Run, then one time-and-sender block per message; question bodies use `<user_message>` when present and otherwise drop botmux's hidden envelope blocks and `[botmux IM sender (untrusted): ...]` prefix, and the opening message becomes a short session line. A second `--- Orca chat 记录（最近 N 条）---` section follows with the Orca chat's own entries: tool calls as `[tool <name>: <state>]`, messages as `<role>: <text>`, and other entries in `orca agent read`'s text form. The combined snapshot keeps the newest content within about 200 KB, caps long lines, and uses `generation` from the current backend state with a strictly increasing `sequence` persisted across restarts. If the inbox or agent read fails or returns nothing, a short explanatory line is shown instead of failing the turn.
-- Agent `cancel` closes the terminal and verifies `exited` through `orca terminal show`. It never deletes the worktree. Bot-chat never advertises `cancel` and refuses it with `cancel_unsupported`, because the public Orca CLI cannot stop a Bot turn.
+- Agent `cancel` closes the terminal and verifies the stop. It never deletes the worktree. Bot-chat `cancel` closes the bridge session when no local turn is active and `orca agent read` reports a non-working state, leaving the Orca chat intact. Active or unverified turns yield a retryable failure.
 - `detach` waits up to the drain timeout for the active turn, keeps the Orca session or Bot chat, and reports `detached`. Agent `reattach` verifies the worktree and session still exist; bot-chat `reattach` verifies the chat through `bot chats --all`. Both report `ready` with the same generation.
 - Agent `resume` with `rebuild` advances the generation and creates a new worktree and session. Bot-chat `rebuild` advances the generation and opens a new chat in the same Run, leaving the old chat in Orca as history. `close-control` only rehydrates for `cancel` and refuses turns. A generation, target or lineage mismatch fails closed.
 - State is one JSON file per botmux session, written atomically with mode 0600. It stores ids, generation and a bounded content hash, never prompts or credentials.
@@ -133,7 +133,7 @@ Tests run against `test/fixtures/fake-orca/orca.mjs`, a deterministic stand-in f
 ## Limitations
 
 - Same host only. The botmux daemon, this provider and the Orca runtime must run on one machine; cross-host relay is left for a later phase.
-- `cancel` is only available for terminal agent sessions. Orca's public CLI has no verifiable stop for a chat turn or a Bot turn, so chat and bot-chat sessions do not advertise it.
+- `cancel` cannot interrupt an Orca Bot turn. It closes only an idle bot-chat bridge session; chat-surface agent sessions do not support `cancel`.
 - Bot-chat mode requires a live Orca terminal identity (`ORCA_TERMINAL_HANDLE`); `run-create` and `check --run` are bound to that terminal, and a bare process without one fails with `no_active_sender_terminal`. Give each concurrent provider its own terminal identity.
 - Bot-chat mode is a privilege channel. Botmux's `allowedUsers` is the only admission gate on the IM side, and the configured Bot's "Who can ask" behaviour for Run mail must be verified before deployment. The bridge prefixes the host-attested `trustedCaller` identity, but that prefix is untrusted input to the Bot and is not an authorization check.
 - In bot-chat mode the Bot owns worktrees and workers. The bridge never creates, cancels or removes them, and botmux's own worktree commands should stay disabled so two lifecycles do not stack.
