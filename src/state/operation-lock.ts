@@ -187,4 +187,3 @@ export function defaultIsAlive(pid: number): boolean {
 export function lockPathFor(dir: string, keyHash: string): string {
   return join(dir, 'source-locks', `op-${createHash('sha256').update(keyHash).digest('hex')}.lock`);
 }
-

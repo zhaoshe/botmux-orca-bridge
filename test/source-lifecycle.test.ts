@@ -546,11 +546,23 @@ test('closed or missing mapped chats and unknown receipts fail closed without re
 });
 
 test('independent sources run concurrently while requests to one mapped chat queue with bounded waits', async () => {
+  const concurrencyDir = mkdtempSync(join(tmpdir(), 'bridge-concurrency-'));
+  const releaseAFinal = join(concurrencyDir, 'release-a-final');
   const hA = new SourceHarness({ sessionId: 's-conc-a', context: groupA,
-    env: { FAKE_ORCA_TURN_REPLY_DELAY_MS: '2600', FAKE_ORCA_BOT_REPLY_TEXT: 'A_DONE' } });
-  const hB = new SourceHarness({ sessionId: 's-conc-b', context: groupB, dir: hA.dir,
-    env: { FAKE_ORCA_TURN_REPLY_DELAY_MS: '50', FAKE_ORCA_BOT_REPLY_TEXT: 'B_DONE' } });
-  const hA2 = new SourceHarness({ sessionId: 's-conc-a2', context: groupA, dir: hA.dir,
+    dir: concurrencyDir,
+    world: { holdFinalUntilFile: { path: releaseAFinal, bodyIncludes: 'A_TURN_DONE' } },
+    env: {
+      FAKE_ORCA_TURN_REPLY_DELAY_MS: '100',
+      FAKE_ORCA_BOT_REPLY_TEXT: 'A_READY',
+      FAKE_ORCA_TURN_REPLY_TEXT: 'A_TURN_DONE',
+    } });
+  const hB = new SourceHarness({ sessionId: 's-conc-b', context: groupB, dir: concurrencyDir,
+    env: {
+      FAKE_ORCA_TURN_REPLY_DELAY_MS: '50',
+      FAKE_ORCA_BOT_REPLY_TEXT: 'B_READY',
+      FAKE_ORCA_TURN_REPLY_TEXT: 'B_TURN_DONE',
+    } });
+  const hA2 = new SourceHarness({ sessionId: 's-conc-a2', context: groupA, dir: concurrencyDir,
     env: { ORCA_BRIDGE_SOURCE_LOCK_WAIT_S: '1', FAKE_ORCA_BOT_REPLY_TEXT: 'A2_DONE' } });
   try {
     // Start the two independent sources first, then the second provider for
@@ -564,12 +576,13 @@ test('independent sources run concurrently while requests to one mapped chat que
     await waitForMessage(hA, (m) => m.subject === 'botmux: turn a-turn');
     hB.turn('t1', 'b-turn', 'fast source B', caller());
     const bFinal = await hB.next((e) => e.type === 'final' && e.turnId === 'b-turn');
-    assert.equal(bFinal.type === 'final' && bFinal.content, 'B_DONE');
+    assert.equal(bFinal.type === 'final' && bFinal.content, 'B_TURN_DONE');
     assert.equal(hA.events.some((e) => e.type === 'final'), false, 'source B finished while source A was still running');
     hA2.turn('t1', 'a2-turn', 'same source queue', caller());
     const busy = await hA2.next((e) => e.type === 'failure' && e.turnId === 'a2-turn');
     assert.equal(busy.type === 'failure' && busy.code, 'busy');
     assert.match(busy.type === 'failure' ? busy.message : '', /timed out waiting for coordinator (chat|source)/);
+    writeFileSync(releaseAFinal, 'release');
     await hA.next((e) => e.type === 'final' && e.turnId === 'a-turn');
     hA2.turn('t2', 'a2-turn', 'same source queue', caller());
     await hA2.next((e) => e.type === 'final' && e.turnId === 'a2-turn');

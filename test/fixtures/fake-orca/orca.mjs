@@ -3,7 +3,7 @@
 // State lives in one JSON file so separate invocations share a world and every
 // call is recorded for exactly-once assertions.
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 
 const worldPath = process.env.FAKE_ORCA_WORLD;
 if (!worldPath) {
@@ -179,6 +179,19 @@ function materializeBotReplies(world, currentArgs) {
       remaining.push(entry);
       continue;
     }
+    const worldGate = world.holdFinalUntilFile;
+    const holdFinalFile = typeof worldGate === 'object' && worldGate
+      ? worldGate.path
+      : (worldGate ?? process.env.FAKE_ORCA_HOLD_FINAL_UNTIL_FILE);
+    const holdFinalBodyMatch = typeof worldGate === 'object' && worldGate
+      ? worldGate.bodyIncludes
+      : undefined;
+    const matchesGateBody = !holdFinalBodyMatch
+      || (typeof entry.message?.body === 'string' && entry.message.body.includes(holdFinalBodyMatch));
+    if (holdFinalFile && entry.updateChat === true && matchesGateBody && !existsSync(holdFinalFile)) {
+        remaining.push(entry);
+        continue;
+      }
     // Optional deterministic gate for tests that need the bridge to read the
     // Item and publish its progress before the final arrives. Release only
     // after one further CLI call (the fence inbox read) has happened.
@@ -617,6 +630,7 @@ function dispatch(args, world) {
       : (process.env.FAKE_ORCA_TURN_REPLY_DELAY_MS ?? process.env.FAKE_ORCA_BOT_REPLY_DELAY_MS ?? 0));
     const handoff = chatArg === 'new' ? undefined : parseHandoffEnvelope(body);
     const replyBody = (type === 'handoff' ? process.env.FAKE_ORCA_HANDOFF_REPLY_TEXT : undefined)
+      ?? (chatArg !== 'new' ? process.env.FAKE_ORCA_TURN_REPLY_TEXT : undefined)
       ?? process.env.FAKE_ORCA_BOT_REPLY_TEXT
       ?? (process.env.FAKE_ORCA_BOT_REPLY_ECHO === '1' ? `Echo: ${body}` : 'pong');
     const coordinator = chatArg === 'new' ? undefined : parseBotChatProtocol(body, 'botmux_coordinator_progress');
@@ -793,7 +807,7 @@ function dispatch(args, world) {
           ? process.env.FAKE_ORCA_COORDINATOR_ITEM : undefined, undefined,
         process.env.FAKE_ORCA_HOLD_FINAL_UNTIL_ITEM_EVENTS === '1' && process.env.FAKE_ORCA_COORDINATOR_ITEM
           ? process.env.FAKE_ORCA_COORDINATOR_ITEM : undefined, undefined,
-        process.env.FAKE_ORCA_HOLD_FINAL_UNTIL_PROGRESS_MAIL === '1' && updates.length > 0, undefined,
+        process.env.FAKE_ORCA_HOLD_FINAL_UNTIL_PROGRESS_MAIL === '1' && updates.length > 0,
         process.env.FAKE_ORCA_HOLD_FINAL_UNTIL_ITEM_READ_COUNT === '1' || process.env.FAKE_ORCA_HOLD_FINAL_UNTIL_ITEM_READ_COUNT === '2');
       const late = process.env.FAKE_ORCA_LATE_COORDINATOR_PROGRESS;
       if (late) {
