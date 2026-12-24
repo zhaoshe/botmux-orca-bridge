@@ -1,0 +1,296 @@
+# Source-Scoped Conversations
+
+`ORCA_BRIDGE_BOT_CHAT_MODE=source-scoped` replaces the single shared
+coordinator conversation with one Orca conversation per Feishu source. It is
+opt-in; `per-session` and `coordinator` keep their defaults and behaviour.
+
+```sh
+ORCA_BRIDGE_TARGET=bot-chat
+ORCA_BRIDGE_BOT=<bot-name>
+ORCA_BRIDGE_BOT_CHAT_MODE=source-scoped
+ORCA_BRIDGE_SOURCE_ROOT=/absolute/approved/working-directory
+ORCA_BRIDGE_STATE_DIR=/absolute/independent/source-state
+# optional
+ORCA_BRIDGE_BOTMUX_BIN=botmux
+ORCA_BRIDGE_SOURCE_LOCK_WAIT_S=60
+```
+
+The root is the shared working directory every source conversation uses;
+`start` and `resume` must use it. All provider processes for the same Bot and
+Orca host must share one state directory. `rebuild` is refused: a source
+conversation mapping is never silently replaced.
+
+## Supported Source Contracts
+
+The `botmux.remote-runner` v1 wire protocol does **not** carry chat, thread,
+chat-type or Bot identity. It carries the botmux `sessionId` (`hello`,
+`start`, `resume`) and, on `turn`, `trustedCaller` (`requestUserOpenId`,
+`requestUserUnionId`, `requestLarkAppId`, `senderType`, `botOwner`).
+
+Source-scoped mode therefore uses the two public host contracts that do
+describe a source:
+
+1. **`botmux interaction-context`** (trusted host IPC). The bridge runs
+   `botmux interaction-context --bot <appId> --session <sessionId> [--actor <openId>]`
+   and validates the documented response
+   `{ok:true, schemaVersion:1, context:{larkAppId, sessionId, status, chatId,
+   rootMessageId, scope, chatType, ownerOpenId, actorOpenId, canTalk, observedAt}}`.
+   This is the authoritative classification: it reports the session's frozen
+   `scope` (`chat` or `thread`), `chatType` (`group` or `p2p`), `chatId`,
+   the thread `rootMessageId`, the owner and the actor's current `canTalk`.
+   A non-`active` session, `canTalk:false`, a malformed or mismatched answer,
+   or a documented refusal (`active_session_not_found`, `receiver_mismatch`,
+   `interaction_origin_unavailable`, `interaction_actor_required`, IPC
+   authorization failures) fails closed with `source_unresolved` or
+   `source_mismatch`.
+2. **Host-injected source env** for tool subprocesses, as documented by
+   botmux: `BOTMUX_SESSION_ID`, `BOTMUX_LARK_APP_ID`, `BOTMUX_CHAT_ID`,
+   `BOTMUX_CHAT_TYPE`, `BOTMUX_SESSION_SCOPE`, `BOTMUX_ROOT_MESSAGE_ID` and
+   `BOTMUX_OWNER_OPEN_ID`. The bridge uses this snapshot only to corroborate a
+   live interaction context, or when an ownerless group session cannot answer
+   `interaction-context` without an actor yet (`interaction_actor_required` at
+   `start`/`resume`). It is never authority for a turn: a source-scoped turn
+   must carry a host-attested `trustedCaller.requestUserOpenId`, and the bridge
+   re-queries the live API with that actor (`canTalk`) before anything is sent.
+   A missing or malformed actor fails with `source_unresolved`; a contradictory
+   context fails with `source_mismatch`. If the snapshot is incomplete the
+   bridge names the missing field instead of guessing.
+
+The bridge never classifies a source from prompt XML, chat titles, message
+content or a newest-Item heuristic. A source that neither contract can
+classify (for example a document, HTTP or headless session) fails closed.
+
+## Classification And Keys
+
+`classifySource` freezes one route per botmux session:
+
+| Host context | Route | Key components (beyond environment, Bot, app) |
+|---|---|---|
+| `chatType=p2p` | `private` | `chatId` + `userId` (the p2p owner) |
+| `chatType=group`, `scope=thread` | `topic` | `chatId` + `rootMessageId` |
+| `chatType=group`, `scope=chat` | `group` | `chatId` |
+
+Thread/topic scope wins over the ordinary group route; a p2p thread stays on
+the private route. The canonical key also includes `ORCA_ENVIRONMENT`, the
+configured Bot name and the Feishu application id, so different Bots,
+applications and execution environments never share a conversation. The key
+is hashed (`sha256`) before it is stored; raw Feishu identifiers are not
+persisted. Orca chat titles are display-only (`BotMuxBridge source <kind>
+<hash12>`) and are never used to derive a key.
+
+Classification is frozen at trusted ingress. The first resolution persists the
+key hash and route kind in the session state; a later resolution that produces
+a different key fails closed with `source_mismatch` instead of moving the
+request. Because the botmux session's `scope` is itself frozen, a Bot reply
+that creates a thread does not move the ordinary group request to the topic
+route; a later request that genuinely arrives in that thread is a new ingress
+with its own topic route.
+
+## Durable Source Bindings
+
+`<stateDir>/source-bindings/<keyHash>.json` stores the mapping from a source
+key hash to one Orca chat UUID, written atomically (temp file + rename, mode
+0600). `<stateDir>/source-locks/` holds a per-key cross-process mutex
+`source-<sha256(keyHash)>.flock` plus its separate durable reservation
+`source-<sha256(keyHash)>.json`. The key is the 64-hex source key hash; the
+mutex filename hashes that value again, matching the operation-lock derivation
+below.
+
+Resolution under the key lock:
+
+1. An existing binding is verified against `orca bot chats --all`. A closed
+   mapped chat is reopened with `orca bot chats open`; if it cannot be reopened
+   or is missing, the start fails with `remote_gone` and no replacement chat is
+   created. A chat id that disagrees with the session state fails with
+   `state_mismatch`.
+2. A persisted session `chatId` with no verified binding fails with
+   `state_mismatch`. A chat title is display-only: it is never proof of source
+   identity, and a matching title is never adopted in place of a binding.
+3. An in-flight reservation records a phase. A `prepared` reservation only
+   proves intent (no opening send was attempted), so it is cleared and creation
+   proceeds. A `sending` reservation is reconciled only from the opening
+   question's own Run-inbox receipt (`to` address of the opening message). A
+   chat title never proves identity, so a missing or unreadable receipt fails
+   `reconcile_failed` (ambiguous): nothing is recorded and no chat is created.
+4. Otherwise the provider creates one Run and one opening question
+   (`--chat new`, subject = the deterministic title), marks the reservation
+   `sending` before the send, recovers the chat only from that opening
+   question's Run-inbox receipt, renames it, and writes the binding before
+   releasing the lock.
+
+A lost opening reply keeps the reservation and replays with `--retry-request`;
+concurrent starts for one key converge on a single binding. A mapped chat that
+disappears, closes without a supported reopen, or cannot be proven by its
+receipt is never deleted or replaced to make startup succeed. Existing per-session and
+coordinator sessions are never migrated or rewritten: a persisted state without
+the source route fails closed in source-scoped mode.
+
+## Concurrency
+
+The mutexes have separate, load-bearing jobs. Every mutex is a stable `.flock`
+file; the matching `.json` file is a durable reservation and is never treated
+as the mutex:
+
+- **Source operation lock** — `source-locks/op-<sha256(keyHash)>.flock`. Acquired
+  in `runBotChatTurn` before source-chat dispatch and held for the full source
+  turn and handoff lifecycle, so a second provider for the same source cannot
+  send or finish while the first turn or handoff is unsettled.
+- **Source-binding lock** — `source-locks/source-<sha256(keyHash)>.flock`.
+  Acquired in `ensureSourceChat` before reading the binding or its reservation;
+  held through opening-send/receipt reconciliation and binding write. The
+  matching `.json` reservation records `prepared`/`sending` creation intent.
+- **Source-chat dispatch lock** — `coordinator-locks/chat-<sha256(lowercase chatId)>.flock`.
+  Acquired by `acquireCoordinatorTurn` before reading the
+  source chat reservation and sending a turn; held through the wait/final, or
+  released before a cross-conversation handoff.
+- **Target-handoff lock** — the same chat-lock path for the Item owner's chat,
+  acquired in `ensureSourceHandoff` after releasing the source-chat lock and
+  held through the handoff send, wait and correlated reply. Its `.json`
+  reservation records the handoff subject/message id and survives local timeouts.
+- **Coordinator title lock** — `coordinator-locks/title-<sha256(JSON.stringify([environment, botName, title]))>.flock`,
+  acquired in `resolveCoordinatorChat` while
+  resolving or creating a title-selected coordinator chat.
+
+All of these locks use advisory `flock(2)` on a local file through `fs-ext`.
+The kernel linearizes acquisition and releases the lock when the holder exits
+or crashes. A restart acquires the mutex before inspecting the durable
+reservation, then reconciles the exact opening/question/handoff receipt rather
+than issuing a duplicate. Release unlocks and closes only the holder's file
+descriptor; it never deletes, renames or steals a newer owner's lock. The
+`.flock` file also contains diagnostic owner metadata (PID, host and random
+token); that metadata is not used to reclaim ownership. Unknown liveness,
+remote-host ownership and age are never treated as death.
+
+Both the operation and coordinator mutexes use a bounded wait
+(`ORCA_BRIDGE_SOURCE_LOCK_WAIT_S` or
+`ORCA_BRIDGE_COORDINATOR_LOCK_WAIT_S`, default 60 seconds) and the same exact
+recovery. A cross-conversation handoff releases the source-chat lock before
+acquiring the owning chat's lock while keeping the source operation lock, so
+reciprocal A-to-B and B-to-A handoffs cannot form a lock cycle and at most one
+chat lock is held at a time. Different source keys do not share a global lock,
+so independent sources run concurrently. The locks only serialize bridge
+traffic; they do not make the Bot's workers or shared memory mutually
+exclusive.
+
+The native `fs-ext` addon is required eagerly in every target/mode (it is not
+loaded lazily only for source-scoped routing). It must be built for the target
+Node ABI; `npm ci`/`npm rebuild fs-ext` after changing Node versions is
+required. The tested matrix is Node 20/22 on macOS and Linux; Windows and
+network filesystems are not supported. See [deployment](deployment.md#native-lock-prerequisites).
+
+### Legacy Lock Directories
+
+Older bridge builds used `mkdir`-style `<base>.lock` directories for chat,
+title, source and operation locks. Those directories have no kernel owner and
+cannot be safely distinguished from a live old provider. The current binary
+therefore never removes, renames or adopts them: if one is present, the
+affected operation fails closed with `state_corrupt` and an explicit legacy
+lock diagnostic. Old and new binaries must not run together against the same
+state directory. Stop all old providers, confirm they are idle, and migrate or
+use a fresh state directory before switching binaries. Durable `.json`
+reservations are retained and are not deleted by this transition.
+
+## Cross-Conversation Items
+
+The Bot keeps every semantic resume/create/clarify decision after reading
+permission-scoped native Items. The bridge never classifies by text similarity
+and never creates, comments on, reassigns or closes Items.
+
+For a deliverable the source chat's Bot binds the original question to a real
+Item UID (existing `botmux-orca-bridge.coordinator-item.v1` message). The
+bridge validates the Item through `orca bot item show <uid>` and also reads its
+owning conversation (`item.chat.id`):
+
+- **Same conversation**: the existing Item progress flow applies unchanged.
+- **Another conversation**: the bridge does not accept the source chat's
+  reply and does not let it execute for that Item. It verifies that the owning
+  conversation is an open non-Home chat, checks the source and target privacy
+  against bridge-owned source bindings before exposing any Item metadata,
+  acquires that chat's lock, and sends
+  a `--type handoff` question to `--to bot:<name> --chat <owning-chat>` from
+  the same Run. The handoff body carries the original source request identity
+  (`runId`, original `questionId`, `turnId`, `generation`, `requestTag`), the
+  Item UID, and the executor links already recorded on the Item.
+- The owning coordinator is instructed to read the Item, continue it, wait for
+  or continue existing executors rather than start a competing equivalent
+  worker, record milestones with the original source fields, and reply once
+  with the result. The bridge relays that reply to the original source as its
+  `final` and keeps publishing Item milestones to the original source only.
+- A refusal is relayed as the final; a definitive send refusal
+  (`handoff_unavailable`, `handoff_failed`, `handoff_blocked`) fails the turn
+  without falling back to another conversation or worker. An unknown handoff
+  send is reconciled from the Run inbox first. A lost receipt with a retry id
+  replays the saved request with `--retry-request`; without one, the handoff is
+  recorded `unresolved` and fails `handoff_failed` (`ambiguous`, not retryable)
+  so a retry never sends a second handoff. The outstanding chat reservation is
+  kept until the outcome is proven.
+- An `unresolved` handoff is a durable quarantine: a new turn for that source
+  is refused (`handoff_failed`, not retryable) without overwriting the pending
+  turn, its recovery evidence or the target chat's reservation. Retrying the
+  original turn reconciles from the Run inbox; a positive receipt settles the
+  quarantine and finishes the turn once. Target-chat reservation recovery
+  recognizes both `question` and `handoff` mail shapes, so a missing message id
+  is never mistaken for non-delivery.
+- If the Item read is denied, unavailable, malformed or fails ownership/cursor
+  verification, source-scoped mode fails the turn with `read_failed` instead of
+  accepting the source chat's own reply.
+
+The bridge never borrows another conversation's identity, never resumes the
+Item's worker directly, and never forces a stop. Genuine independent
+implementation or review workers may still participate in one Item; the
+boundary is "an equivalent worker for the same work when the Item already has
+an executor". Busy or unknown executors require wait or clarification.
+
+### Privacy Boundary
+
+Each source request has its own binding, Item watermark and display channel,
+so milestones and finals never leak into another source's progress. A
+private-source request whose Item belongs to another conversation is refused
+with `handoff_blocked` rather than moving private content into a shared chat,
+and a group/topic request whose Item belongs to a private chat is refused the
+same way. The target chat's privacy is taken from bridge-owned source bindings,
+never from `item.chat.kind`; an unknown target privacy fails closed with
+`handoff_blocked` before any Item title, status, handoff, milestone or final is
+exposed.
+Independent conversations do not isolate the Bot's own shared memory: the Bot
+is still one Bot with one memory and its skills. Private content can only be
+kept out of group/thread progress by the bridge's source-local display rules
+and the Bot's own handling.
+
+## Lifecycle
+
+- `detach` stops the local wait and keeps the source chat, binding and Item.
+- `reattach` re-verifies the mapped chat and resumes the saved Item watermark,
+  handoff receipt and display prefix.
+- `cancel` closes only that provider session when no local turn is active; it
+  never closes the mapped chat, another source or a shared Item, and an active
+  turn still yields a retryable `cancel_unsupported`.
+- A turn timeout keeps the source question (or handoff) persisted; a retry
+  waits again instead of sending a second question.
+- `resume` re-verifies the source route and binding but emits a plain `ready`
+  with no `recoveredTurn` for a source-scoped session and keeps the waiting
+  `lastTurn`. The pinned botmux 3.86.0 host rejects `ready.recoveredTurn`
+  unless `turn_recovery` is advertised and implemented; this bridge does not
+  advertise it and cannot re-authorize the actor at resume. The host must
+  re-submit the same turn with `trustedCaller`; that retry requires a live
+  `canTalk` check and reuses the saved message/retry identity. Default
+  per-session/coordinator modes keep their existing `recoveredTurn` contract.
+- Any persisted source handoff is one canonical coordination entry until it is
+  positively settled. A different turn is rejected (`handoff_failed`, ambiguous,
+  non-retryable) without overwriting `lastTurn`, the retry id or the target
+  reservation; the original turn's retry reconciles the inbox or replays the
+  saved `--retry-request` exactly once. This applies equally to `sending` with a
+  retry id, `sending` without one and `unresolved`; a definitive refusal clears
+  the handoff and terminates the turn.
+- Ordinary live turns and ready-state `start` recovery re-check the verified
+  source-to-chat binding. A deleted, changed or conflicting binding fails closed
+  (`source_mismatch` or `state_corrupt`) before any question, handoff,
+  progress/final relay or `ready` claim.
+
+## What Is Not Proven
+
+The fake Orca and fake botmux fixtures verify the bridge's protocol handling,
+state machine and public CLI contract shapes. They do not prove a real Bot's
+semantic Item routing, that a real Bot obeys the handoff instructions, or that
+Feishu delivered any message. A live cutover needs a separately approved
+deployment with a test Bot and source chats.

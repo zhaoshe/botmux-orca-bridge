@@ -2,6 +2,7 @@ import { createInterface } from 'node:readline';
 import { loadConfig } from './config.js';
 import { BridgeError } from './errors.js';
 import { Logger } from './log.js';
+import { BotmuxContextClient } from './botmux/context.js';
 import { OrcaAdapter } from './orca/adapter.js';
 import { OrcaCli } from './orca/cli.js';
 import { failureEvent, parseCommandLine } from './protocol/validate.js';
@@ -36,7 +37,14 @@ async function main(): Promise<void> {
     waitTimeoutS: config.waitTimeoutS,
     pollMs: config.pollMs,
   });
-  const controller = new SessionController({ adapter, store, config, logger, emit: writeEvent });
+  const botmux = config.sourceScoped
+    ? new BotmuxContextClient({
+        bin: config.sourceScoped.botmuxBin,
+        timeoutMs: Math.min(config.cliTimeoutMs, 20_000),
+        logger,
+      })
+    : undefined;
+  const controller = new SessionController({ adapter, store, config, logger, emit: writeEvent, ...(botmux ? { botmux } : {}) });
 
   process.stdout.on('error', (error) => {
     logger.error('stdout failed; exiting', { message: error.message });

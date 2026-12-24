@@ -38,10 +38,26 @@ the chat until its source Run proves a formal reply. These locks only govern
 bridge traffic, not messages sent directly in Orca.
 
 Locks and outstanding requests live under `coordinator-locks/` in the state
-directory. A hard-killed provider can leave a `.lock` directory behind. Do not
-remove it while any process could still hold it. Recover only after confirming
-the owner is gone; keep its matching `.json` reservation unless the original
-question is known to have settled or not been sent. Age alone is not proof.
+directory. The mutex is a stable `<kind>-<sha256(key)>.flock` file using the
+same kernel-backed `fs-ext` `flock` protocol as source-scoped routing; the
+matching `<kind>-<sha256(key)>.json` file is the durable reservation. The
+kernel releases the mutex when a provider exits or crashes, while the
+reservation remains for exact receipt reconciliation. Release never deletes or
+renames the `.flock` file, and a contender acquires the mutex before reading
+the reservation.
+
+The same `CoordinatorLock` kernel-mutex protocol is used by the default
+coordinator chat/title flows and by source-scoped binding, chat and handoff
+paths; no directory-style lock is used by the current binary.
+
+Older directory-style `<kind>-<sha256(key)>.lock` directories are never
+removed, renamed or adopted: they have no kernel owner and may belong to a live
+old provider. A new binary fails closed with `state_corrupt` and an explicit
+legacy-lock diagnostic if one is present. Do not run old and new binaries
+against the same state directory. Stop all old providers and use an explicit
+idle-gated migration or a fresh state directory; keep the matching `.json`
+reservation unless the original question is known to have settled or not been
+sent.
 
 Each topic has its own Run and request inventory. The provider includes the
 [bundled coordination rules](../rules/bot-coordination.md) with each question

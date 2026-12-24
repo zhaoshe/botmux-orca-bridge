@@ -14,8 +14,22 @@ gate on that side; the bridge performs no additional user authorization.
 
 State files hold Orca identifiers, a generation counter, a worktree path or
 bot-chat Run/chat identifiers, and a bounded SHA-256 prefix of the last prompt.
-They never hold prompt bodies, replies, caller identities, tokens or cookies.
-Files are written with mode 0600 inside a 0700 directory.
+They never hold replies, caller identities, tokens or cookies. In source-scoped
+mode the state also persists, per turn, a cleaned copy of the request text
+capped at 8000 characters, so a cross-conversation handoff and its retries can
+reuse the original request; that text is untrusted input, not a trusted
+instruction. Files are written with mode 0600 inside a 0700 directory.
+
+In source-scoped mode the bridge also stores, under
+`<stateDir>/source-bindings/`, one JSON file per source key hash containing the
+kind, Orca chat UUID and display title. The canonical source key (which
+contains Feishu chat, topic root and private user identifiers) is derived at
+runtime from the authoritative host observation and is never persisted.
+Stable `.flock` mutex files and separate `.json` reservations live under
+`<stateDir>/source-locks/` and `<stateDir>/coordinator-locks/`. A `.flock`
+file contains only diagnostic owner metadata (PID, host, random token,
+timestamp); the kernel lock, not that metadata or file age, is the ownership
+authority.
 
 ## What is logged
 
@@ -31,6 +45,33 @@ Logs go to stderr as JSON lines. Prompt text passed to `--prompt`, `--text` or
 - A chat `cancel` is refused because no public Orca CLI can prove the stop.
 - A bot-chat `cancel` closes only the bridge session and only when there is no active bridge turn and Orca reports a non-working turn state. Otherwise it fails without changing session state, and the failure is retryable.
 - A terminal `cancel` is only reported `closed` after `orca terminal show` reports `exited`.
+- In source-scoped mode a source that the public `interaction-context` API and
+  the documented host source env cannot classify fails closed with
+  `source_unresolved`; a classification that changes after trusted ingress
+  fails with `source_mismatch`. A turn without a host-attested
+  `trustedCaller` actor fails closed; the host source env is used only at
+  start/resume. A persisted chat id without its verified source binding, a
+  missing, closed or ambiguous mapped chat, or a title-only match is never
+  silently adopted or replaced.
+- A source-scoped `resume` never executes a recovered re-wait on its own: it
+  keeps the recovery state and requires a host-attested `turn` retry with a
+  live `canTalk` check. Ordinary turns and ready-state start recovery also
+  re-verify the source-to-chat binding, and an unresolved handoff quarantines
+  the source and its target reservation until a positive receipt settles it.
+- A source-scoped Item read that is denied, unavailable, malformed or fails
+  ownership/cursor verification fails the turn (`read_failed`) instead of
+  accepting the source chat's own reply or dispatching a replacement worker.
+- A legacy directory-style `.lock` path is never removed, renamed or adopted
+  as a mutex. If present, the affected operation fails closed with
+  `state_corrupt` until all old providers are idle and an explicit migration or
+  fresh state directory is used; old and new lock implementations must not run
+  together. Durable `.json` reservations are retained across crashes and are
+  reconciled only from exact receipts after acquiring the kernel mutex.
+- A cross-conversation Item handoff verifies both source and target privacy
+  from bridge-owned source bindings before exposing any Item metadata. A
+  private source, a private target, or an unknown target privacy is refused
+  (`handoff_blocked`); `item.chat.kind` alone is never proof of audience.
+  Independent conversations do not isolate the Bot's own shared memory.
 
 ## Deployment guidance
 

@@ -79,6 +79,7 @@ export type ResumeMode = 'reattach' | 'rebuild' | 'close-control' | 'orphan-reco
 export interface TrustedCaller {
   requestUserOpenId?: string;
   requestUserUnionId?: string;
+  requestLarkAppId?: string;
   senderType?: 'user' | 'bot';
   botOwner?: {
     openId?: string;

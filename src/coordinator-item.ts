@@ -3,7 +3,7 @@ import type { BotChatTurnProtocol } from './bot-chat-protocol.js';
 import { orderBotChatMessages } from './bot-chat-protocol.js';
 import { matchesCoordinatorChannel, shellQuote } from './coordinator-progress.js';
 import { BridgeError, ErrorCodes } from './errors.js';
-import type { OrchestrationMail } from './orca/adapter.js';
+import { normalizeChatId, type OrchestrationMail } from './orca/adapter.js';
 
 export const COORDINATOR_ITEM_SCHEMA = 'botmux-orca-bridge.coordinator-item.v1';
 export const ITEM_MILESTONE_PREFIX = 'BOTMUX_ITEM_MILESTONE_V1 ';
@@ -11,11 +11,11 @@ export const ITEM_BIND_SUBJECT = 'botmux coordinator item';
 const EVENT_ID = /^e[1-9][0-9]{0,19}$/;
 const STATUS_LABELS: Record<string, string> = {
   planned: 'Planned', in_progress: 'In progress', waiting: 'Waiting',
-  needs_you: 'Needs you', done: 'Done', cancelled: 'Cancelled',
+  needs_you: 'Needs you', done: 'Done', cancelled: 'Cancelled', canceled: 'Cancelled',
 };
 const STATUS_TEXT: Record<string, string> = {
   planned: '待开始', in_progress: '处理中', waiting: '等待中',
-  needs_you: '待你确认', done: '已完成', cancelled: '已取消',
+  needs_you: '待你确认', done: '已完成', cancelled: '已取消', canceled: '已取消',
 };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -39,13 +39,26 @@ export interface ItemEvent {
   data?: { text?: unknown };
 }
 
+/** One verified native link on an Item (for example a dispatch worker). */
+export interface ItemLink {
+  kind: string;
+  ref: string;
+  state?: string;
+  title?: string;
+}
+
 export interface ItemSnapshot {
   uid: string;
   number: number;
-  botName: string;
+  /** Orca's Item owner name is nullable; ownership is verified by botId. */
+  botName?: string;
   botId: string;
   title: string;
   status: string;
+  /** The conversation that owns the Item, when Orca reports one. */
+  chatId?: string;
+  chatKind?: string;
+  links?: ItemLink[];
   events: ItemEvent[];
 }
 
@@ -77,6 +90,14 @@ export function itemBindingFromMail(
   return bindings[0];
 }
 
+/** True when a mail claims to be an Item binding for this question, even if it
+ * is malformed. Source-scoped mode must not silently drop such a claim. */
+export function hasItemBindMail(inbox: readonly OrchestrationMail[], expected: BotChatTurnProtocol, questionId: string): boolean {
+  return inbox.some((mail) => mail.id !== questionId && mail.subject === ITEM_BIND_SUBJECT
+    && mail.to === `run:${expected.runId}` && mail.from === `orca_session_id:${normalizeChatId(expected.chatId)}`
+    && (!mail.threadId || mail.threadId === questionId));
+}
+
 export function bindingMatches(
   binding: CoordinatorItemBinding, expected: BotChatTurnProtocol, questionId: string, botName: string,
 ): boolean {
@@ -92,20 +113,49 @@ export function parseItemSnapshot(raw: unknown): ItemSnapshot {
   if (!isRecord(item) || typeof item.uid !== 'string' || !CHAT_UUID.test(item.uid)
     || typeof item.number !== 'number' || !Number.isSafeInteger(item.number) || item.number < 1
     || typeof item.title !== 'string' || typeof item.status !== 'string' || !Object.keys(STATUS_LABELS).includes(item.status)
-    || !isRecord(item.owner) || typeof item.owner.name !== 'string'
+    || !isRecord(item.owner) || (item.owner.name !== null && item.owner.name !== undefined && typeof item.owner.name !== 'string')
     || typeof item.owner.botId !== 'string' || !CHAT_UUID.test(item.owner.botId)
     || !Array.isArray(events) || events.length > 256) throw bad();
+  const ownerName = typeof item.owner.name === 'string' && item.owner.name.length > 0 ? item.owner.name : undefined;
+  let chatId: string | undefined;
+  let chatKind: string | undefined;
+  if (item.chat !== undefined && item.chat !== null) {
+    if (!isRecord(item.chat)) throw bad();
+    // The responsible chat is verified only when Orca reports a real UUID;
+    // a missing or malformed id is never guessed from the title.
+    if (typeof item.chat.id === 'string' && CHAT_UUID.test(item.chat.id)) chatId = item.chat.id;
+    if (typeof item.chat.kind === 'string' && item.chat.kind.length > 0) chatKind = item.chat.kind;
+  }
+  let links: ItemLink[] | undefined;
+  if (item.links !== undefined) {
+    // Orca allows up to 1000 links on one Item.
+    if (!Array.isArray(item.links) || item.links.length > 1000) throw bad();
+    links = [];
+    for (const link of item.links) {
+      if (!isRecord(link) || typeof link.kind !== 'string' || typeof link.ref !== 'string'
+        || link.kind.length === 0 || link.ref.length === 0 || link.ref.length > 256) throw bad();
+      links.push({
+        kind: link.kind,
+        ref: link.ref,
+        ...(typeof link.state === 'string' && link.state.length > 0 ? { state: link.state } : {}),
+        ...(typeof link.title === 'string' && link.title.length > 0 ? { title: link.title.slice(0, 160) } : {}),
+      });
+    }
+  }
   const ids = new Set<string>();
   for (const e of events) {
     if (!isRecord(e) || typeof e.id !== 'string' || !EVENT_ID.test(e.id) || ids.has(e.id) || typeof e.kind !== 'string') throw bad();
     ids.add(e.id);
   }
   return { uid: item.uid, number: item.number, title: item.title, status: item.status,
-    botName: item.owner.name, botId: item.owner.botId, events };
+    ...(ownerName ? { botName: ownerName } : {}), botId: item.owner.botId,
+    ...(chatId ? { chatId } : {}), ...(chatKind ? { chatKind } : {}),
+    ...(links !== undefined ? { links } : {}), events };
 }
 
 export function verifyItemOwner(snapshot: ItemSnapshot, binding: CoordinatorItemBinding): void {
-  if (snapshot.uid !== binding.itemUid || snapshot.botId !== binding.botId || snapshot.botName !== binding.botName) {
+  if (snapshot.uid !== binding.itemUid || snapshot.botId !== binding.botId
+    || (snapshot.botName !== undefined && snapshot.botName !== binding.botName)) {
     throw new BridgeError(ErrorCodes.read_failed, 'public Item does not match the bound Bot and UID');
   }
 }

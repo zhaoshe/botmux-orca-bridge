@@ -5,11 +5,13 @@ import { BridgeError, ErrorCodes } from './errors.js';
 export const COORDINATION_RULES_MAX_BYTES = 64 * 1024;
 export const BUNDLED_COORDINATION_RULES = new URL('../rules/bot-coordination.md', import.meta.url);
 
-/** Loaded once from the release, never from an IM prompt or a Bot's private files. */
-export function loadCoordinationRules(): { text: string; hash: string } {
+/** Loaded once from the release, never from an IM prompt or a Bot's private files.
+ * The optional source exists so tests can exercise validation on their own
+ * file instead of mutating the shared bundled asset. */
+export function loadCoordinationRules(source: URL | string = BUNDLED_COORDINATION_RULES): { text: string; hash: string } {
   let bytes: Buffer;
   try {
-    bytes = readFileSync(BUNDLED_COORDINATION_RULES);
+    bytes = readFileSync(source);
   } catch {
     throw new BridgeError(ErrorCodes.config_invalid, 'bundled rules/bot-coordination.md is unavailable');
   }

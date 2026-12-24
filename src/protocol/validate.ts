@@ -131,7 +131,8 @@ function parseTrustedCaller(value: unknown): TrustedCaller | undefined {
   if (!isRecord(value)) return undefined;
   const requestUserOpenId = optionalStringField(value, 'requestUserOpenId');
   const requestUserUnionId = optionalStringField(value, 'requestUserUnionId');
-  if (requestUserOpenId === null || requestUserUnionId === null) return undefined;
+  const requestLarkAppId = optionalStringField(value, 'requestLarkAppId');
+  if (requestUserOpenId === null || requestUserUnionId === null || requestLarkAppId === null) return undefined;
   let senderType: TrustedCaller['senderType'];
   if (value.senderType !== undefined) {
     if (value.senderType !== 'user' && value.senderType !== 'bot') return undefined;
@@ -147,6 +148,7 @@ function parseTrustedCaller(value: unknown): TrustedCaller | undefined {
   return {
     ...(requestUserOpenId !== undefined ? { requestUserOpenId } : {}),
     ...(requestUserUnionId !== undefined ? { requestUserUnionId } : {}),
+    ...(requestLarkAppId !== undefined ? { requestLarkAppId } : {}),
     ...(senderType !== undefined ? { senderType } : {}),
     ...(botOwner !== undefined ? { botOwner } : {}),
   };

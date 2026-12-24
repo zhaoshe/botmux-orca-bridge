@@ -6,7 +6,7 @@ botmux keeps doing what it is good at: IM routing, groups and topics, per-user p
 
 ## Status
 
-Early, same-host only. The default `agent` target implements `start`, `resume`, `turn`, `detach`, `reattach` and `status`, plus `cancel` for terminal sessions. The opt-in `bot-chat` target maps the session to an Orca Bot chat, supports `cancel` for idle sessions, and advertises `terminal_screen` so the botmux Web Terminal shows a read-only transcript of the Orca conversation. See [Limitations](#limitations) before deploying.
+Early, same-host only. The default `agent` target implements `start`, `resume`, `turn`, `detach`, `reattach` and `status`, plus `cancel` for terminal sessions. The opt-in `bot-chat` target maps the session to an Orca Bot chat, supports `cancel` for idle sessions, and advertises `terminal_screen` so the botmux Web Terminal shows a read-only transcript of the Orca conversation. Bot-chat sessions can share one coordinator chat (`coordinator`) or opt into one conversation per Feishu source ([source-scoped](docs/source-scoped-routing.md)). See [Limitations](#limitations) before deploying.
 
 ## How it fits
 
@@ -88,6 +88,28 @@ or reuse, reopen, or create a chat by title (for example, `BotMuxBridge`).
 Sessions sharing a chat must share one state directory; turns are serialized per
 chat, and idle cancel closes only the requesting session.
 
+To give each Feishu source its own Orca conversation while keeping Item
+coordination across sources, opt into
+[`source-scoped` mode](docs/source-scoped-routing.md):
+
+```json
+{
+  "env": {
+    "ORCA_BRIDGE_TARGET": "bot-chat",
+    "ORCA_BRIDGE_BOT": "<bot-name>",
+    "ORCA_BRIDGE_BOT_CHAT_MODE": "source-scoped",
+    "ORCA_BRIDGE_SOURCE_ROOT": "/absolute/approved/working-directory",
+    "ORCA_BRIDGE_STATE_DIR": "/absolute/independent/source-state"
+  }
+}
+```
+
+The provider classifies a source through the public botmux
+`interaction-context` API (and the documented host-injected source env when an
+ownerless group has no actor yet), binds one chat per group, thread/topic or
+private user and Bot, and hands an Item that belongs to another conversation to
+its owning coordinator instead of executing it from the source chat.
+
 ## Configuration
 
 | Variable | Default | Meaning |
@@ -97,7 +119,10 @@ chat, and idle cancel closes only the requesting session.
 | `ORCA_BRIDGE_STATE_DIR` | `~/.local/state/botmux-orca-bridge` | State directory (0700) |
 | `ORCA_BRIDGE_TARGET` | `agent` | `agent` or `bot-chat` |
 | `ORCA_BRIDGE_BOT` | none | Orca Bot name; required when `ORCA_BRIDGE_TARGET=bot-chat` |
-| `ORCA_BRIDGE_BOT_CHAT_MODE` | `per-session` | `per-session` or `coordinator` |
+| `ORCA_BRIDGE_BOT_CHAT_MODE` | `per-session` | `per-session`, `coordinator` or `source-scoped` |
+| `ORCA_BRIDGE_SOURCE_ROOT` | none | Absolute shared working directory for `source-scoped` mode |
+| `ORCA_BRIDGE_SOURCE_LOCK_WAIT_S` | `60` | Per-source lock wait, 1 to 86400 seconds (`source-scoped`) |
+| `ORCA_BRIDGE_BOTMUX_BIN` | `botmux` | botmux CLI used for `interaction-context` (`source-scoped`) |
 | `ORCA_BRIDGE_COORDINATOR_CHAT` | none | Explicit open non-Home chat UUID; mutually exclusive with the title |
 | `ORCA_BRIDGE_COORDINATOR_CHAT_TITLE` | none | Shared non-Home chat title suffix |
 | `ORCA_BRIDGE_COORDINATOR_ROOT` | none | Absolute working directory required in coordinator mode |
@@ -125,9 +150,10 @@ chat, and idle cancel closes only the requesting session.
 - Bot-chat `turn_activity` and `turn_cot`: botmux 3.86.0 uses these events to show tool activity in the card. The same poll emits a category for each new tool and an append-only snapshot of call names and completion markers (up to 64 calls and their results). No private reasoning, arguments, or tool output is included. Orca exposes no call IDs, so tracking is best effort across the newest 100 entries; calls missed between polls cannot be recovered.
 - Bot-chat `terminal_screen`: after `ready` on `start` and `resume`, and after every turn's `final`, the bridge reads `orca orchestration inbox --run <runId> --full --limit 200` and `orca agent read <chatId> --limit 100`, then publishes a compact text transcript. The Run mail section has a header with bot, chat and Run, then one time-and-sender block per message; question bodies use `<user_message>` when present and otherwise drop botmux's hidden envelope blocks and `[botmux IM sender (untrusted): ...]` prefix, and the opening message becomes a short session line. A second `--- Orca chat 记录（最近 N 条）---` section follows with the Orca chat's own entries: tool calls as `[tool <name>: <state>]`, messages as `<role>: <text>`, and other entries in `orca agent read`'s text form. The combined snapshot keeps the newest content within about 200 KB, caps long lines, and uses `generation` from the current backend state with a strictly increasing `sequence` persisted across restarts. If the inbox or agent read fails or returns nothing, a short explanatory line is shown instead of failing the turn.
 - Agent `cancel` closes the terminal and verifies the stop. It never deletes the worktree. Bot-chat `cancel` closes the bridge session when no local turn is active and `orca agent read` reports a non-working state, leaving the Orca chat intact. Active or unverified turns yield a retryable failure.
+- Source-scoped `start` resolves the authoritative source through `botmux interaction-context` (or the documented host source env for an ownerless group without an actor), then reuses, reopens or creates exactly one Orca chat for that source key under a per-key cross-process lock and atomic binding file. Only a correlated opening receipt proves a created chat; a title is display-only, and a missing, closed or ambiguous mapped chat fails closed and is never silently replaced. Different source keys run concurrently while one source's turn and handoff lifecycle stays serialized across providers. When a source request binds an Item owned by another conversation, the bridge hands the original request to that owning coordinator and relays its reply, preserving the original request identity and publishing Item milestones only to the original source. See [docs/source-scoped-routing.md](docs/source-scoped-routing.md).
 - `detach` waits up to the drain timeout for the active turn, keeps the Orca session or Bot chat, and reports `detached`. Agent `reattach` verifies the worktree and session still exist; bot-chat `reattach` verifies the chat through `bot chats --all`. Both report `ready` with the same generation.
 - Agent `resume` with `rebuild` advances the generation and creates a new worktree and session. Bot-chat `rebuild` advances the generation and opens a new chat in the same Run, leaving the old chat in Orca as history. `close-control` only rehydrates for `cancel` and refuses turns. A generation, target or lineage mismatch fails closed.
-- State is one JSON file per botmux session, written atomically with mode 0600. It stores IDs, generation and a bounded content hash, not credentials. Coordinator mode also saves capped source-local user text for its transcript and keeps lock files in the shared state directory.
+- State is one JSON file per botmux session, written atomically with mode 0600. It stores IDs, generation and a bounded content hash, not credentials. Coordinator and source-scoped modes also persist bounded (up to 8000 characters) cleaned request text per scoped turn for transcript and handoff reuse, and keep stable `.flock` mutex files plus separate `.json` reservations in the shared state directory. Legacy `.lock` directories are never reclaimed; they fail closed for an idle-gated migration or fresh state directory.
 
 ## Development
 
@@ -152,6 +178,7 @@ Tests run against `test/fixtures/fake-orca/orca.mjs`, a deterministic stand-in f
 - A terminal agent may show an interactive notice (for example a CLI update prompt). Orca blocks the send until a person answers it once in Orca; the bridge reports `send_failed` with Orca's reason.
 - Agent-mode worktree cleanup belongs to Orca. The bridge never removes a worktree; use Orca or a documented cleanup command.
 - Bot-chat progress is not token-level model output. Stable botmux 3.86.0 routes plain `progress` to terminal `onData`, not a card callback. [Bound Item updates](docs/coordinator-delivery.md#item-progress) also use `turn_cot` public-summary snapshots for the host's native/process display, subject to its display switches; unbound tools and private reasoning are omitted. The bridge cannot invent absent milestones and does not advertise `turn_todos` or `turn_notice`. The original formal reply remains `final`.
+- Source-scoped routing depends on the public botmux `interaction-context` host IPC and its documented source env. A provider process that cannot reach the host daemon (or a document, HTTP or headless session that has no Feishu chat identity) fails closed with `source_unresolved`; the bridge never guesses a source from titles or prompt text. Independent conversations do not isolate the Bot's own shared memory. A private-source request whose Item belongs to another conversation is refused (`handoff_blocked`) rather than moving private content into a shared chat. Fake-Orca tests do not prove a real Bot's semantic Item routing or handoff compliance.
 - Bot-chat `terminal_screen` is a read-only text transcript, not a live PTY: the web terminal is a follower pinned to the published 120x40 grid and the bridge does not advertise or accept `terminal_input` or `terminal_resize`. Snapshots refresh on `start`, `resume` and each `final`; they are not a byte stream, hidden botmux prompt context is intentionally stripped, and the Orca chat record covers at most the newest 100 entries from `orca agent read`.
 - Disable botmux's own `/repo wt` and `/tw` style flows for this bot so the two worktree lifecycles are not stacked.
 - Optional capabilities such as `turn_steer`, `outbound_message`, `session_tool`, `terminal_input`, `terminal_resize` and `final_ack` are not implemented and are not advertised.

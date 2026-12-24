@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { appendFileSync } from 'node:fs';
 import { BridgeError, ErrorCodes } from '../errors.js';
 import type { Logger } from '../log.js';
 
@@ -12,6 +13,16 @@ export interface OrcaJsonResult {
   transportFailure: boolean;
   /** Structured error payload from the CLI envelope, when present. */
   errorData?: Record<string, unknown>;
+}
+
+export interface OrcaRunOptions {
+  cwd?: string;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  /** Test-only correlation label for a dispatch trace. */
+  traceRole?: string;
+  /** Additional child environment, used by isolated fake-protocol tests. */
+  env?: Record<string, string>;
 }
 
 export interface OrcaCliOptions {
@@ -35,16 +46,18 @@ function clip(text: string, max = 2000): string {
 export class OrcaCli {
   constructor(private readonly options: OrcaCliOptions) {}
 
-  async run(args: string[], options?: { cwd?: string; timeoutMs?: number; signal?: AbortSignal }): Promise<OrcaJsonResult> {
+  async run(args: string[], options?: OrcaRunOptions): Promise<OrcaJsonResult> {
     const fullArgs = args.includes('--json') ? [...args] : [...args, '--json'];
     const timeoutMs = options?.timeoutMs ?? this.options.timeoutMs;
     this.options.logger.debug('orca cli start', { args: redact(fullArgs) });
     return new Promise<OrcaJsonResult>((resolve, reject) => {
       const child = spawn(this.options.bin, fullArgs, {
         cwd: options?.cwd,
-        env: { ...(this.options.env ?? process.env) },
+        env: { ...(this.options.env ?? process.env), ...(options?.env ?? {}) },
         stdio: ['ignore', 'pipe', 'pipe'],
       });
+      recordDispatchSpawn(child.pid ?? -1, fullArgs, options?.traceRole,
+        this.options.env?.ORCA_BRIDGE_DISPATCH_LOG ?? process.env.ORCA_BRIDGE_DISPATCH_LOG);
       const onAbort = () => {
         child.kill('SIGTERM');
         setTimeout(() => child.kill('SIGKILL'), 2000).unref();
@@ -115,6 +128,24 @@ export class OrcaCli {
       });
     });
   }
+}
+
+function recordDispatchSpawn(pid: number, args: string[], traceRole?: string, logPath = process.env.ORCA_BRIDGE_DISPATCH_LOG): void {
+  if (!logPath) return;
+  const role = traceRole ?? roleForArgs(args);
+  try {
+    appendFileSync(logPath, `${JSON.stringify({ pid, phase: 'spawn', role, at: Date.now() })}\n`);
+  } catch {
+    // Tracing must never change CLI execution.
+  }
+}
+
+function roleForArgs(args: string[]): string {
+  if (args[0] === 'agent' && args[1] === 'read') return 'agent-read';
+  if (args[0] === 'orchestration' && args[1] === 'check') return 'orch-check';
+  if (args[0] === 'orchestration' && args[1] === 'inbox') return 'orch-inbox';
+  if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'show') return 'item-show';
+  return 'other';
 }
 
 function describeError(error: unknown): string | undefined {

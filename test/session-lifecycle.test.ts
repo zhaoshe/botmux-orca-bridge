@@ -1,14 +1,16 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import type { Event } from '../src/protocol/types.js';
+import { assertPollingStopped } from './helpers/dispatch-barrier.js';
 
 const providerBin = fileURLToPath(new URL('../../bin/botmux-orca-provider', import.meta.url));
 const fakeOrca = fileURLToPath(new URL('../../test/fixtures/fake-orca/orca.mjs', import.meta.url));
+const dispatchRecorder = fileURLToPath(new URL('../../test/fixtures/fake-orca/dispatch-recorder.sh', import.meta.url));
 
 interface HarnessOptions {
   surface?: 'chat' | 'terminal';
@@ -20,6 +22,8 @@ interface HarnessOptions {
   dir?: string;
   coordinator?: boolean | 'title';
   coordinatorChat?: 'open' | 'closed' | 'missing';
+  /** Record every fake-Orra dispatch (including pre-lock) to a JSONL log. */
+  dispatchLog?: boolean;
 }
 
 const coordinatorId = '11111111-1111-4111-8111-111111111111';
@@ -31,12 +35,16 @@ class Harness {
   readonly dir: string;
   readonly worldPath: string;
   readonly repoDir: string;
+  readonly dispatchLogPath: string;
+  private readonly dispatchLogEnabled: boolean;
   stderr = '';
   private readonly waiters: Array<{ predicate: (event: Event) => boolean; resolve: (event: Event) => void; reject: (error: Error) => void; timer: NodeJS.Timeout }> = [];
 
   constructor(options: HarnessOptions = {}) {
+    this.dispatchLogEnabled = options.dispatchLog === true;
     this.dir = options.dir ?? mkdtempSync(join(tmpdir(), 'bridge-lifecycle-'));
     this.worldPath = join(this.dir, 'world.json');
+    this.dispatchLogPath = join(this.dir, 'dispatches.jsonl');
     this.repoDir = join(this.dir, 'repo');
     mkdirSync(this.repoDir, { recursive: true });
     execFileSync('git', ['init', '-q', this.repoDir]);
@@ -50,7 +58,7 @@ class Harness {
     this.child = spawn(process.execPath, [providerBin], {
       env: {
         ...process.env,
-        ORCA_BIN: fakeOrca,
+        ORCA_BIN: options.dispatchLog ? dispatchRecorder : fakeOrca,
         ORCA_BRIDGE_STATE_DIR: join(this.dir, 'state'),
         ...(options.target === 'bot-chat' ? { ORCA_BRIDGE_TARGET: 'bot-chat', ORCA_BRIDGE_BOT: options.bot ?? 'test-bot' } : {}),
         ORCA_BRIDGE_SURFACE: options.surface ?? 'chat',
@@ -60,6 +68,11 @@ class Harness {
         ORCA_BRIDGE_DRAIN_TIMEOUT_S: '2',
         ORCA_BRIDGE_LOG_LEVEL: 'debug',
         FAKE_ORCA_WORLD: this.worldPath,
+        ...(options.dispatchLog ? {
+          FAKE_ORCA_DISPATCH_LOG: this.dispatchLogPath,
+          FAKE_ORCA_REAL_BIN: fakeOrca,
+          ORCA_BRIDGE_DISPATCH_LOG: this.dispatchLogPath,
+        } : {}),
         ...(options.coordinator ? {
           ORCA_BRIDGE_BOT_CHAT_MODE: 'coordinator',
           ORCA_BRIDGE_COORDINATOR_CHAT: options.coordinator === 'title' ? '' : coordinatorId,
@@ -97,6 +110,13 @@ class Harness {
 
   private receive(event: Event): void {
     this.events.push(event);
+    if (this.dispatchLogEnabled && event.type === 'final') {
+      try {
+        appendFileSync(this.dispatchLogPath, `${JSON.stringify({ phase: 'final-boundary', at: Date.now() })}\n`);
+      } catch {
+        // Test tracing must not affect the provider event loop.
+      }
+    }
     for (const waiter of [...this.waiters]) {
       if (waiter.predicate(event)) {
         clearTimeout(waiter.timer);
@@ -171,15 +191,18 @@ test('two source topics follow the same real Item and an unrelated source follow
     FAKE_ORCA_COORDINATOR_ITEM: itemUid, FAKE_ORCA_TURN_REPLY_DELAY_MS: '1800',
     FAKE_ORCA_ITEM_MILESTONES: JSON.stringify(['ONE_PUBLIC_CHECK']),
     FAKE_ORCA_ITEM_STATUS: 'needs_you', FAKE_ORCA_ITEM_LATE: '1',
+    FAKE_ORCA_ITEM_EVENTS_ON_READ: '1', FAKE_ORCA_HOLD_FINAL_UNTIL_ITEM_EVENTS: '1',
   } });
   const h2 = new Harness({ target: 'bot-chat', coordinator: true, dir: h1.dir, env: {
     FAKE_ORCA_COORDINATOR_ITEM: itemUid, FAKE_ORCA_TURN_REPLY_DELAY_MS: '1800',
     FAKE_ORCA_ITEM_MILESTONES: JSON.stringify(['TWO_PUBLIC_CONTINUATION']),
     FAKE_ORCA_ITEM_REPLAY: '1', FAKE_ORCA_ITEM_LATE: '1',
+    FAKE_ORCA_ITEM_EVENTS_ON_READ: '1', FAKE_ORCA_HOLD_FINAL_UNTIL_ITEM_EVENTS: '1',
   } });
   const h3 = new Harness({ target: 'bot-chat', coordinator: true, dir: h1.dir, env: {
     FAKE_ORCA_COORDINATOR_ITEM: unrelatedItemUid, FAKE_ORCA_TURN_REPLY_DELAY_MS: '1500',
     FAKE_ORCA_ITEM_MILESTONES: JSON.stringify(['UNRELATED_CHECK']),
+    FAKE_ORCA_ITEM_EVENTS_ON_READ: '1', FAKE_ORCA_HOLD_FINAL_UNTIL_ITEM_EVENTS: '1',
   } });
   try {
     for (const [h, id] of [[h1, 's1'], [h2, 's2'], [h3, 's3']] as const) {
@@ -252,6 +275,7 @@ for (const [name, env, expectedReads] of [
 test('a bound Item with no new events produces only its real initial state, not invented milestones', async () => {
   const h = new Harness({ target: 'bot-chat', coordinator: true, env: {
     FAKE_ORCA_COORDINATOR_ITEM: itemUid, FAKE_ORCA_TURN_REPLY_DELAY_MS: '900',
+    FAKE_ORCA_HOLD_FINAL_UNTIL_ITEM_EVENTS: '1',
   } });
   try {
     h.send(start('s1', h.repoDir)); await h.next((e) => e.type === 'ready');
@@ -270,6 +294,7 @@ test('Item display keeps its heading once and identical text from different reco
     FAKE_ORCA_COORDINATOR_ITEM: itemUid, FAKE_ORCA_TURN_REPLY_DELAY_MS: '3000',
     FAKE_ORCA_ITEM_TITLE: '恢复边界', FAKE_ORCA_ITEM_STATUS: 'needs_you',
     FAKE_ORCA_ITEM_REPLAY: '1', FAKE_ORCA_ITEM_MILESTONES: JSON.stringify([text, text]),
+    FAKE_ORCA_ITEM_EVENTS_ON_READ: '1', FAKE_ORCA_HOLD_FINAL_UNTIL_ITEM_EVENTS: '1',
   } });
   try {
     h.send(start('s1', h.repoDir)); await h.next((e) => e.type === 'ready');
@@ -289,6 +314,7 @@ test('bound Item watermark and event dedupe survive timeout and provider resume'
     FAKE_ORCA_COORDINATOR_ITEM: itemUid, FAKE_ORCA_TURN_REPLY_DELAY_MS: '5000',
     ORCA_BRIDGE_MAX_TURN_WAIT_S: '2', FAKE_ORCA_ITEM_REPLAY: '1',
     FAKE_ORCA_ITEM_MILESTONES: JSON.stringify(['BEFORE_ITEM_TIMEOUT', 'AFTER_ITEM_TIMEOUT', 'AFTER_ITEM_REATTACH']),
+    FAKE_ORCA_HOLD_FINAL_UNTIL_ITEM_EVENTS: '1',
   } });
   let saved: Extract<Event, { type: 'ready' }>['state'];
   try {
@@ -381,6 +407,7 @@ test('Item reattach re-waits the original question and resumes watching its save
   const h = new Harness({ target: 'bot-chat', coordinator: true, env: {
     FAKE_ORCA_COORDINATOR_ITEM: itemUid, FAKE_ORCA_TURN_REPLY_DELAY_MS: '4200',
     ORCA_BRIDGE_DRAIN_TIMEOUT_S: '1', FAKE_ORCA_ITEM_MILESTONES: JSON.stringify(['AFTER_LOCAL_REATTACH']),
+    FAKE_ORCA_HOLD_FINAL_UNTIL_ITEM_EVENTS: '1',
   } });
   try {
     h.send(start('s1', h.repoDir)); await h.next((e) => e.type === 'ready');
@@ -403,6 +430,7 @@ test('Item permissions are rechecked after binding and later native final still 
   const h = new Harness({ target: 'bot-chat', coordinator: true, env: {
     FAKE_ORCA_COORDINATOR_ITEM: itemUid, FAKE_ORCA_TURN_REPLY_DELAY_MS: '1100',
     FAKE_ORCA_ITEM_DENY_AFTER: '1', FAKE_ORCA_ITEM_MILESTONES: JSON.stringify(['NO_LONGER_AUTHORIZED']),
+    FAKE_ORCA_HOLD_FINAL_UNTIL_ITEM_READ_COUNT: '2',
   } });
   try {
     h.send(start('s1', h.repoDir)); await h.next((e) => e.type === 'ready');
@@ -512,6 +540,7 @@ test('two delivery providers keep interleaved source replies separate while shar
     FAKE_ORCA_BOT_REPLY_TEXT: 'DELIVERY_ONE_ONLY', FAKE_ORCA_TURN_REPLY_DELAY_MS: '1200',
     FAKE_ORCA_COORDINATOR_PROGRESS: JSON.stringify(['ONE_PROGRESS', 'ONE_PROGRESS']),
     FAKE_ORCA_LATE_COORDINATOR_PROGRESS: '1',
+    FAKE_ORCA_HOLD_FINAL_UNTIL_PROGRESS_MAIL: '1',
     FAKE_ORCA_CHAT_GROWTH: JSON.stringify([
       { kind: 'message', role: 'user', text: 'DIRECT_ORCA_USER' },
       { kind: 'message', role: 'assistant', text: 'DIRECT_ORCA_RESPONSE' },
@@ -521,6 +550,7 @@ test('two delivery providers keep interleaved source replies separate while shar
   const h2 = new Harness({ target: 'bot-chat', coordinator: true, dir: h1.dir, env: {
     FAKE_ORCA_BOT_REPLY_TEXT: 'DELIVERY_TWO_ONLY', FAKE_ORCA_TURN_REPLY_DELAY_MS: '1000',
     FAKE_ORCA_COORDINATOR_PROGRESS: JSON.stringify(['TWO_PROGRESS']),
+    FAKE_ORCA_HOLD_FINAL_UNTIL_PROGRESS_MAIL: '1',
   } });
   try {
     h1.send(start('s1', realpathSync(h1.repoDir)));
@@ -672,6 +702,7 @@ test('coordinator timeout and reattach dedupe progress and a settled turn is not
   const h1 = new Harness({ target: 'bot-chat', coordinator: true, env: {
     ORCA_BRIDGE_MAX_TURN_WAIT_S: '1', FAKE_ORCA_TURN_REPLY_DELAY_MS: '3000',
     FAKE_ORCA_COORDINATOR_PROGRESS: JSON.stringify(['BEFORE_TIMEOUT', 'BEFORE_TIMEOUT', 'AFTER_TIMEOUT']),
+    FAKE_ORCA_HOLD_FINAL_UNTIL_PROGRESS_MAIL: '1',
   } });
   let saved: Extract<Event, { type: 'ready' }>['state'];
   try {
@@ -1107,7 +1138,9 @@ function userEntries(h: Harness): unknown[] {
 }
 
 test('a timed-out turn is re-waited on retry, never sent again', async () => {
-  const h = new Harness({ env: { FAKE_ORCA_TURN_DELAY_MS: '2500', ORCA_BRIDGE_MAX_TURN_WAIT_S: '2', ORCA_BRIDGE_WAIT_TIMEOUT_S: '1' } });
+  // The agent settles well after the 2s turn budget, so slow process spawns
+  // under parallel load cannot turn the first attempt into a completed turn.
+  const h = new Harness({ env: { FAKE_ORCA_TURN_DELAY_MS: '4000', ORCA_BRIDGE_MAX_TURN_WAIT_S: '2', ORCA_BRIDGE_WAIT_TIMEOUT_S: '1' } });
   try {
     h.send(hello('h1'));
     await h.next((event) => event.type === 'hello');
@@ -1514,7 +1547,7 @@ test('a timed-out bot-chat turn re-waits on retry without sending again', async 
   const h = new Harness({
     target: 'bot-chat',
     env: {
-      FAKE_ORCA_BOT_REPLY_DELAY_MS: '2500',
+      FAKE_ORCA_BOT_REPLY_DELAY_MS: '3000',
       ORCA_BRIDGE_MAX_TURN_WAIT_S: '2',
       ORCA_BRIDGE_WAIT_TIMEOUT_S: '1',
     },
@@ -2040,6 +2073,7 @@ function agentReadCalls(h: Harness): number {
 test('bot-chat emits public tool activity and cumulative tool snapshots only during the accepted turn', async () => {
   const h = new Harness({
     target: 'bot-chat',
+    dispatchLog: true,
     env: {
       FAKE_ORCA_TURN_REPLY_DELAY_MS: '2400',
       FAKE_ORCA_CHAT_GROWTH: JSON.stringify([
@@ -2049,6 +2083,8 @@ test('bot-chat emits public tool activity and cumulative tool snapshots only dur
         { kind: 'tool', name: 'custom_tool', state: 'completed' },
       ]),
       ORCA_BRIDGE_PROGRESS_POLL_MS: '50',
+      FAKE_ORCA_CHAT_GROWTH_ON_READ: '1',
+      FAKE_ORCA_HOLD_FINAL_UNTIL_PROGRESS_READ: '1',
     },
   });
   try {
@@ -2073,9 +2109,12 @@ test('bot-chat emits public tool activity and cumulative tool snapshots only dur
     assert.deepEqual(first.entries, [call1]);
     const final = await h.next((event) => event.type === 'final');
     await h.next((event) => event.type === 'terminal_screen' && h.events.indexOf(event) > h.events.indexOf(final));
-    const readsAfterFinal = agentReadCalls(h);
-    await new Promise((resolve) => setTimeout(resolve, 350));
-    assert.equal(agentReadCalls(h), readsAfterFinal, 'no polls after final');
+    await assertPollingStopped({
+      logPath: h.dispatchLogPath,
+      readCount: () => agentReadCalls(h),
+      events: h.events,
+      finalIndex: h.events.indexOf(final),
+    });
     const display = h.events.filter((event) => event.type === 'turn_activity' || event.type === 'turn_cot');
     assert.ok(display.every((event) => event.turnId === 'turn-1'
       && h.events.indexOf(event) > h.events.indexOf(busy) && h.events.indexOf(event) < h.events.indexOf(final)));
@@ -2108,11 +2147,14 @@ test('bot-chat streams assistant progress but filters raw prompts and tool state
   ];
   const h = new Harness({
     target: 'bot-chat',
+    dispatchLog: true,
     env: {
       FAKE_ORCA_TURN_REPLY_DELAY_MS: '1200',
       FAKE_ORCA_CHAT_GROWTH: JSON.stringify(growth),
       FAKE_ORCA_BOT_REPLY_TEXT: 'done from bot',
       ORCA_BRIDGE_PROGRESS_POLL_MS: '50',
+      FAKE_ORCA_CHAT_GROWTH_ON_READ: '1',
+      FAKE_ORCA_HOLD_FINAL_UNTIL_PROGRESS_READ: '1',
     },
   });
   try {
@@ -2152,11 +2194,21 @@ test('bot-chat streams assistant progress but filters raw prompts and tool state
     }
 
     await h.next((event) => event.type === 'terminal_screen' && event.snapshot.includes('check the whitelist'));
-    const readsAfterFinal = agentReadCalls(h);
-    const progressAfterFinal = progressEvents(h).length;
-    await new Promise((resolve) => setTimeout(resolve, 400));
-    assert.equal(agentReadCalls(h), readsAfterFinal, 'no progress polling after final');
-    assert.equal(progressEvents(h).length, progressAfterFinal, 'no progress events after final');
+    // Positive dispatch barrier: drain every read dispatched before/around the
+    // final (including a child starved before the fake lock), then observe a
+    // window and assert no new read and no progress/tool/CoT output after the
+    // final. The check reads the full event list after the window, so an event
+    // emitted during the barrier cannot escape the pre-barrier snapshot.
+    await assertPollingStopped({
+      logPath: h.dispatchLogPath,
+      readCount: () => agentReadCalls(h),
+      events: h.events,
+      finalIndex,
+    });
+    assert.ok(
+      progressEvents(h).every((event) => h.events.indexOf(event) < finalIndex),
+      'all progress events are before the final',
+    );
   } finally {
     await h.close();
   }
@@ -2219,6 +2271,8 @@ test('bot-chat progress stays with its own turn and does not leak into the next 
       FAKE_ORCA_CHAT_GROWTH: JSON.stringify(growth),
       FAKE_ORCA_BOT_REPLY_TEXT: 'turn reply',
       ORCA_BRIDGE_PROGRESS_POLL_MS: '50',
+      FAKE_ORCA_CHAT_GROWTH_ON_READ: '1',
+      FAKE_ORCA_HOLD_FINAL_UNTIL_PROGRESS_READ: '1',
     },
   });
   try {
