@@ -5,8 +5,40 @@ import { BridgeError, ErrorCodes } from '../errors.js';
 import { CHAT_UUID, type CoordinatorRoute, type Surface, type Target, type WorktreeMode } from '../config.js';
 import { validItemBinding, type CoordinatorItemBinding } from '../coordinator-item.js';
 import { validCoordinatorDisplay, type CoordinatorDisplayEntry } from '../coordinator-display.js';
+import { validSourceKind, type SourceKind } from '../source-routing.js';
 
 export type TurnPhase = 'ack' | 'sending' | 'waiting' | 'reading';
+
+/** Frozen ingress classification for a source-scoped conversation. Raw Feishu
+ * identifiers are not persisted; only the canonical key hash and route kind. */
+export interface SourceScopedState {
+  root: string;
+  rulesHash: string;
+  keyHash: string;
+  kind: SourceKind;
+  title: string;
+  confirmedBy: 'interaction-context' | 'host-env';
+  titlePending?: true;
+}
+
+/** A bridge-sent handoff of a source request to the Item's owning conversation. */
+export interface SourceHandoffState {
+  targetChatId: string;
+  itemUid: string;
+  subject: string;
+  messageId?: string;
+  retryRequestId?: string;
+  phase: 'sending' | 'waiting';
+}
+
+export interface CoordinatorRequestEntry {
+  turnId: string;
+  messageId: string;
+  contentHash: string;
+  displayText: string;
+  /** Present when the bridge handed this source request to another conversation. */
+  handoff?: { chatId: string; subject: string; messageId: string };
+}
 
 export interface LastTurn {
   turnId: string;
@@ -22,6 +54,7 @@ export interface LastTurn {
   coordinatorItem?: CoordinatorItemBinding;
   coordinatorDisplay?: CoordinatorDisplayEntry[];
   coordinatorDispatchAttempt?: number;
+  sourceHandoff?: SourceHandoffState;
   phase: TurnPhase;
   contentHash: string;
   attempts: number;
@@ -37,10 +70,12 @@ export interface SessionState {
   cwd: string;
   target: Target;
   botName?: string;
+  botLarkAppId?: string;
   coordinator?: CoordinatorRoute;
+  sourceScoped?: SourceScopedState;
   coordinatorChatId?: string;
   coordinatorTitlePending?: true;
-  coordinatorRequests?: Array<{ turnId: string; messageId: string; contentHash: string; displayText: string }>;
+  coordinatorRequests?: CoordinatorRequestEntry[];
   runId?: string;
   runCreateRetryId?: string;
   chatId?: string;
@@ -186,6 +221,26 @@ function validateState(value: unknown): SessionState {
       && (!Number.isSafeInteger(turn.coordinatorDispatchAttempt) || Number(turn.coordinatorDispatchAttempt) < 0)) {
       throw new BridgeError(ErrorCodes.state_corrupt, 'lastTurn has invalid Item display dispatch attempt');
     }
+    let sourceHandoff: SourceHandoffState | undefined;
+    if (turn.sourceHandoff !== undefined) {
+      const rawHandoff = turn.sourceHandoff as Record<string, unknown> | null;
+      if (!rawHandoff || typeof rawHandoff.targetChatId !== 'string' || !CHAT_UUID.test(rawHandoff.targetChatId)
+        || typeof rawHandoff.itemUid !== 'string' || !CHAT_UUID.test(rawHandoff.itemUid)
+        || typeof rawHandoff.subject !== 'string' || rawHandoff.subject.length === 0
+        || (rawHandoff.phase !== 'sending' && rawHandoff.phase !== 'waiting')
+        || (rawHandoff.messageId !== undefined && typeof rawHandoff.messageId !== 'string')
+        || (rawHandoff.retryRequestId !== undefined && typeof rawHandoff.retryRequestId !== 'string')) {
+        throw new BridgeError(ErrorCodes.state_corrupt, 'lastTurn has invalid source handoff state');
+      }
+      sourceHandoff = {
+        targetChatId: rawHandoff.targetChatId,
+        itemUid: rawHandoff.itemUid,
+        subject: rawHandoff.subject,
+        phase: rawHandoff.phase,
+        ...(typeof rawHandoff.messageId === 'string' ? { messageId: rawHandoff.messageId } : {}),
+        ...(typeof rawHandoff.retryRequestId === 'string' ? { retryRequestId: rawHandoff.retryRequestId } : {}),
+      };
+    }
     lastTurn = {
       turnId: turn.turnId,
       phase,
@@ -201,6 +256,7 @@ function validateState(value: unknown): SessionState {
       ...(turn.coordinatorItem !== undefined ? { coordinatorItem: turn.coordinatorItem as CoordinatorItemBinding } : {}),
       ...(turn.coordinatorDisplay !== undefined ? { coordinatorDisplay: turn.coordinatorDisplay as CoordinatorDisplayEntry[] } : {}),
       ...(turn.coordinatorDispatchAttempt !== undefined ? { coordinatorDispatchAttempt: Number(turn.coordinatorDispatchAttempt) } : {}),
+      ...(sourceHandoff ? { sourceHandoff } : {}),
     };
   }
   let openingAttempts: number | undefined;
@@ -235,10 +291,29 @@ function validateState(value: unknown): SessionState {
     if (value !== undefined) (state as unknown as Record<string, unknown>)[key] = value;
   };
   for (const key of [
-    'botName', 'runId', 'runCreateRetryId', 'chatId', 'chatTitle', 'openingMessageId', 'openingRetryRequestId',
+    'botName', 'botLarkAppId', 'runId', 'runCreateRetryId', 'chatId', 'chatTitle', 'openingMessageId', 'openingRetryRequestId',
     'repoId', 'worktreeId', 'worktreePath', 'branch', 'remoteSessionId', 'orcaSessionId', 'orcaTerminalHandle', 'launchOperationId',
   ]) optionalString(key);
   if (openingAttempts !== undefined) state.openingAttempts = openingAttempts;
+  if (raw.sourceScoped !== undefined) {
+    const scoped = raw.sourceScoped as Record<string, unknown> | null;
+    if (!scoped || target !== 'bot-chat' || typeof scoped.root !== 'string' || typeof scoped.rulesHash !== 'string'
+      || !/^[a-f0-9]{64}$/.test(scoped.rulesHash) || typeof scoped.keyHash !== 'string'
+      || !/^[a-f0-9]{64}$/.test(scoped.keyHash) || !validSourceKind(scoped.kind)
+      || typeof scoped.title !== 'string' || scoped.title.length === 0 || scoped.title.length > 200
+      || (scoped.confirmedBy !== 'interaction-context' && scoped.confirmedBy !== 'host-env')) {
+      throw new BridgeError(ErrorCodes.state_corrupt, 'invalid source-scoped routing identity');
+    }
+    state.sourceScoped = {
+      root: scoped.root,
+      rulesHash: scoped.rulesHash,
+      keyHash: scoped.keyHash,
+      kind: scoped.kind,
+      title: scoped.title,
+      confirmedBy: scoped.confirmedBy,
+      ...(scoped.titlePending === true ? { titlePending: true as const } : {}),
+    };
+  }
   if (raw.coordinator !== undefined) {
     const route = raw.coordinator as Record<string, unknown> | null;
     if (!route || target !== 'bot-chat' || typeof route.root !== 'string'
@@ -257,15 +332,29 @@ function validateState(value: unknown): SessionState {
       state.coordinatorChatId = raw.coordinatorChatId;
     }
     if (raw.coordinatorTitlePending === true) state.coordinatorTitlePending = true;
-    if (raw.coordinatorRequests !== undefined) {
-      if (!Array.isArray(raw.coordinatorRequests) || raw.coordinatorRequests.length > 200
-        || raw.coordinatorRequests.some((entry) => !entry || typeof entry.turnId !== 'string'
-          || typeof entry.messageId !== 'string' || typeof entry.contentHash !== 'string'
-          || typeof entry.displayText !== 'string' || entry.displayText.length > 8000)) {
-        throw new BridgeError(ErrorCodes.state_corrupt, 'invalid coordinator request inventory');
-      }
-      state.coordinatorRequests = raw.coordinatorRequests;
+  }
+  if (raw.coordinatorRequests !== undefined) {
+    if (!Array.isArray(raw.coordinatorRequests) || raw.coordinatorRequests.length > 200
+      || raw.coordinatorRequests.some((entry) => !entry || typeof entry.turnId !== 'string'
+        || typeof entry.messageId !== 'string' || typeof entry.contentHash !== 'string'
+        || typeof entry.displayText !== 'string' || entry.displayText.length > 8000)) {
+      throw new BridgeError(ErrorCodes.state_corrupt, 'invalid coordinator request inventory');
     }
+    state.coordinatorRequests = raw.coordinatorRequests.map((entry: Record<string, unknown>) => {
+      const handoff = entry.handoff as Record<string, unknown> | undefined;
+      if (handoff === undefined) {
+        return { turnId: entry.turnId as string, messageId: entry.messageId as string,
+          contentHash: entry.contentHash as string, displayText: entry.displayText as string };
+      }
+      if (!handoff || typeof handoff.chatId !== 'string' || !CHAT_UUID.test(handoff.chatId)
+        || typeof handoff.subject !== 'string' || handoff.subject.length === 0
+        || typeof handoff.messageId !== 'string' || handoff.messageId.length === 0) {
+        throw new BridgeError(ErrorCodes.state_corrupt, 'invalid coordinator handoff receipt');
+      }
+      return { turnId: entry.turnId as string, messageId: entry.messageId as string,
+        contentHash: entry.contentHash as string, displayText: entry.displayText as string,
+        handoff: { chatId: handoff.chatId, subject: handoff.subject, messageId: handoff.messageId } };
+    });
   }
   if (lastScreenSequence !== undefined) state.lastScreenSequence = lastScreenSequence;
   if (raw.repoKind === 'git' || raw.repoKind === 'folder') state.repoKind = raw.repoKind;

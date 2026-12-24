@@ -1,20 +1,29 @@
 import { BridgeError, ErrorCodes } from './errors.js';
 import { isAbsolute, resolve } from 'node:path';
 import { loadCoordinationRules } from './coordination-rules.js';
+import { readHostSourceEnv, type HostSourceSnapshot } from './source-routing.js';
 
 export type WorktreeMode = 'per-session' | 'existing' | 'child';
 export type Surface = 'chat' | 'terminal';
 export type LogLevel = 'debug' | 'info' | 'warn' | 'error';
 export type Target = 'agent' | 'bot-chat';
+export type BotChatMode = 'per-session' | 'coordinator' | 'source-scoped';
 export const CHAT_UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 export type CoordinatorRoute = ({ chatId: string; title?: never } | { title: string; chatId?: never })
   & { root: string; rulesHash: string };
+export interface SourceScopedRoute {
+  root: string;
+  rulesHash: string;
+  botmuxBin: string;
+  lockWaitS: number;
+}
 
 export interface Config {
   orcaBin: string;
   environment: string;
   stateDir: string;
   target: Target;
+  botChatMode: BotChatMode;
   botName?: string;
   agent: string;
   surface: Surface;
@@ -29,8 +38,12 @@ export interface Config {
   logLevel: LogLevel;
   cliTimeoutMs: number;
   coordinator?: CoordinatorRoute;
+  sourceScoped?: SourceScopedRoute;
   coordinatorRules?: string;
   coordinatorLockWaitS: number;
+  /** Documented host-injected source env (`BOTMUX_*`), when the provider runs
+   * inside a botmux session. Never used to override the live interaction context. */
+  hostSource?: HostSourceSnapshot;
 }
 
 const LOG_LEVELS: readonly LogLevel[] = ['debug', 'info', 'warn', 'error'];
@@ -64,9 +77,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   if (target === 'bot-chat' && !botName) {
     throw new BridgeError(ErrorCodes.config_invalid, 'ORCA_BRIDGE_BOT is required when ORCA_BRIDGE_TARGET=bot-chat');
   }
-  const botChatMode = enumFromEnv(env, 'ORCA_BRIDGE_BOT_CHAT_MODE', ['per-session', 'coordinator'] as const, 'per-session');
+  const botChatMode = enumFromEnv(env, 'ORCA_BRIDGE_BOT_CHAT_MODE', ['per-session', 'coordinator', 'source-scoped'] as const, 'per-session');
   const stateDir = env.ORCA_BRIDGE_STATE_DIR?.trim() || defaultStateDir;
   let coordinator: Config['coordinator'];
+  let sourceScoped: Config['sourceScoped'];
   let coordinatorRules: string | undefined;
   if (botChatMode === 'coordinator') {
     if (target !== 'bot-chat') throw new BridgeError(ErrorCodes.config_invalid, 'coordinator mode requires bot-chat');
@@ -83,15 +97,32 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     coordinator = { ...(chatId ? { chatId: chatId.toLowerCase() } : { title }), root: resolve(root), rulesHash: rules.hash };
     coordinatorRules = rules.text;
   }
+  if (botChatMode === 'source-scoped') {
+    if (target !== 'bot-chat') throw new BridgeError(ErrorCodes.config_invalid, 'source-scoped mode requires bot-chat');
+    const root = env.ORCA_BRIDGE_SOURCE_ROOT?.trim() ?? '';
+    if (!isAbsolute(root) || !isAbsolute(stateDir) || resolve(stateDir) === resolve(defaultStateDir)) {
+      throw new BridgeError(ErrorCodes.config_invalid, 'source-scoped mode requires an absolute source root and an explicit independent state directory');
+    }
+    const rules = loadCoordinationRules();
+    sourceScoped = {
+      root: resolve(root),
+      rulesHash: rules.hash,
+      botmuxBin: env.ORCA_BRIDGE_BOTMUX_BIN?.trim() || 'botmux',
+      lockWaitS: intFromEnv(env, 'ORCA_BRIDGE_SOURCE_LOCK_WAIT_S', 60, 1, 86400),
+    };
+    coordinatorRules = rules.text;
+  }
   const worktreeMode = enumFromEnv(env, 'ORCA_BRIDGE_WORKTREE_MODE', ['per-session', 'existing', 'child'] as const, 'per-session');
   if (worktreeMode === 'child' && !parentWorktree) {
     throw new BridgeError(ErrorCodes.config_invalid, 'ORCA_BRIDGE_PARENT_WORKTREE is required when ORCA_BRIDGE_WORKTREE_MODE=child');
   }
+  const hostSource = readHostSourceEnv(env);
   return {
     orcaBin: env.ORCA_BIN?.trim() || 'orca',
     environment: env.ORCA_ENVIRONMENT?.trim() || 'local',
     stateDir,
     target,
+    botChatMode,
     ...(botName ? { botName } : {}),
     agent: env.ORCA_BRIDGE_AGENT?.trim() || 'codex',
     surface: enumFromEnv(env, 'ORCA_BRIDGE_SURFACE', ['chat', 'terminal'] as const, 'chat'),
@@ -106,6 +137,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     logLevel: enumFromEnv(env, 'ORCA_BRIDGE_LOG_LEVEL', LOG_LEVELS, 'info'),
     cliTimeoutMs: intFromEnv(env, 'ORCA_BRIDGE_CLI_TIMEOUT_MS', 120000, 1000, 600000),
     coordinatorLockWaitS: intFromEnv(env, 'ORCA_BRIDGE_COORDINATOR_LOCK_WAIT_S', 60, 1, 86400),
-    ...(coordinator ? { coordinator, coordinatorRules: coordinatorRules! } : {}),
+    ...(coordinator ? { coordinator } : {}),
+    ...(sourceScoped ? { sourceScoped } : {}),
+    ...(coordinatorRules !== undefined ? { coordinatorRules } : {}),
+    ...(hostSource ? { hostSource } : {}),
   };
 }

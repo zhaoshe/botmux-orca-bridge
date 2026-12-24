@@ -39,6 +39,14 @@ export interface ItemEvent {
   data?: { text?: unknown };
 }
 
+/** One verified native link on an Item (for example a dispatch worker). */
+export interface ItemLink {
+  kind: string;
+  ref: string;
+  state?: string;
+  title?: string;
+}
+
 export interface ItemSnapshot {
   uid: string;
   number: number;
@@ -46,6 +54,10 @@ export interface ItemSnapshot {
   botId: string;
   title: string;
   status: string;
+  /** The conversation that owns the Item, when Orca reports one. */
+  chatId?: string;
+  chatKind?: string;
+  links?: ItemLink[];
   events: ItemEvent[];
 }
 
@@ -95,13 +107,38 @@ export function parseItemSnapshot(raw: unknown): ItemSnapshot {
     || !isRecord(item.owner) || typeof item.owner.name !== 'string'
     || typeof item.owner.botId !== 'string' || !CHAT_UUID.test(item.owner.botId)
     || !Array.isArray(events) || events.length > 256) throw bad();
+  let chatId: string | undefined;
+  let chatKind: string | undefined;
+  if (item.chat !== undefined && item.chat !== null) {
+    if (!isRecord(item.chat)) throw bad();
+    // The responsible chat is verified only when Orca reports a real UUID;
+    // a missing or malformed id is never guessed from the title.
+    if (typeof item.chat.id === 'string' && CHAT_UUID.test(item.chat.id)) chatId = item.chat.id;
+    if (typeof item.chat.kind === 'string' && item.chat.kind.length > 0) chatKind = item.chat.kind;
+  }
+  const links: ItemLink[] = [];
+  if (item.links !== undefined) {
+    if (!Array.isArray(item.links) || item.links.length > 50) throw bad();
+    for (const link of item.links) {
+      if (!isRecord(link) || typeof link.kind !== 'string' || typeof link.ref !== 'string'
+        || link.kind.length === 0 || link.ref.length === 0 || link.ref.length > 256) throw bad();
+      links.push({
+        kind: link.kind,
+        ref: link.ref,
+        ...(typeof link.state === 'string' && link.state.length > 0 ? { state: link.state } : {}),
+        ...(typeof link.title === 'string' && link.title.length > 0 ? { title: link.title.slice(0, 160) } : {}),
+      });
+    }
+  }
   const ids = new Set<string>();
   for (const e of events) {
     if (!isRecord(e) || typeof e.id !== 'string' || !EVENT_ID.test(e.id) || ids.has(e.id) || typeof e.kind !== 'string') throw bad();
     ids.add(e.id);
   }
   return { uid: item.uid, number: item.number, title: item.title, status: item.status,
-    botName: item.owner.name, botId: item.owner.botId, events };
+    botName: item.owner.name, botId: item.owner.botId,
+    ...(chatId ? { chatId } : {}), ...(chatKind ? { chatKind } : {}),
+    ...(links.length > 0 ? { links } : {}), events };
 }
 
 export function verifyItemOwner(snapshot: ItemSnapshot, binding: CoordinatorItemBinding): void {

@@ -29,6 +29,11 @@ export const ErrorCodes = {
   cancel_unproven: 'cancel_unproven',
   cancelled: 'cancelled',
   orca_cli_failed: 'orca_cli_failed',
+  source_unresolved: 'source_unresolved',
+  source_mismatch: 'source_mismatch',
+  handoff_failed: 'handoff_failed',
+  handoff_unavailable: 'handoff_unavailable',
+  handoff_blocked: 'handoff_blocked',
   internal_error: 'internal_error',
 } as const;
 

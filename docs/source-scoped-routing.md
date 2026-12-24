@@ -1,0 +1,190 @@
+# Source-Scoped Conversations
+
+`ORCA_BRIDGE_BOT_CHAT_MODE=source-scoped` replaces the single shared
+coordinator conversation with one Orca conversation per Feishu source. It is
+opt-in; `per-session` and `coordinator` keep their defaults and behaviour.
+
+```sh
+ORCA_BRIDGE_TARGET=bot-chat
+ORCA_BRIDGE_BOT=<bot-name>
+ORCA_BRIDGE_BOT_CHAT_MODE=source-scoped
+ORCA_BRIDGE_SOURCE_ROOT=/absolute/approved/working-directory
+ORCA_BRIDGE_STATE_DIR=/absolute/independent/source-state
+# optional
+ORCA_BRIDGE_BOTMUX_BIN=botmux
+ORCA_BRIDGE_SOURCE_LOCK_WAIT_S=60
+```
+
+The root is the shared working directory every source conversation uses;
+`start` and `resume` must use it. All provider processes for the same Bot and
+Orca host must share one state directory. `rebuild` is refused: a source
+conversation mapping is never silently replaced.
+
+## Supported Source Contracts
+
+The `botmux.remote-runner` v1 wire protocol does **not** carry chat, thread,
+chat-type or Bot identity. It carries the botmux `sessionId` (`hello`,
+`start`, `resume`) and, on `turn`, `trustedCaller` (`requestUserOpenId`,
+`requestUserUnionId`, `requestLarkAppId`, `senderType`, `botOwner`).
+
+Source-scoped mode therefore uses the two public host contracts that do
+describe a source:
+
+1. **`botmux interaction-context`** (trusted host IPC). The bridge runs
+   `botmux interaction-context --bot <appId> --session <sessionId> [--actor <openId>]`
+   and validates the documented response
+   `{ok:true, schemaVersion:1, context:{larkAppId, sessionId, status, chatId,
+   rootMessageId, scope, chatType, ownerOpenId, actorOpenId, canTalk, observedAt}}`.
+   This is the authoritative classification: it reports the session's frozen
+   `scope` (`chat` or `thread`), `chatType` (`group` or `p2p`), `chatId`,
+   the thread `rootMessageId`, the owner and the actor's current `canTalk`.
+   A non-`active` session, `canTalk:false`, a malformed or mismatched answer,
+   or a documented refusal (`active_session_not_found`, `receiver_mismatch`,
+   `interaction_origin_unavailable`, `interaction_actor_required`, IPC
+   authorization failures) fails closed with `source_unresolved` or
+   `source_mismatch`.
+2. **Host-injected source env** for tool subprocesses, as documented by
+   botmux: `BOTMUX_SESSION_ID`, `BOTMUX_LARK_APP_ID`, `BOTMUX_CHAT_ID`,
+   `BOTMUX_CHAT_TYPE`, `BOTMUX_SESSION_SCOPE`, `BOTMUX_ROOT_MESSAGE_ID` and
+   `BOTMUX_OWNER_OPEN_ID`. The bridge uses this snapshot only to corroborate a
+   live interaction context, or when an ownerless group session cannot answer
+   `interaction-context` without an actor yet (`interaction_actor_required` at
+   `start`/`resume`). Every later turn re-queries the live API with the real
+   actor and must still match. If the snapshot is incomplete the bridge names
+   the missing field instead of guessing.
+
+The bridge never classifies a source from prompt XML, chat titles, message
+content or a newest-Item heuristic. A source that neither contract can
+classify (for example a document, HTTP or headless session) fails closed.
+
+## Classification And Keys
+
+`classifySource` freezes one route per botmux session:
+
+| Host context | Route | Key components (beyond environment, Bot, app) |
+|---|---|---|
+| `chatType=p2p` | `private` | `chatId` + `userId` (the p2p owner) |
+| `chatType=group`, `scope=thread` | `topic` | `chatId` + `rootMessageId` |
+| `chatType=group`, `scope=chat` | `group` | `chatId` |
+
+Thread/topic scope wins over the ordinary group route; a p2p thread stays on
+the private route. The canonical key also includes `ORCA_ENVIRONMENT`, the
+configured Bot name and the Feishu application id, so different Bots,
+applications and execution environments never share a conversation. The key
+is hashed (`sha256`) before it is stored; raw Feishu identifiers are not
+persisted. Orca chat titles are display-only (`BotMuxBridge source <kind>
+<hash12>`) and are never used to derive a key.
+
+Classification is frozen at trusted ingress. The first resolution persists the
+key hash and route kind in the session state; a later resolution that produces
+a different key fails closed with `source_mismatch` instead of moving the
+request. Because the botmux session's `scope` is itself frozen, a Bot reply
+that creates a thread does not move the ordinary group request to the topic
+route; a later request that genuinely arrives in that thread is a new ingress
+with its own topic route.
+
+## Durable Source Bindings
+
+`<stateDir>/source-bindings/<keyHash>.json` stores the mapping from a source
+key hash to one Orca chat UUID, written atomically (temp file + rename, mode
+0600). `<stateDir>/source-locks/` holds a per-key cross-process lock plus an
+in-flight reservation.
+
+Resolution under the key lock:
+
+1. An existing binding is verified against `orca bot chats --all`. A closed
+   mapped chat is reopened with `orca bot chats open`; if it cannot be reopened
+   or is missing, the start fails with `remote_gone` and no replacement chat is
+   created. A chat id that disagrees with the session state fails with
+   `state_mismatch`.
+2. An in-flight reservation is reconciled from its Run inbox and then from a
+   unique chat title. If neither proves the created chat, the start fails
+   `reconcile_failed` (ambiguous) and creates nothing.
+3. With no binding and no reservation, a unique non-Home chat that already
+   carries the deterministic source title is adopted; two or more matches fail
+   ambiguous.
+4. Otherwise the provider creates one Run and one opening question
+   (`--chat new`, subject = the deterministic title), recovers the chat from
+   the Run inbox or title, renames it, and writes the binding before releasing
+   the lock.
+
+A lost opening reply keeps the reservation and replays with `--retry-request`;
+concurrent starts for one key converge on a single binding. Existing
+per-session and coordinator sessions are never migrated or rewritten: a
+persisted state without the source route fails closed in source-scoped mode.
+
+## Concurrency
+
+Each mapped chat keeps the existing per-chat lock (`coordinator-locks/`) and
+outstanding-request reservation, so turns on the same source conversation
+serialize with a bounded wait (`ORCA_BRIDGE_SOURCE_LOCK_WAIT_S`, default 60
+seconds) and the same exact recovery. Different source keys do not share a
+global lock, so independent sources run concurrently. The lock only serializes
+bridge traffic to that conversation; it does not make the Bot's workers or
+shared memory mutually exclusive.
+
+## Cross-Conversation Items
+
+The Bot keeps every semantic resume/create/clarify decision after reading
+permission-scoped native Items. The bridge never classifies by text similarity
+and never creates, comments on, reassigns or closes Items.
+
+For a deliverable the source chat's Bot binds the original question to a real
+Item UID (existing `botmux-orca-bridge.coordinator-item.v1` message). The
+bridge validates the Item through `orca bot item show <uid>` and also reads its
+owning conversation (`item.chat.id`):
+
+- **Same conversation**: the existing Item progress flow applies unchanged.
+- **Another conversation**: the bridge does not accept the source chat's
+  reply and does not let it execute for that Item. It verifies that the owning
+  conversation is an open non-Home chat, acquires that chat's lock, and sends
+  a `--type handoff` question to `--to bot:<name> --chat <owning-chat>` from
+  the same Run. The handoff body carries the original source request identity
+  (`runId`, original `questionId`, `turnId`, `generation`, `requestTag`), the
+  Item UID, and the executor links already recorded on the Item.
+- The owning coordinator is instructed to read the Item, continue it, wait for
+  or continue existing executors rather than start a competing equivalent
+  worker, record milestones with the original source fields, and reply once
+  with the result. The bridge relays that reply to the original source as its
+  `final` and keeps publishing Item milestones to the original source only.
+- A refusal is relayed as the final; a definitive send refusal
+  (`handoff_unavailable`, `handoff_failed`, `handoff_blocked`) fails the turn
+  without falling back to another conversation or worker. An unknown handoff
+  send is `ambiguous` and replays the saved request with `--retry-request`; it
+  is never sent twice.
+
+The bridge never borrows another conversation's identity, never resumes the
+Item's worker directly, and never forces a stop. Genuine independent
+implementation or review workers may still participate in one Item; the
+boundary is "an equivalent worker for the same work when the Item already has
+an executor". Busy or unknown executors require wait or clarification.
+
+### Privacy Boundary
+
+Each source request has its own binding, Item watermark and display channel,
+so milestones and finals never leak into another source's progress. A
+private-source request whose Item belongs to another conversation is refused
+with `handoff_blocked` rather than moving private content into a shared chat.
+Independent conversations do not isolate the Bot's own shared memory: the Bot
+is still one Bot with one memory and its skills. Private content can only be
+kept out of group/thread progress by the bridge's source-local display rules
+and the Bot's own handling.
+
+## Lifecycle
+
+- `detach` stops the local wait and keeps the source chat, binding and Item.
+- `reattach` re-verifies the mapped chat and resumes the saved Item watermark,
+  handoff receipt and display prefix.
+- `cancel` closes only that provider session when no local turn is active; it
+  never closes the mapped chat, another source or a shared Item, and an active
+  turn still yields a retryable `cancel_unsupported`.
+- A turn timeout keeps the source question (or handoff) persisted; a retry
+  waits again instead of sending a second question.
+
+## What Is Not Proven
+
+The fake Orca and fake botmux fixtures verify the bridge's protocol handling,
+state machine and public CLI contract shapes. They do not prove a real Bot's
+semantic Item routing, that a real Bot obeys the handoff instructions, or that
+Feishu delivered any message. A live cutover needs a separately approved
+deployment with a test Bot and source chats.

@@ -5,6 +5,19 @@ import { promisify } from 'node:util';
 import { BridgeError, ErrorCodes } from './errors.js';
 import { CHAT_UUID, type Config } from './config.js';
 import type { Logger } from './log.js';
+import type { SourceContextClient } from './botmux/context.js';
+import {
+  classifySource,
+  hostSnapshotIdentity,
+  parseInteractionContext,
+  sameSourceIdentity,
+  sourceChatTitle,
+  sourceHandoffBody,
+  sourceKeyHash,
+  formatSourceRoutingBlock,
+  type SourceHandoffEnvelope,
+  type SourceIdentity,
+} from './source-routing.js';
 import {
   normalizeChatId,
   normalizeRunId,
@@ -43,11 +56,12 @@ import {
   type BotChatProgressState,
   type BotChatTurnProtocol,
 } from './bot-chat-protocol.js';
-import { contentHash, type SessionState } from './state/store.js';
+import { contentHash, type CoordinatorRequestEntry, type SessionState, type SourceHandoffState, type SourceScopedState } from './state/store.js';
+import { SourceBindingStore, type SourceBinding } from './state/source-bindings.js';
 import { CoordinatorLock, type Reservation } from './state/coordinator-lock.js';
 import { coordinatorReply, coordinatorTurnBody, formalReply, renderCoordinatorScreen } from './coordinator.js';
-import { COORDINATOR_PROGRESS_LIMIT, coordinatorProgress } from './coordinator-progress.js';
-import { bindingMatches, itemBindingFromMail, itemLabel, itemStateLabel, itemStatus, itemUpdates, verifyItemOwner, type CoordinatorItemBinding } from './coordinator-item.js';
+import { COORDINATOR_PROGRESS_LIMIT, coordinatorProgress, formatCoordinatorProgress } from './coordinator-progress.js';
+import { bindingMatches, formatCoordinatorItem, itemBindingFromMail, itemLabel, itemStateLabel, itemStatus, itemUpdates, verifyItemOwner, type CoordinatorItemBinding, type ItemSnapshot } from './coordinator-item.js';
 import { publicCoordinatorSummary } from './coordinator-display.js';
 import {
   cleanQuestionBody,
@@ -75,6 +89,16 @@ interface ActiveTurn {
   abandoned: boolean;
   abort: AbortController;
   done: Promise<void>;
+  /** Chat lock held for a bridge handoff to the Item's owning conversation. */
+  handoff?: { lock: CoordinatorLock; unlock: () => void };
+}
+
+interface ItemReadResult {
+  binding?: CoordinatorItemBinding;
+  snapshot?: ItemSnapshot;
+  /** The conversation that owns the bound Item, when Orca reports one. */
+  chatId?: string;
+  contents: Array<{ text: string; identity?: string }>;
 }
 
 export interface SessionControllerDeps {
@@ -83,6 +107,8 @@ export interface SessionControllerDeps {
   config: Config;
   logger: Logger;
   emit: (event: Event) => void;
+  /** Public botmux interaction-context reader; required for source-scoped mode. */
+  botmux?: SourceContextClient;
 }
 
 function sleep(ms: number): Promise<void> {
@@ -240,6 +266,13 @@ export class SessionController {
         providerState.rulesHash = state.coordinator.rulesHash;
         providerState.executionBinding = 'unverified';
       }
+      if (state.sourceScoped) {
+        providerState.botChatMode = 'source-scoped';
+        providerState.rulesHash = state.sourceScoped.rulesHash;
+        providerState.sourceKind = state.sourceScoped.kind;
+        providerState.sourceKey = state.sourceScoped.keyHash;
+        providerState.executionBinding = 'unverified';
+      }
       if (state.chatId) {
         backend.remoteSessionId = state.chatId;
         backend.agentThreadId = state.chatId;
@@ -362,12 +395,12 @@ export class SessionController {
         if (existing.botName !== configuredBot) {
           throw new BridgeError(ErrorCodes.state_mismatch, 'persisted bot-chat session uses a different ORCA_BRIDGE_BOT');
         }
-        this.verifyCoordinatorIdentity(existing, cwd);
+        this.verifyRoutingIdentity(existing, cwd);
         this.state = existing;
         await this.recoverBotChatStart(requestId);
         return;
       }
-      this.verifyCoordinatorIdentity(undefined, cwd);
+      this.verifyRoutingIdentity(undefined, cwd);
       const route = this.deps.config.coordinator;
       const state: SessionState = {
         version: 1,
@@ -376,6 +409,7 @@ export class SessionController {
         target: 'bot-chat',
         botName: configuredBot,
         ...(route ? { coordinator: route, coordinatorRequests: [] } : {}),
+        ...(this.deps.config.sourceScoped ? { coordinatorRequests: [] } : {}),
         ...(route?.chatId ? { chatId: route.chatId, coordinatorChatId: route.chatId } : {}),
         ...(route?.title ? { chatTitle: route.title } : {}),
         worktreeMode: this.deps.config.worktreeMode,
@@ -395,23 +429,34 @@ export class SessionController {
     }
   }
 
-  private verifyCoordinatorIdentity(state: SessionState | undefined, cwd: string): void {
+  private verifyRoutingIdentity(state: SessionState | undefined, cwd: string): void {
     const route = this.deps.config.coordinator;
+    const scoped = this.deps.config.sourceScoped;
+    if (state?.sourceScoped && !scoped) {
+      throw new BridgeError(ErrorCodes.state_mismatch, 'persisted session uses source-scoped routing, which is not configured');
+    }
+    if (state?.coordinator && !route) {
+      throw new BridgeError(ErrorCodes.state_mismatch, 'persisted session uses coordinator routing, which is not configured');
+    }
     const previousRules = [PREVIOUS_COORDINATOR_RULES_HASH, DEPLOYED_COORDINATOR_RULES_HASH].includes(state?.coordinator?.rulesHash ?? '')
       && state?.lastTurn?.phase !== 'sending';
-    if (state && (state.coordinator?.chatId !== route?.chatId
+    if (state && route && (state.coordinator?.chatId !== route.chatId
       || state.coordinator?.title !== route?.title || state.coordinator?.root !== route?.root
       || (state.coordinator?.rulesHash !== route?.rulesHash && !previousRules)
-      || (route && (state.chatId !== state.coordinatorChatId || (route.chatId && state.chatId !== route.chatId))))) {
+      || state.chatId !== state.coordinatorChatId || (route.chatId && state.chatId !== route.chatId))) {
       throw new BridgeError(ErrorCodes.state_mismatch, 'coordinator configuration, rules hash or chat does not match persisted routing identity');
     }
-    if (route) {
+    if (state && scoped && (state.sourceScoped?.root !== scoped.root || state.sourceScoped?.rulesHash !== scoped.rulesHash)) {
+      throw new BridgeError(ErrorCodes.state_mismatch, 'source-scoped configuration or rules hash does not match persisted routing identity');
+    }
+    const root = route?.root ?? scoped?.root;
+    if (root) {
       try {
-        if (realpathSync(cwd) === realpathSync(route.root)) return;
+        if (realpathSync(cwd) === realpathSync(root)) return;
       } catch {
         // A missing or inaccessible path cannot establish the configured root.
       }
-      throw new BridgeError(ErrorCodes.state_mismatch, 'coordinator start or resume must use the configured working root');
+      throw new BridgeError(ErrorCodes.state_mismatch, `${route ? 'coordinator' : 'source-scoped'} start or resume must use the configured working root`);
     }
   }
 
@@ -419,6 +464,378 @@ export class SessionController {
     if ([PREVIOUS_COORDINATOR_RULES_HASH, DEPLOYED_COORDINATOR_RULES_HASH].includes(state.coordinator?.rulesHash ?? '')) {
       state.coordinator = this.deps.config.coordinator!;
     }
+  }
+
+  // ------------------------------------------------------ source-scoped routing
+
+  private isScopedRouting(state: SessionState | undefined): boolean {
+    return Boolean(state?.coordinator || state?.sourceScoped);
+  }
+
+  private sourceConfig(): { environment: string; botName: string } {
+    return { environment: this.deps.config.environment, botName: this.deps.config.botName ?? '' };
+  }
+
+  private sourceBindings(): SourceBindingStore {
+    return new SourceBindingStore(this.deps.config.stateDir);
+  }
+
+  private sourceDeadline(): number {
+    return Date.now() + (this.deps.config.sourceScoped?.lockWaitS ?? 60) * 1000;
+  }
+
+  private sourceLock(keyHash: string): CoordinatorLock {
+    return new CoordinatorLock(this.deps.config.stateDir, 'source', keyHash, `source ${keyHash.slice(0, 12)}`, 'source-locks');
+  }
+
+  /** Resolve the authoritative source identity through the public botmux
+   * interaction-context API. Only an ownerless group without an actor yet may
+   * use the documented host-injected source env, and only when complete. */
+  private async readSourceIdentity(
+    state: SessionState, actorOpenId?: string, larkAppId?: string,
+  ): Promise<{ identity: SourceIdentity; confirmedBy: 'interaction-context' | 'host-env' }> {
+    if (!this.deps.config.sourceScoped) {
+      throw new BridgeError(ErrorCodes.config_invalid, 'source-scoped routing is not configured');
+    }
+    const sessionId = state.botmuxSessionId;
+    const appId = larkAppId ?? state.botLarkAppId ?? this.deps.config.hostSource?.larkAppId;
+    if (!appId) {
+      throw new BridgeError(ErrorCodes.source_unresolved,
+        'source-scoped routing has no authoritative Feishu application identity (BOTMUX_LARK_APP_ID)');
+    }
+    const client = this.deps.botmux;
+    if (!client) {
+      throw new BridgeError(ErrorCodes.source_unresolved, 'source-scoped routing requires the botmux interaction-context client');
+    }
+    try {
+      const raw = await client.interactionContext({ larkAppId: appId, sessionId, ...(actorOpenId ? { actorOpenId } : {}) });
+      const context = parseInteractionContext(raw, { larkAppId: appId, sessionId, ...(actorOpenId ? { actorOpenId } : {}) });
+      const identity = classifySource(context, this.sourceConfig());
+      const snapshot = hostSnapshotIdentity(this.deps.config.hostSource, sessionId, this.sourceConfig());
+      if ('identity' in snapshot && !sameSourceIdentity(snapshot.identity, identity)) {
+        throw new BridgeError(ErrorCodes.source_mismatch, 'interaction-context and the host-injected source env disagree');
+      }
+      return { identity, confirmedBy: 'interaction-context' };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      // An ownerless group has no actor at start/resume: interaction-context
+      // answers `interaction_actor_required`. The documented host-injected
+      // source env is the only other trusted ingress record for that case.
+      if (!actorOpenId && /interaction_actor_required/.test(message)) {
+        const snapshot = hostSnapshotIdentity(this.deps.config.hostSource, sessionId, this.sourceConfig());
+        if ('identity' in snapshot) return { identity: snapshot.identity, confirmedBy: 'host-env' };
+        throw new BridgeError(ErrorCodes.source_unresolved,
+          `source-scoped routing needs an actor for this group session and the host env is missing ${snapshot.missing}`);
+      }
+      throw error;
+    }
+  }
+
+  /** Freeze (or re-verify) the source classification at trusted ingress. */
+  private freezeSourceScopedState(
+    state: SessionState,
+    route: NonNullable<Config['sourceScoped']>,
+    resolved: { identity: SourceIdentity; confirmedBy: 'interaction-context' | 'host-env' },
+  ): SourceScopedState {
+    const keyHash = sourceKeyHash(resolved.identity);
+    const existing = state.sourceScoped;
+    if (existing?.keyHash && existing.keyHash !== keyHash) {
+      throw new BridgeError(ErrorCodes.source_mismatch, 'source classification changed after trusted ingress');
+    }
+    return {
+      root: route.root,
+      rulesHash: route.rulesHash,
+      keyHash,
+      kind: resolved.identity.kind,
+      title: sourceChatTitle(resolved.identity),
+      confirmedBy: resolved.confirmedBy === 'interaction-context'
+        ? 'interaction-context'
+        : existing?.confirmedBy ?? resolved.confirmedBy,
+      ...(existing?.titlePending ? { titlePending: true as const } : {}),
+    };
+  }
+
+  private async verifyTurnSource(state: SessionState, trustedCaller?: TrustedCaller): Promise<void> {
+    const route = this.deps.config.sourceScoped;
+    if (!route) throw new BridgeError(ErrorCodes.config_invalid, 'source-scoped routing is not configured');
+    if (!state.sourceScoped) {
+      throw new BridgeError(ErrorCodes.state_mismatch, 'source-scoped session has no frozen ingress route');
+    }
+    const callerApp = trustedCaller?.requestLarkAppId;
+    if (callerApp) {
+      if (state.botLarkAppId && state.botLarkAppId !== callerApp) {
+        throw new BridgeError(ErrorCodes.source_mismatch, 'trusted caller application does not match the frozen source application');
+      }
+      if (!state.botLarkAppId) state.botLarkAppId = callerApp;
+    }
+    const resolved = await this.readSourceIdentity(state, trustedCaller?.requestUserOpenId, callerApp ?? state.botLarkAppId);
+    state.sourceScoped = this.freezeSourceScopedState(state, route, resolved);
+    this.save(state);
+  }
+
+  private async verifyResumedSource(state: SessionState): Promise<void> {
+    const route = this.deps.config.sourceScoped;
+    if (!route) throw new BridgeError(ErrorCodes.config_invalid, 'source-scoped routing is not configured');
+    if (!state.sourceScoped) {
+      throw new BridgeError(ErrorCodes.state_mismatch, 'persisted source-scoped session has no frozen ingress route');
+    }
+    const resolved = await this.readSourceIdentity(state, undefined, state.botLarkAppId);
+    state.sourceScoped = this.freezeSourceScopedState(state, route, resolved);
+    if (state.chatId) {
+      const binding = this.sourceBindings().read(state.sourceScoped.keyHash);
+      if (!binding || binding.chatId !== state.chatId) {
+        throw new BridgeError(ErrorCodes.state_mismatch, 'persisted session chat does not match the source binding');
+      }
+    }
+    this.save(state);
+  }
+
+  /** Resolve or create the one Orca conversation mapped to this source key.
+   * Per-key cross-process locking plus atomic binding writes make concurrent
+   * creation converge on one binding; a missing or ambiguous chat never causes
+   * a silent replacement. */
+  private async ensureSourceChat(state: SessionState, identity: SourceIdentity): Promise<{ chatId: string; title: string }> {
+    const route = this.deps.config.sourceScoped!;
+    const botName = state.botName!;
+    const keyHash = sourceKeyHash(identity);
+    const title = sourceChatTitle(identity);
+    const store = this.sourceBindings();
+    const lock = this.sourceLock(keyHash);
+    const unlock = await lock.acquire(this.sourceDeadline());
+    try {
+      const binding = store.read(keyHash);
+      if (binding) {
+        if (binding.kind !== identity.kind) {
+          throw new BridgeError(ErrorCodes.source_mismatch, 'source binding kind does not match this source');
+        }
+        if (state.chatId && state.chatId !== binding.chatId) {
+          throw new BridgeError(ErrorCodes.state_mismatch, 'persisted session chat does not match the source binding');
+        }
+        const verified = await this.verifySourceChat(botName, binding.chatId, true);
+        if (!verified.ok) throw new BridgeError(ErrorCodes.remote_gone, verified.detail);
+        return { chatId: binding.chatId, title: binding.title };
+      }
+      const pending = lock.read();
+      if (pending) {
+        const recovered = await this.reconcileSourceReservation(pending, title);
+        if (recovered) {
+          const verified = await this.verifySourceChat(botName, recovered, true);
+          if (!verified.ok) throw new BridgeError(ErrorCodes.remote_gone, verified.detail);
+          store.write(this.newSourceBinding(keyHash, identity.kind, recovered, title));
+          lock.clear();
+          return { chatId: recovered, title };
+        }
+        if (pending.runId === state.runId && pending.subject === title) {
+          if (state.openingRetryRequestId) {
+            await this.sendSourceOpening(state, title, true);
+            const created = await this.reconcileSourceChat(state, title);
+            if (created) {
+              const verified = await this.verifySourceChat(botName, created, true);
+              if (!verified.ok) throw new BridgeError(ErrorCodes.remote_gone, verified.detail);
+              store.write(this.newSourceBinding(keyHash, identity.kind, created, title));
+              lock.clear();
+              return { chatId: created, title };
+            }
+          } else if (state.openingMessageId) {
+            const created = await this.reconcileSourceChat(state, title);
+            if (created) {
+              const verified = await this.verifySourceChat(botName, created, true);
+              if (!verified.ok) throw new BridgeError(ErrorCodes.remote_gone, verified.detail);
+              store.write(this.newSourceBinding(keyHash, identity.kind, created, title));
+              lock.clear();
+              return { chatId: created, title };
+            }
+          }
+        }
+        throw new BridgeError(ErrorCodes.reconcile_failed,
+          'the source conversation creation outcome is unknown; refusing to create a duplicate conversation',
+          { status: 'ambiguous', retryable: true });
+      }
+      // Adopt a unique chat that already carries this source's deterministic title.
+      const rows = await this.deps.adapter.botChats(botName, true);
+      const matches = rows.filter((row) => !row.home && titleMatches(row.title, title));
+      if (matches.length > 1) {
+        throw new BridgeError(ErrorCodes.reconcile_failed, 'multiple bot chats match this source title', { status: 'ambiguous' });
+      }
+      if (matches.length === 1) {
+        const adopted = normalizeChatId(matches[0]!.id);
+        const verified = await this.verifySourceChat(botName, adopted, true);
+        if (!verified.ok) throw new BridgeError(ErrorCodes.remote_gone, verified.detail);
+        store.write(this.newSourceBinding(keyHash, identity.kind, adopted, title));
+        return { chatId: adopted, title };
+      }
+      // Create exactly one new conversation for this source under a reservation.
+      await this.ensureBotChatRun(state);
+      lock.write({ runId: state.runId!, botName, subject: title });
+      try {
+        await this.sendSourceOpening(state, title, false);
+      } catch (error) {
+        if (!state.openingAttempts) lock.clear();
+        throw error;
+      }
+      const created = await this.reconcileSourceChat(state, title);
+      if (!created) {
+        throw new BridgeError(ErrorCodes.reconcile_failed,
+          'the source conversation creation outcome is unknown; refusing to create a duplicate conversation',
+          { status: 'ambiguous', retryable: true });
+      }
+      const verified = await this.verifySourceChat(botName, created, true);
+      if (!verified.ok) throw new BridgeError(ErrorCodes.remote_gone, verified.detail);
+      await this.tryRenameSourceChat(state, created, title);
+      store.write(this.newSourceBinding(keyHash, identity.kind, created, title));
+      lock.clear();
+      return { chatId: created, title };
+    } finally {
+      unlock();
+    }
+  }
+
+  private newSourceBinding(keyHash: string, kind: SourceIdentity['kind'], chatId: string, title: string): SourceBinding {
+    const now = new Date().toISOString();
+    return { version: 1, keyHash, kind, chatId, title, createdAt: now, updatedAt: now };
+  }
+
+  private async verifySourceChat(botName: string, chatId: string, reopen: boolean): Promise<{ ok: boolean; detail: string }> {
+    const wanted = normalizeChatId(chatId);
+    const rows = await this.deps.adapter.botChats(botName, true);
+    let row = findBotChatById(rows, wanted);
+    if (!row) return { ok: false, detail: `mapped source chat ${wanted} is no longer listed in Orca` };
+    if (row.home === true) return { ok: false, detail: `mapped source chat ${wanted} is a Home chat` };
+    if (row.closed === true) {
+      if (!reopen) return { ok: false, detail: `mapped source chat ${wanted} is closed` };
+      try {
+        await this.deps.adapter.botChatOpen(botName, wanted);
+      } catch (error) {
+        return { ok: false, detail: `could not reopen mapped source chat ${wanted}: ${error instanceof Error ? error.message : String(error)}` };
+      }
+      const after = await this.deps.adapter.botChats(botName, true);
+      row = findBotChatById(after, wanted);
+      if (!row || row.closed === true) return { ok: false, detail: `mapped source chat ${wanted} is still closed` };
+    }
+    return { ok: true, detail: '' };
+  }
+
+  private async reconcileSourceReservation(pending: Reservation, title: string): Promise<string | undefined> {
+    try {
+      const inbox = await this.deps.adapter.orchestrationInbox(pending.runId, { full: true, limit: 1000 });
+      const fromInbox = chatIdFromInbox(inbox, pending.runId, pending.messageId, title);
+      if (fromInbox) return fromInbox;
+    } catch (error) {
+      this.deps.logger.warn('source reservation inbox reconciliation failed; trying the title', { message: error instanceof Error ? error.message : String(error) });
+    }
+    try {
+      const rows = await this.deps.adapter.botChats(pending.botName, true);
+      const matches = rows.filter((row) => !row.home && titleMatches(row.title, title));
+      if (matches.length === 1) return normalizeChatId(matches[0]!.id);
+      if (matches.length > 1) {
+        throw new BridgeError(ErrorCodes.reconcile_failed, 'multiple bot chats match this source title', { status: 'ambiguous' });
+      }
+    } catch (error) {
+      if (error instanceof BridgeError) throw error;
+      this.deps.logger.warn('source reservation title reconciliation failed', { message: error instanceof Error ? error.message : String(error) });
+    }
+    return undefined;
+  }
+
+  private async reconcileSourceChat(state: SessionState, title: string): Promise<string | undefined> {
+    const botName = state.botName;
+    const runId = state.runId;
+    if (!botName || !runId) return undefined;
+    let chats: BotChatRow[] = [];
+    try {
+      chats = await this.deps.adapter.botChats(botName, true);
+    } catch (error) {
+      this.deps.logger.warn('source chat reconciliation failed; trying the Run inbox', { message: error instanceof Error ? error.message : String(error) });
+    }
+    const matches = chats.filter((row) => !row.home && titleMatches(row.title, title));
+    if (matches.length > 1) {
+      throw new BridgeError(ErrorCodes.reconcile_failed, 'multiple bot chats match this source title', { status: 'ambiguous' });
+    }
+    if (matches.length === 1) return normalizeChatId(matches[0]!.id);
+    const inbox = await this.deps.adapter.orchestrationInbox(runId);
+    return chatIdFromInbox(inbox, runId, state.openingMessageId, title);
+  }
+
+  private async sendSourceOpening(state: SessionState, title: string, replay: boolean): Promise<void> {
+    const botName = state.botName;
+    const runId = state.runId;
+    if (!botName || !runId) throw new BridgeError(ErrorCodes.internal_error, 'bot-chat run is missing');
+    state.chatTitle = title;
+    if (!replay) {
+      state.openingAttempts = (state.openingAttempts ?? 0) + 1;
+    } else if (!state.openingRetryRequestId) {
+      throw new BridgeError(ErrorCodes.internal_error, 'opening retry id is missing');
+    }
+    this.save(state);
+    let messageId: string;
+    try {
+      const receipt = await this.deps.adapter.orchestrationSend({
+        bot: botName,
+        chat: 'new',
+        subject: title,
+        body: 'Initialize this source-scoped botmux conversation. Do not create Items, dispatch workers, or change anything. Reply formally to this question to confirm readiness.',
+        run: runId,
+        ...(state.openingRetryRequestId ? { retryRequest: state.openingRetryRequestId } : {}),
+      });
+      messageId = receipt.messageId;
+    } catch (error) {
+      const text = error instanceof Error ? error.message : String(error);
+      const retryRequest = retryIdFromError(text, '--retry-request');
+      const ambiguous = error instanceof BridgeError && error.failureStatus === 'ambiguous';
+      if (retryRequest) {
+        state.openingRetryRequestId = retryRequest;
+        this.save(state);
+      } else if (!ambiguous) {
+        state.openingAttempts = 0;
+        delete state.openingRetryRequestId;
+        this.save(state);
+      }
+      throw error;
+    }
+    state.openingMessageId = messageId;
+    delete state.openingRetryRequestId;
+    this.save(state);
+  }
+
+  private async tryRenameSourceChat(state: SessionState, chatId: string, title: string): Promise<void> {
+    try {
+      const rows = await this.deps.adapter.botChats(state.botName!, true);
+      const row = findBotChatById(rows, chatId);
+      if (row?.title === title) {
+        if (state.sourceScoped) delete state.sourceScoped.titlePending;
+        this.save(state);
+        return;
+      }
+      await this.deps.adapter.chatRename(chatId, title);
+      if (state.sourceScoped) delete state.sourceScoped.titlePending;
+      this.save(state);
+    } catch (error) {
+      if (state.sourceScoped) state.sourceScoped.titlePending = true;
+      this.save(state);
+      this.deps.logger.warn('source chat rename was not confirmed; keeping the mapped binding', {
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
+  private async startSourceScopedChat(requestId: string, state: SessionState): Promise<void> {
+    const route = this.deps.config.sourceScoped;
+    if (!route) throw new BridgeError(ErrorCodes.config_invalid, 'source-scoped routing is not configured');
+    const resolved = await this.readSourceIdentity(state, undefined, state.botLarkAppId);
+    state.sourceScoped = this.freezeSourceScopedState(state, route, resolved);
+    this.save(state);
+    const { chatId, title } = await this.ensureSourceChat(state, resolved.identity);
+    state.chatId = chatId;
+    state.chatTitle = title;
+    await this.ensureBotChatRun(state);
+    if (state.sourceScoped.titlePending) await this.tryRenameSourceChat(state, chatId, title);
+    const verified = await this.verifyBotChatRemote(state, true, true);
+    if (!verified.ok) throw new BridgeError(ErrorCodes.remote_gone, verified.detail);
+    state.status = 'ready';
+    state.remoteGone = false;
+    this.save(state);
+    this.deps.emit(readyEvent(requestId, this.toBackendState(state)));
+    await this.queueBotChatScreen(state);
   }
 
   private async recoverBotChatStart(requestId: string): Promise<void> {
@@ -439,6 +856,10 @@ export class SessionController {
   }
 
   private async startBotChat(requestId: string, state: SessionState): Promise<void> {
+    if (this.deps.config.sourceScoped || state.sourceScoped) {
+      await this.startSourceScopedChat(requestId, state);
+      return;
+    }
     if (state.coordinator) {
       if (state.coordinator.title && !state.chatId) await this.resolveCoordinatorChat(state, state.coordinator.title);
       const verified = await this.verifyBotChatRemote(state, true, true);
@@ -612,6 +1033,11 @@ export class SessionController {
     return Date.now() + this.deps.config.coordinatorLockWaitS * 1000;
   }
 
+  private turnLockDeadline(): number {
+    const waitS = this.deps.config.sourceScoped?.lockWaitS ?? this.deps.config.coordinatorLockWaitS;
+    return Date.now() + waitS * 1000;
+  }
+
   private coordinatorChatLock(chatId: string): CoordinatorLock {
     return new CoordinatorLock(this.deps.config.stateDir, 'chat', chatId.toLowerCase(), `chat ${chatId}`);
   }
@@ -707,9 +1133,38 @@ export class SessionController {
   private async verifyBotChatRemote(state: SessionState, reopenClosed = false, refreshTitle = false): Promise<{ ok: boolean; detail: string }> {
     if (state.status === 'closed') return { ok: false, detail: 'the session was closed by cancel' };
     if (!state.botName || !state.chatId) return { ok: false, detail: 'bot-chat state is missing botName or chatId' };
-    const rows = await this.deps.adapter.botChats(state.botName, true);
-    const row = findBotChatById(rows, state.chatId);
+    let rows = await this.deps.adapter.botChats(state.botName, true);
+    let row = findBotChatById(rows, state.chatId);
     if (!row) return { ok: false, detail: `bot chat ${state.chatId} is no longer listed in Orca` };
+    if (state.sourceScoped) {
+      if (row.home === true) return { ok: false, detail: `source chat ${state.chatId} must be a non-Home chat` };
+      if (row.closed === true) {
+        if (!reopenClosed) return { ok: false, detail: `mapped source chat ${state.chatId} is closed` };
+        try {
+          await this.deps.adapter.botChatOpen(state.botName, state.chatId);
+        } catch (error) {
+          return { ok: false, detail: `could not reopen mapped source chat ${state.chatId}: ${error instanceof Error ? error.message : String(error)}` };
+        }
+        rows = await this.deps.adapter.botChats(state.botName, true);
+        row = findBotChatById(rows, state.chatId);
+        if (!row || row.closed === true) return { ok: false, detail: `mapped source chat ${state.chatId} is still closed` };
+      }
+      const title = state.sourceScoped.title;
+      if (refreshTitle && title) {
+        if (row.title === title) {
+          if (state.sourceScoped.titlePending) { delete state.sourceScoped.titlePending; this.save(state); }
+        } else if (state.sourceScoped.titlePending) {
+          try {
+            await this.deps.adapter.chatRename(state.chatId, title);
+            delete state.sourceScoped.titlePending;
+            this.save(state);
+          } catch (error) {
+            this.deps.logger.warn('source chat rename was not confirmed; keeping its mapped binding', { message: String(error) });
+          }
+        }
+      }
+      return { ok: true, detail: '' };
+    }
     if (state.coordinator) {
       if (row.home === false && row.closed === false) {
         const title = state.coordinator.title;
@@ -754,7 +1209,7 @@ export class SessionController {
     const chatId = state.chatId;
     const runId = state.runId;
     if (!botName || !chatId || !runId) return;
-    if (state.coordinator) {
+    if (this.isScopedRouting(state)) {
       let snapshot: string;
       try {
         snapshot = renderCoordinatorScreen(state, await this.deps.adapter.orchestrationInbox(runId, { full: true, limit: 1000 }));
@@ -980,7 +1435,7 @@ export class SessionController {
       }
       const state = this.state ?? this.deps.store.load(sessionId);
       if (!state) throw new BridgeError(ErrorCodes.state_mismatch, 'no persisted state for this session; refusing to guess');
-      if (!state.coordinator && !this.deps.config.coordinator) this.state = state;
+      if (!this.isScopedRouting(state) && !this.deps.config.coordinator && !this.deps.config.sourceScoped) this.state = state;
       if (hostState.generation !== state.generation) {
         throw new BridgeError(ErrorCodes.state_mismatch, `host generation ${hostState.generation} does not match persisted generation ${state.generation}`);
       }
@@ -988,9 +1443,9 @@ export class SessionController {
         throw new BridgeError(ErrorCodes.state_mismatch, `persisted target ${state.target} does not match configured target ${this.deps.config.target}`);
       }
       if (state.target === 'bot-chat') {
-        this.verifyCoordinatorIdentity(state, command.cwd);
-        if (state.coordinator && mode === 'rebuild') {
-          throw new BridgeError(ErrorCodes.state_mismatch, 'coordinator mode does not rebuild shared chats');
+        this.verifyRoutingIdentity(state, command.cwd);
+        if (this.isScopedRouting(state) && mode === 'rebuild') {
+          throw new BridgeError(ErrorCodes.state_mismatch, 'scoped routing does not rebuild mapped chats');
         }
         if (!this.deps.config.botName || state.botName !== this.deps.config.botName) {
           throw new BridgeError(ErrorCodes.state_mismatch, 'persisted bot-chat session uses a different ORCA_BRIDGE_BOT');
@@ -1041,7 +1496,10 @@ export class SessionController {
       this.deps.emit(readyEvent(requestId, this.toBackendState(state)));
       return;
     }
-    const verified = state.coordinator && mode === 'close-control'
+    if (state.sourceScoped && mode !== 'close-control') {
+      await this.verifyResumedSource(state);
+    }
+    const verified = this.isScopedRouting(state) && mode === 'close-control'
       ? { ok: true, detail: '' }
       : await this.verifyBotChatRemote(state, false, true);
     if (mode === 'close-control') {
@@ -1051,7 +1509,7 @@ export class SessionController {
       state.status = 'ready';
       this.save(state);
       this.deps.emit(readyEvent(requestId, this.toBackendState(state)));
-      if (!state.coordinator) await this.queueBotChatScreen(state);
+      if (!this.isScopedRouting(state)) await this.queueBotChatScreen(state);
       return;
     }
     if (!verified.ok) throw new BridgeError(ErrorCodes.remote_gone, verified.detail);
@@ -1226,6 +1684,15 @@ export class SessionController {
       this.fail({ requestId, turnId, code: 'turn_refused', message: 'this coordinator turn already sent its question; refusing to send it again' });
       return;
     }
+    const rewaitOnly = Boolean(pending && pending.turnId === turnId && pending.phase === 'waiting');
+    if (state.sourceScoped && !rewaitOnly) {
+      try {
+        await this.verifyTurnSource(state, trustedCaller);
+      } catch (error) {
+        this.failFrom(error, requestId, turnId);
+        return;
+      }
+    }
     const hash = contentHash(content);
     if (pending && pending.turnId === turnId) {
       if (pending.contentHash !== hash) {
@@ -1262,7 +1729,7 @@ export class SessionController {
       };
     }
     state.status = 'busy';
-    if (state.coordinator && state.lastTurn) {
+    if (this.isScopedRouting(state) && state.lastTurn) {
       if (dispatchAttempt !== undefined) state.lastTurn.coordinatorDispatchAttempt = dispatchAttempt;
       else delete state.lastTurn.coordinatorDispatchAttempt;
     }
@@ -1294,7 +1761,7 @@ export class SessionController {
     let unlock: (() => void) | undefined;
     let coordinatorLock: CoordinatorLock | undefined;
     try {
-      const reservation: Reservation | undefined = state.coordinator ? {
+      const reservation: Reservation | undefined = this.isScopedRouting(state) ? {
         runId: state.runId!, botName: state.botName!, subject: botChatTurnSubject(turnId),
         ...(knownMessageId ? { messageId: knownMessageId } : {}),
       } : undefined;
@@ -1323,6 +1790,7 @@ export class SessionController {
       }
       const reply = await this.awaitBotChatReply(state, turnId, messageId, active.abort.signal);
       coordinatorLock?.clear();
+      active.handoff?.lock.clear();
       // No progress or tool activity may follow the turn's terminal event.
       stopProgress();
       this.clearBotChatProgressState(turnId);
@@ -1332,6 +1800,8 @@ export class SessionController {
       this.save(state);
       unlock?.();
       unlock = undefined;
+      active.handoff?.unlock();
+      delete active.handoff;
       // Release the turn before the transcript refresh so an immediate next
       // turn is not refused as busy while the inbox is read.
       if (this.activeTurn === active) this.activeTurn = undefined;
@@ -1353,7 +1823,9 @@ export class SessionController {
       }
       const pending = state.lastTurn;
       const definitive = error instanceof BridgeError
-        && (error.code === ErrorCodes.turn_fenced || error.code === ErrorCodes.turn_refused || error.code === ErrorCodes.remote_gone);
+        && (error.code === ErrorCodes.turn_fenced || error.code === ErrorCodes.turn_refused || error.code === ErrorCodes.remote_gone
+          || error.code === ErrorCodes.handoff_unavailable || error.code === ErrorCodes.handoff_blocked
+          || (error.code === ErrorCodes.handoff_failed && error.failureStatus === 'failed'));
       const sendingRetry = pending && pending.turnId === turnId && pending.phase === 'sending';
       const waitingRetry = pending && pending.turnId === turnId && pending.phase === 'waiting' && pending.messageId && !definitive;
       if (sendingRetry || waitingRetry) {
@@ -1389,6 +1861,8 @@ export class SessionController {
       this.failFrom(error, undefined, turnId);
     } finally {
       unlock?.();
+      active.handoff?.unlock();
+      delete active.handoff;
       stopProgress?.();
       if (active.cancelled || active.abandoned) this.clearBotChatProgressState(turnId);
       if (this.activeTurn === active) this.activeTurn = undefined;
@@ -1396,7 +1870,7 @@ export class SessionController {
   }
 
   private async acquireCoordinatorTurn(lock: CoordinatorLock, chatId: string, request: Reservation, signal: AbortSignal): Promise<() => void> {
-    const deadline = this.coordinatorDeadline();
+    const deadline = this.turnLockDeadline();
     for (;;) {
       const unlock = await lock.acquire(deadline, signal);
       let acquired = false;
@@ -1437,7 +1911,7 @@ export class SessionController {
     active: ActiveTurn,
     structured: boolean,
   ): Promise<{ stop(): void }> {
-    if (state.coordinator) return { stop: () => {} };
+    if (this.isScopedRouting(state)) return { stop: () => {} };
     const pollMs = this.deps.config.progressPollMs;
     const chatId = state.chatId;
     if (!chatId || pollMs <= 0) return { stop: () => {} };
@@ -1519,13 +1993,21 @@ export class SessionController {
       const protocol = turn.protocolVersion === 1 && turn.requestTag
         ? { runId, chatId, turnId, generation: state.generation, requestTag: turn.requestTag }
         : undefined;
+      const userBody = botChatTurnBody(content, trustedCaller);
+      const body = state.sourceScoped
+        ? coordinatorTurnBody(state, turnId, this.deps.config.coordinatorRules!, userBody, protocol, {
+            header: 'source-scoped coordinator',
+            source: { sourceKind: state.sourceScoped.kind, routing: 'source-scoped' },
+            block: formatSourceRoutingBlock(state.sourceScoped.kind, state.sourceScoped.keyHash),
+          })
+        : state.coordinator
+          ? coordinatorTurnBody(state, turnId, this.deps.config.coordinatorRules!, userBody, protocol)
+          : botChatTurnBody(content, trustedCaller, protocol);
       const receipt = await this.deps.adapter.orchestrationSend({
         bot: botName,
         chat: chatId,
         subject: botChatTurnSubject(turnId),
-        body: state.coordinator
-          ? coordinatorTurnBody(state, turnId, this.deps.config.coordinatorRules!, botChatTurnBody(content, trustedCaller), protocol)
-          : botChatTurnBody(content, trustedCaller, protocol),
+        body,
         run: runId,
         ...(turn.retryRequestId ? { retryRequest: turn.retryRequestId } : {}),
       });
@@ -1539,13 +2021,13 @@ export class SessionController {
         this.save(state);
       } else if (!ambiguous) {
         // A failed replay does not establish the outcome of the original send.
-        if (!state.coordinator || !turn.retryRequestId) delete state.lastTurn;
+        if (!this.isScopedRouting(state) || !turn.retryRequestId) delete state.lastTurn;
         this.save(state);
       }
       throw error;
     }
     turn.messageId = messageId;
-    if (state.coordinator && !state.coordinatorRequests?.some((r) => r.messageId === messageId)) {
+    if (this.isScopedRouting(state) && !state.coordinatorRequests?.some((r) => r.messageId === messageId)) {
       state.coordinatorRequests = [...(state.coordinatorRequests ?? []), {
         turnId, messageId, contentHash: turn.contentHash,
         displayText: cleanQuestionBody(content).slice(0, 8000),
@@ -1561,7 +2043,7 @@ export class SessionController {
     const runId = state.runId;
     const chatId = state.chatId;
     if (!runId || !chatId) throw new BridgeError(ErrorCodes.not_ready, 'bot-chat session has no Run or chat');
-    if (state.coordinator) return this.awaitCoordinatorReply(state, turnId, messageId, signal);
+    if (this.isScopedRouting(state)) return this.awaitCoordinatorReply(state, turnId, messageId, signal);
     const subject = botChatTurnSubject(turnId);
     const activeTurn = state.lastTurn?.turnId === turnId ? state.lastTurn : undefined;
     const expected: BotChatExpectedTurn = {
@@ -1620,6 +2102,7 @@ export class SessionController {
 
   private async awaitCoordinatorReply(state: SessionState, turnId: string, messageId: string, signal: AbortSignal): Promise<string> {
     const deadline = Date.now() + this.deps.config.maxTurnWaitS * 1000;
+    const inboxTimeout = (): number => Math.max(1000, Math.min(5000, deadline - Date.now()));
     const turn = state.lastTurn;
     const expected = turn?.turnId === turnId && turn.messageId === messageId && turn.requestTag
       ? { runId: state.runId!, chatId: state.chatId!, turnId, generation: state.generation, requestTag: turn.requestTag }
@@ -1629,49 +2112,225 @@ export class SessionController {
     for (;;) {
       signal.throwIfAborted();
       const inbox = await this.deps.adapter.orchestrationInbox(state.runId!, { full: true, limit: 1000, signal,
-        timeoutMs: Math.max(250, Math.min(5000, deadline - Date.now())) });
+        timeoutMs: inboxTimeout() });
+      const active = this.activeTurn?.abort.signal === signal ? this.activeTurn : undefined;
+      let item: ItemReadResult | undefined;
+      // Source-scoped: read the Item binding before accepting the source chat's
+      // reply. A binding to another conversation's Item is handed off to that
+      // Item's owning coordinator instead of being executed or answered here.
+      if (state.sourceScoped && expected && turn && !signal.aborted && active) {
+        item = await this.readCoordinatorItem(state, inbox, expected, messageId, signal, deadline);
+        if (item?.binding && !item.chatId) {
+          // The bridge cannot prove which conversation owns this Item, so it
+          // must not let the source chat execute or answer for it.
+          throw new BridgeError(ErrorCodes.handoff_unavailable,
+            'the bound Item has no verifiable responsible conversation in Orca');
+        }
+        if (item?.binding && item.chatId && active
+          && item.chatId.toLowerCase() !== normalizeChatId(state.chatId!).toLowerCase()) {
+          const handoff = await this.ensureSourceHandoff(state, active, turn!, item, expected, messageId, signal);
+          // A formal reply in the same snapshot fences all undisplayed updates.
+          const latest = await this.deps.adapter.orchestrationInbox(state.runId!, { full: true, limit: 1000, signal,
+            timeoutMs: inboxTimeout() });
+          const reply = handoff.messageId
+            ? formalReply(latest, handoff.targetChatId, state.runId!, state.botName!, handoff.subject, handoff.messageId)
+            : undefined;
+          if (reply?.body !== undefined) return reply.body;
+          if (this.activeTurn?.abort.signal !== signal) throw new BridgeError(ErrorCodes.cancelled, 'Item watcher detached');
+          if (item.binding) turn!.coordinatorItem = item.binding;
+          this.save(state);
+          this.restoreCoordinatorDisplay(turn!, turnId, displayRestored);
+          displayRestored = true;
+          for (const content of item.contents) this.emitCoordinatorProgress(state, turnId, content.text, content.identity);
+          this.emitSourceProgress(state, inbox, expected, messageId, turn!);
+          await this.waitForScopedReply(state, signal, deadline, true);
+          continue;
+        }
+      }
       const reply = coordinatorReply(inbox, state, turnId, messageId);
       if (reply?.body !== undefined) return reply.body;
       // Full inbox records carry routing fields that compact check omits.
       // A final in the same snapshot fences all as-yet undisplayed updates.
-      if (expected && turn && !signal.aborted && this.activeTurn?.abort.signal === signal) {
-        const item = await this.readCoordinatorItem(state, inbox, expected, messageId, signal, deadline);
+      if (expected && turn && !signal.aborted && active) {
+        if (!state.sourceScoped) {
+          item = await this.readCoordinatorItem(state, inbox, expected, messageId, signal, deadline);
+        }
         // Item I/O can overlap the formal reply. Reconcile again before publishing.
         if (item) {
           followingItem = true;
           signal.throwIfAborted();
           const latest = await this.deps.adapter.orchestrationInbox(state.runId!, { full: true, limit: 1000, signal,
-            timeoutMs: Math.max(250, Math.min(5000, deadline - Date.now())) });
+            timeoutMs: inboxTimeout() });
           const final = coordinatorReply(latest, state, turnId, messageId);
           if (final?.body !== undefined) return final.body;
           if (this.activeTurn?.abort.signal !== signal) throw new BridgeError(ErrorCodes.cancelled, 'Item watcher detached');
           if (item.binding) turn.coordinatorItem = item.binding;
           this.save(state);
-          if (!displayRestored && turn.coordinatorDisplay?.length) {
-            this.deps.emit(turnCotEvent(turnId, [...turn.coordinatorDisplay], this.activeTurn?.dispatchAttempt));
-          }
+          this.restoreCoordinatorDisplay(turn, turnId, displayRestored);
           displayRestored = true;
           for (const content of item.contents) this.emitCoordinatorProgress(state, turnId, content.text, content.identity);
         }
-        const hashes = turn.coordinatorProgressHashes ??= [];
-        for (const body of coordinatorProgress(inbox, expected, messageId)) {
-          if (hashes.length >= COORDINATOR_PROGRESS_LIMIT) break;
-          const hash = contentHash(body);
-          if (hashes.includes(hash)) continue;
-          hashes.push(hash);
-          this.save(state);
-          this.deps.emit(progressEvent(turnId, formatProgressEventContent(body)));
-        }
+        this.emitSourceProgress(state, inbox, expected, messageId, turn);
       }
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) throw new BridgeError(ErrorCodes.turn_timeout, 'no source-correlated formal coordinator answer within wait budget', {
+      await this.waitForScopedReply(state, signal, deadline, followingItem);
+    }
+  }
+
+  private restoreCoordinatorDisplay(turn: NonNullable<SessionState['lastTurn']>, turnId: string, restored: boolean): void {
+    if (!restored && turn.coordinatorDisplay?.length) {
+      this.deps.emit(turnCotEvent(turnId, [...turn.coordinatorDisplay], this.activeTurn?.dispatchAttempt));
+    }
+  }
+
+  private emitSourceProgress(
+    state: SessionState, inbox: readonly OrchestrationMail[], expected: BotChatTurnProtocol, messageId: string,
+    turn: NonNullable<SessionState['lastTurn']>,
+  ): void {
+    const hashes = turn.coordinatorProgressHashes ??= [];
+    for (const body of coordinatorProgress(inbox, expected, messageId)) {
+      if (hashes.length >= COORDINATOR_PROGRESS_LIMIT) break;
+      const hash = contentHash(body);
+      if (hashes.includes(hash)) continue;
+      hashes.push(hash);
+      this.save(state);
+      this.deps.emit(progressEvent(turn.turnId, formatProgressEventContent(body)));
+    }
+  }
+
+  private async waitForScopedReply(state: SessionState, signal: AbortSignal, deadline: number, followingItem: boolean): Promise<void> {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      throw new BridgeError(ErrorCodes.turn_timeout, 'no source-correlated formal coordinator answer within wait budget', {
         status: 'ambiguous', retryable: true,
       });
-      // Compact check records are wake signals, not reply evidence.
-      const check = await this.deps.adapter.orchestrationCheck(state.runId!, true,
-        Math.min(this.deps.config.waitTimeoutS * 1000, remaining,
-          followingItem ? Math.max(250, Math.min(1000, this.deps.config.pollMs)) : Infinity), signal);
-      if (!check.timedOut && !check.messages.length) await sleep(Math.min(this.deps.config.pollMs, remaining));
+    }
+    // Compact check records are wake signals, not reply evidence.
+    const check = await this.deps.adapter.orchestrationCheck(state.runId!, true,
+      Math.min(this.deps.config.waitTimeoutS * 1000, remaining,
+        followingItem ? Math.max(250, Math.min(1000, this.deps.config.pollMs)) : Infinity), signal);
+    if (!check.timedOut && !check.messages.length) await sleep(Math.min(this.deps.config.pollMs, remaining));
+  }
+
+  /** Hand a source request to the conversation that owns the selected Item.
+   * The handoff preserves the original request identity and never falls back
+   * to another conversation or a new worker when refused or unknown. */
+  private async ensureSourceHandoff(
+    state: SessionState, active: ActiveTurn, turn: NonNullable<SessionState['lastTurn']>,
+    item: ItemReadResult, _expected: BotChatTurnProtocol, _questionId: string, signal: AbortSignal,
+  ): Promise<SourceHandoffState> {
+    const binding = item.binding;
+    const targetChatId = item.chatId;
+    if (!binding || !targetChatId) throw new BridgeError(ErrorCodes.internal_error, 'handoff requires a verified Item binding');
+    if (state.sourceScoped?.kind === 'private') {
+      throw new BridgeError(ErrorCodes.handoff_blocked,
+        'a private-source request cannot be handed off to another conversation; private content stays in its source chat');
+    }
+    let handoff = turn.sourceHandoff;
+    if (handoff) {
+      if (handoff.targetChatId !== targetChatId) {
+        throw new BridgeError(ErrorCodes.state_mismatch, 'the bound Item moved to a different conversation during this source request');
+      }
+      if (handoff.phase === 'waiting' && handoff.messageId) return handoff;
+      if (handoff.phase === 'sending' && !handoff.retryRequestId) {
+        throw new BridgeError(ErrorCodes.handoff_failed,
+          'the previous handoff send outcome is unknown and Orca gave no retry id; refusing to resend',
+          { status: 'ambiguous' });
+      }
+    } else {
+      const botName = state.botName!;
+      const rows = await this.deps.adapter.botChats(botName, true);
+      const target = findBotChatById(rows, targetChatId);
+      if (!target) {
+        throw new BridgeError(ErrorCodes.handoff_unavailable, `the Item's owning conversation ${targetChatId} is not listed in Orca`);
+      }
+      if (target.home === true || target.closed === true) {
+        throw new BridgeError(ErrorCodes.handoff_unavailable,
+          `the Item's owning conversation ${targetChatId} is not an open non-Home chat`);
+      }
+      handoff = { targetChatId, itemUid: binding.itemUid, subject: `botmux: source handoff ${turn.turnId}`, phase: 'sending' };
+      turn.sourceHandoff = handoff;
+      this.save(state);
+    }
+    return this.sendSourceHandoff(state, active, turn, handoff, item, signal);
+  }
+
+  private async sendSourceHandoff(
+    state: SessionState, active: ActiveTurn, turn: NonNullable<SessionState['lastTurn']>,
+    handoff: SourceHandoffState, item: ItemReadResult, signal: AbortSignal,
+  ): Promise<SourceHandoffState> {
+    const botName = state.botName!;
+    const runId = state.runId!;
+    const binding = item.binding!;
+    const request = state.coordinatorRequests?.find((entry) => entry.turnId === turn.turnId && entry.messageId === turn.messageId);
+    const snapshot = item.snapshot;
+    const label = snapshot ? itemLabel(snapshot) : `Item ${binding.itemUid}`;
+    const executors = (snapshot?.links ?? []).filter((link) => link.kind === 'dispatch')
+      .map((link) => ({
+        kind: link.kind, ref: link.ref,
+        ...(link.state ? { state: link.state } : {}), ...(link.title ? { title: link.title } : {}),
+      }));
+    const envelope: SourceHandoffEnvelope = {
+      runId,
+      questionId: turn.messageId ?? '',
+      turnId: turn.turnId,
+      generation: state.generation,
+      requestTag: turn.requestTag ?? '',
+      itemUid: binding.itemUid,
+      botId: binding.botId,
+      sourceKind: state.sourceScoped!.kind,
+      sourceKey: state.sourceScoped!.keyHash,
+    };
+    const body = sourceHandoffBody({
+      envelope, itemLabel: label, executors, rules: this.deps.config.coordinatorRules!,
+      untrustedSourceText: request?.displayText ?? '',
+    });
+    if (!active.handoff) {
+      const chatLock = this.coordinatorChatLock(handoff.targetChatId);
+      const reservation: Reservation = {
+        runId, botName, subject: handoff.subject,
+        ...(handoff.messageId ? { messageId: handoff.messageId } : {}),
+      };
+      const unlock = await this.acquireCoordinatorTurn(chatLock, handoff.targetChatId, reservation, signal);
+      active.handoff = { lock: chatLock, unlock };
+      const verified = await this.verifySourceChat(botName, handoff.targetChatId, false);
+      if (!verified.ok) {
+        active.handoff.unlock();
+        delete active.handoff;
+        throw new BridgeError(ErrorCodes.handoff_unavailable, verified.detail);
+      }
+      active.handoff.lock.write(reservation);
+    }
+    try {
+      const receipt = await this.deps.adapter.orchestrationSend({
+        bot: botName,
+        chat: handoff.targetChatId,
+        type: 'handoff',
+        subject: handoff.subject,
+        body,
+        run: runId,
+        ...(handoff.retryRequestId ? { retryRequest: handoff.retryRequestId } : {}),
+      });
+      handoff.messageId = receipt.messageId;
+      handoff.phase = 'waiting';
+      delete handoff.retryRequestId;
+      active.handoff?.lock.write({ runId, botName, subject: handoff.subject, messageId: handoff.messageId });
+      if (request) request.handoff = { chatId: handoff.targetChatId, subject: handoff.subject, messageId: handoff.messageId };
+      this.save(state);
+      return handoff;
+    } catch (error) {
+      const text = error instanceof Error ? error.message : String(error);
+      const retryRequest = retryIdFromError(text, '--retry-request');
+      const ambiguous = error instanceof BridgeError && error.failureStatus === 'ambiguous';
+      if (retryRequest) {
+        handoff.retryRequestId = retryRequest;
+        this.save(state);
+      } else if (!ambiguous) {
+        // Definitively refused: nothing reached the owning chat. Never fall back.
+        delete turn.sourceHandoff;
+        active.handoff?.lock.clear();
+        this.save(state);
+      }
+      throw error;
     }
   }
 
@@ -1699,7 +2358,7 @@ export class SessionController {
 
   private async readCoordinatorItem(
     state: SessionState, inbox: OrchestrationMail[], expected: BotChatTurnProtocol, questionId: string, signal: AbortSignal, deadline: number,
-  ): Promise<{ binding?: CoordinatorItemBinding; contents: Array<{ text: string; identity?: string }> } | undefined> {
+  ): Promise<ItemReadResult | undefined> {
     try {
       const selected = itemBindingFromMail(inbox, expected, questionId, state.botName!);
       const stored = state.lastTurn?.coordinatorItem;
@@ -1727,7 +2386,7 @@ export class SessionController {
         text: milestone.text, identity: `${binding.itemUid}:event:${milestone.eventId}`,
       })));
       binding.afterEventId = update.cursor;
-      return { binding, contents };
+      return { binding, snapshot, ...(snapshot.chatId ? { chatId: snapshot.chatId } : {}), contents };
     } catch (error) {
       signal.throwIfAborted();
       this.deps.logger.warn('coordinator Item progress unavailable', { message: error instanceof Error ? error.message : String(error) });
@@ -1972,7 +2631,7 @@ export class SessionController {
         this.fail({ requestId, code: 'cancel_unsupported', message: 'Orca\'s public CLI cannot stop an active Bot turn', retryable: true });
         return;
       }
-      if (state.coordinator) {
+      if (this.isScopedRouting(state)) {
         state.status = 'closed';
         delete state.lastTurn;
         this.save(state);

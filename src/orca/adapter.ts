@@ -331,6 +331,7 @@ export class OrcaAdapter {
     run: string;
     retryRequest?: string;
     from?: string;
+    type?: 'question' | 'handoff' | 'status';
   }): Promise<OrchestrationSendReceipt> {
     const runId = normalizeRunId(input.run);
     const from = input.from ?? `run:${runId}`;
@@ -338,7 +339,7 @@ export class OrcaAdapter {
       'orchestration', 'send',
       '--to', `bot:${input.bot}`,
       '--chat', input.chat,
-      '--type', 'question',
+      '--type', input.type ?? 'question',
       '--subject', input.subject,
       '--body', input.body,
       '--run', runId,

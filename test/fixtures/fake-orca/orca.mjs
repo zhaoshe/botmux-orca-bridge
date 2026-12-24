@@ -276,6 +276,29 @@ function recordChatAssistantEntry(chat, text) {
   chat.entries.push({ kind: 'message', role: 'assistant', text });
 }
 
+function parseHandoffEnvelope(body) {
+  if (typeof body !== 'string') return undefined;
+  const open = body.indexOf('<botmux_source_handoff');
+  if (open === -1) return undefined;
+  const openEnd = body.indexOf('>', open);
+  const close = body.indexOf('</botmux_source_handoff>', openEnd + 1);
+  if (openEnd === -1 || close === -1) return undefined;
+  const block = body.slice(openEnd + 1, close);
+  const line = block.split('\n').map((candidate) => candidate.trim()).find((candidate) => candidate.startsWith('{'));
+  if (!line) return undefined;
+  try {
+    const parsed = JSON.parse(line);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+    if (typeof parsed.runId !== 'string' || typeof parsed.questionId !== 'string'
+      || typeof parsed.turnId !== 'string' || typeof parsed.requestTag !== 'string'
+      || !Number.isSafeInteger(parsed.generation)
+      || typeof parsed.itemUid !== 'string' || typeof parsed.botId !== 'string') return undefined;
+    return parsed;
+  } catch {
+    return undefined;
+  }
+}
+
 function chatEntriesForRead(chat) {
   const configured = process.env.FAKE_ORCA_CHAT_ENTRIES;
   if (configured) {
@@ -445,7 +468,7 @@ function dispatch(args, world) {
     if (chatArg === 'new') {
       chat = {
         bot: botName,
-        id: randomUUID(),
+        id: process.env.FAKE_ORCA_NEW_CHAT_ID ?? randomUUID(),
         title: process.env.FAKE_ORCA_NEW_CHAT_TITLE ?? `your owner's agent: ${subject}`,
         lastActivityAt: Date.now(),
         lastAsked: `From: ${from} (${type}) Subject: ${subject} ${body}`,
@@ -490,7 +513,9 @@ function dispatch(args, world) {
     const delay = Number(chatArg === 'new'
       ? (process.env.FAKE_ORCA_BOT_REPLY_DELAY_MS ?? 0)
       : (process.env.FAKE_ORCA_TURN_REPLY_DELAY_MS ?? process.env.FAKE_ORCA_BOT_REPLY_DELAY_MS ?? 0));
-    const replyBody = process.env.FAKE_ORCA_BOT_REPLY_TEXT
+    const handoff = chatArg === 'new' ? undefined : parseHandoffEnvelope(body);
+    const replyBody = (type === 'handoff' ? process.env.FAKE_ORCA_HANDOFF_REPLY_TEXT : undefined)
+      ?? process.env.FAKE_ORCA_BOT_REPLY_TEXT
       ?? (process.env.FAKE_ORCA_BOT_REPLY_ECHO === '1' ? `Echo: ${body}` : 'pong');
     const coordinator = chatArg === 'new' ? undefined : parseBotChatProtocol(body, 'botmux_coordinator_progress');
     const protocol = chatArg === 'new' || coordinator ? undefined : parseBotChatProtocol(body);
@@ -557,15 +582,38 @@ function dispatch(args, world) {
         });
       });
     };
+    if (handoff) {
+      const texts = parseStringArrayEnv('FAKE_ORCA_HANDOFF_MILESTONES');
+      texts.forEach((text, index) => {
+        const fields = { runId: handoff.runId, questionId: handoff.questionId, turnId: handoff.turnId,
+          generation: handoff.generation, requestTag: handoff.requestTag, botId: handoff.botId,
+          itemUid: handoff.itemUid, text };
+        world.pendingItemEvents.push({ uid: handoff.itemUid,
+          event: { kind: 'commented', actor: { kind: 'bot', botId: handoff.botId, chatId: chat.id },
+            data: { text: `BOTMUX_ITEM_MILESTONE_V1 ${JSON.stringify(fields)}` } },
+          deliverAt: sentAt + Math.round(delay * (index + 1) / (texts.length + 1)) });
+      });
+    }
     if (coordinator) {
       const itemUid = process.env.FAKE_ORCA_COORDINATOR_ITEM;
       if (itemUid) {
         const botId = '44444444-4444-4444-8444-444444444444';
         let item = world.items.find((i) => i.uid === itemUid);
         if (!item) {
+          let itemLinks = [];
+          if (process.env.FAKE_ORCA_COORDINATOR_ITEM_LINKS) {
+            try {
+              const parsed = JSON.parse(process.env.FAKE_ORCA_COORDINATOR_ITEM_LINKS);
+              if (Array.isArray(parsed)) itemLinks = parsed;
+            } catch {
+              itemLinks = [];
+            }
+          }
           item = { uid: itemUid, number: world.items.length + 1, owner: { botId, name: botName },
             title: process.env.FAKE_ORCA_ITEM_TITLE ?? 'Public deliverable', status: 'in_progress',
-            chat: { id: '55555555-5555-4555-8555-555555555555' }, events: [
+            chat: { id: process.env.FAKE_ORCA_COORDINATOR_ITEM_CHAT ?? '55555555-5555-4555-8555-555555555555' },
+            ...(itemLinks.length > 0 ? { links: itemLinks } : {}),
+            events: [
               { id: `e${world.nextItemEvent++}`, kind: 'made', data: {} },
               { id: `e${world.nextItemEvent++}`, kind: 'commented', data: { text: 'PRIVATE_OLD_ANALYSIS' } },
             ] };
@@ -674,7 +722,8 @@ function dispatch(args, world) {
     const requestId = `send-${randomUUID()}`;
     const result = { messageId, next: 'the bot answers by mail in the Run inbox' };
     world.orchestrationRetries[requestId] = result;
-    const lostKind = chatArg === 'new' ? 'orchestration-send-new' : 'orchestration-send-existing';
+    const lostKind = chatArg === 'new' ? 'orchestration-send-new'
+      : (type === 'handoff' ? 'orchestration-send-handoff' : 'orchestration-send-existing');
     if (shouldLoseReply(world, ['orchestration-send', lostKind])) {
       return lostReply('transport failure after accept', process.env.FAKE_ORCA_LOST_REPLY_SILENT ? '' : `--retry-request ${requestId}`);
     }

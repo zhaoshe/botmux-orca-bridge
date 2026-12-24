@@ -79,6 +79,38 @@ Bot-chat mode makes the bridge a privilege channel:
 The live CLI shapes and caveats that informed this section are recorded in
 [docs/bot-chat-spike.md](bot-chat-spike.md).
 
+## Source-scoped routing
+
+To give each Feishu group, topic/thread and private user its own Orca
+conversation, set:
+
+```json
+{
+  "env": {
+    "ORCA_BRIDGE_TARGET": "bot-chat",
+    "ORCA_BRIDGE_BOT": "<bot-name>",
+    "ORCA_BRIDGE_BOT_CHAT_MODE": "source-scoped",
+    "ORCA_BRIDGE_SOURCE_ROOT": "/absolute/approved/working-directory",
+    "ORCA_BRIDGE_STATE_DIR": "/absolute/independent/source-state"
+  }
+}
+```
+
+- All providers for the same Bot and Orca host must share one state directory
+  and working root. The state directory must be explicit (not the default).
+- The provider needs the public `botmux` CLI on `PATH` (or named by
+  `ORCA_BRIDGE_BOTMUX_BIN`) and access to the botmux daemon IPC, because the
+  source classification comes from `botmux interaction-context`. It also reads
+  the documented host source env (`BOTMUX_*`) injected by botmux. If neither
+  can establish the source, start fails closed with `source_unresolved`.
+- `ORCA_BRIDGE_SOURCE_LOCK_WAIT_S` bounds the per-source and per-chat lock wait
+  (default 60 seconds).
+- Existing per-session or coordinator state is not migrated; a session created
+  in another mode fails closed in source-scoped mode. Deploy it on a fresh
+  state directory and a test Bot before a production cutover.
+- See [docs/source-scoped-routing.md](source-scoped-routing.md) for the exact
+  keys, handoff and privacy boundaries.
+
 ## Worktree modes
 
 These modes apply to the default `agent` target only. The `bot-chat` target

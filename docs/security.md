@@ -17,6 +17,13 @@ bot-chat Run/chat identifiers, and a bounded SHA-256 prefix of the last prompt.
 They never hold prompt bodies, replies, caller identities, tokens or cookies.
 Files are written with mode 0600 inside a 0700 directory.
 
+In source-scoped mode the bridge also stores, under
+`<stateDir>/source-bindings/`, one JSON file per source key hash containing the
+kind, Orca chat UUID and display title. The canonical source key (which
+contains Feishu chat, topic root and private user identifiers) is derived at
+runtime from the authoritative host observation and is never persisted. Per-key
+locks and in-flight reservations live under `<stateDir>/source-locks/`.
+
 ## What is logged
 
 Logs go to stderr as JSON lines. Prompt text passed to `--prompt`, `--text` or
@@ -31,6 +38,14 @@ Logs go to stderr as JSON lines. Prompt text passed to `--prompt`, `--text` or
 - A chat `cancel` is refused because no public Orca CLI can prove the stop.
 - A bot-chat `cancel` closes only the bridge session and only when there is no active bridge turn and Orca reports a non-working turn state. Otherwise it fails without changing session state, and the failure is retryable.
 - A terminal `cancel` is only reported `closed` after `orca terminal show` reports `exited`.
+- In source-scoped mode a source that the public `interaction-context` API and
+  the documented host source env cannot classify fails closed with
+  `source_unresolved`; a classification that changes after trusted ingress
+  fails with `source_mismatch`. A missing, closed or ambiguous mapped chat is
+  never silently replaced.
+- A private-source request whose Item belongs to another conversation is
+  refused (`handoff_blocked`) rather than moving private content into a shared
+  chat. Independent conversations do not isolate the Bot's own shared memory.
 
 ## Deployment guidance
 

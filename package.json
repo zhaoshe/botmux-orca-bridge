@@ -16,6 +16,7 @@
     "rules",
     "docs/coordinator-delivery.md",
     "docs/stable-host-display.md",
+    "docs/source-scoped-routing.md",
     "README.md",
     "LICENSE"
   ],

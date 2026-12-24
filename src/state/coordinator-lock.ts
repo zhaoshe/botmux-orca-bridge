@@ -15,8 +15,9 @@ export interface Reservation {
 export class CoordinatorLock {
   private readonly base: string;
 
-  constructor(dir: string, kind: 'chat' | 'title', key: string, private readonly label: string) {
-    const parent = join(dir, 'coordinator-locks');
+  constructor(dir: string, kind: 'chat' | 'title' | 'source', key: string, private readonly label: string,
+    subdir: 'coordinator-locks' | 'source-locks' = 'coordinator-locks') {
+    const parent = join(dir, subdir);
     mkdirSync(parent, { recursive: true, mode: 0o700 });
     this.base = join(parent, `${kind}-${createHash('sha256').update(key).digest('hex')}`);
   }
