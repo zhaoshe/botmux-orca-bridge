@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto';
-import { mkdirSync, readFileSync, renameSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { setTimeout as sleep } from 'node:timers/promises';
 import { BridgeError, ErrorCodes } from '../errors.js';
+import { FileLock } from './file-lock.js';
 
 export interface Reservation {
   runId: string;
@@ -13,42 +13,34 @@ export interface Reservation {
   phase?: 'prepared' | 'sending';
 }
 
-/** The mutex serializes local operations; the reservation survives an ambiguous remote outcome. */
+/**
+ * Per-key chat/title/source mutex plus its durable reservation.
+ *
+ * The mutex is a stable `.flock` file (kernel-released on crash); the `.json`
+ * reservation is separate and survives an ambiguous remote outcome for exact
+ * receipt reconciliation. A legacy `.lock` directory is never removed or
+ * adopted: old and new lock implementations cannot safely run together.
+ */
 export class CoordinatorLock {
   private readonly base: string;
+  private readonly mutex: FileLock;
 
   constructor(dir: string, kind: 'chat' | 'title' | 'source' | 'op', key: string, private readonly label: string,
     subdir: 'coordinator-locks' | 'source-locks' = 'coordinator-locks') {
     const parent = join(dir, subdir);
     mkdirSync(parent, { recursive: true, mode: 0o700 });
     this.base = join(parent, `${kind}-${createHash('sha256').update(key).digest('hex')}`);
+    this.mutex = new FileLock(`${this.base}.flock`, label, {
+      legacyPaths: [`${this.base}.lock`],
+    });
   }
 
   async acquire(deadline: number, signal?: AbortSignal): Promise<() => void> {
-    const path = `${this.base}.lock`;
-    for (;;) {
-      signal?.throwIfAborted();
-      if (Date.now() >= deadline) throw this.timeout();
-      try {
-        mkdirSync(path, { mode: 0o700 });
-        return () => rmdirSync(path);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-      }
-      await this.pause(deadline, signal);
-    }
+    return this.mutex.acquire(deadline, signal);
   }
 
   async pause(deadline: number, signal?: AbortSignal): Promise<void> {
-    const remaining = deadline - Date.now();
-    if (remaining <= 0) throw this.timeout();
-    await sleep(Math.min(100, remaining), undefined, { signal });
-  }
-
-  private timeout(): BridgeError {
-    return new BridgeError(ErrorCodes.busy,
-      `timed out waiting for coordinator ${this.label}; another operation may still be in flight`,
-      { retryable: true });
+    return this.mutex.pause(deadline, signal);
   }
 
   read(): Reservation | undefined {
@@ -75,4 +67,15 @@ export class CoordinatorLock {
   clear(): void {
     rmSync(`${this.base}.json`, { force: true });
   }
+}
+
+/** Paths for a coordinator-lock key. Kept public for diagnostics and tests. */
+export function coordinatorLockPaths(
+  dir: string,
+  kind: 'chat' | 'title' | 'source' | 'op',
+  key: string,
+  subdir: 'coordinator-locks' | 'source-locks' = 'coordinator-locks',
+): { reservation: string; mutex: string; legacy: string } {
+  const base = join(dir, subdir, `${kind}-${createHash('sha256').update(key).digest('hex')}`);
+  return { reservation: `${base}.json`, mutex: `${base}.flock`, legacy: `${base}.lock` };
 }

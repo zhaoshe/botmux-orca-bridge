@@ -8,6 +8,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import type { Event } from '../src/protocol/types.js';
 import { classifySource, sourceChatTitle, sourceKeyHash } from '../src/source-routing.js';
+import { coordinatorLockPaths } from '../src/state/coordinator-lock.js';
 
 const providerBin = fileURLToPath(new URL('../../bin/botmux-orca-provider', import.meta.url));
 const fakeOrca = fileURLToPath(new URL('../../test/fixtures/fake-orca/orca.mjs', import.meta.url));
@@ -42,6 +43,8 @@ interface SourceHarnessOptions {
   botName?: string;
   hostEnv?: Record<string, string | undefined>;
   world?: Record<string, unknown>;
+  /** Put the provider and its synthetic CLI children in a test-owned process group. */
+  detached?: boolean;
 }
 
 interface FakeOrcaWorld {
@@ -57,6 +60,7 @@ interface FakeOrcaWorld {
     events: Array<{ id: string; kind: string }>; links?: Array<Record<string, unknown>> }>;
   pendingBotReplies: unknown[];
   pendingItemEvents: unknown[];
+  holdFinalUntilFile?: { path: string; bodyIncludes?: string };
 }
 
 class SourceHarness {
@@ -128,6 +132,7 @@ class SourceHarness {
         ...(options.env ?? {}),
       },
       stdio: ['pipe', 'pipe', 'pipe'],
+      ...(options.detached ? { detached: true } : {}),
     });
     let buffer = '';
     const stdout = this.child.stdout!;
@@ -232,6 +237,7 @@ class SourceHarness {
   }
 
   async close(): Promise<void> {
+    if (this.child.exitCode !== null || this.child.signalCode !== null) return;
     this.child.stdin!.end();
     await new Promise<void>((resolve) => {
       if (this.child.exitCode !== null) resolve();
@@ -601,6 +607,48 @@ async function waitForMessage(h: SourceHarness, predicate: (message: FakeOrcaWor
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
   assert.fail('expected orchestration message was never sent');
+}
+
+async function waitForFile(path: string, timeoutMs = 5000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (existsSync(path)) return;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.fail(`expected file was never created: ${path}`);
+}
+
+async function waitForState(
+  dir: string,
+  sessionId: string,
+  predicate: (state: Record<string, unknown>) => boolean,
+  timeoutMs = 5000,
+): Promise<Record<string, unknown>> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const state = readState(dir, sessionId);
+      if (predicate(state)) return state;
+    } catch {
+      // The state file may be between atomic writes.
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.fail(`expected state condition was never reached for ${sessionId}`);
+}
+
+async function killSourceProcessGroup(h: SourceHarness): Promise<void> {
+  const pid = h.child.pid;
+  if (!pid || h.child.exitCode !== null || h.child.signalCode !== null) return;
+  try {
+    process.kill(-pid, 'SIGKILL');
+  } catch {
+    h.child.kill('SIGKILL');
+  }
+  await new Promise<void>((resolve) => {
+    if (h.child.exitCode !== null || h.child.signalCode !== null) resolve();
+    else h.child.once('exit', () => resolve());
+  });
 }
 
 const sharedItem = '77777777-7777-4777-8777-777777777777';
@@ -1542,4 +1590,192 @@ test('source-scoped resume never executes a recovered re-wait without a fresh ac
     const final = await h2.nextAfter(beforeOk, (e) => e.type === 'final' && e.turnId === 'rewait-turn');
     assert.equal(final.type === 'final' && final.content, 'REWAIT_OK');
   } finally { await h2.close(); }
+});
+
+test('source-binding flock survives provider SIGKILL and concurrent restart without a duplicate chat', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'bridge-crash-binding-'));
+  const blockUntil = join(dir, 'release-opening-send');
+  const abortBlock = join(dir, 'abort-opening-send');
+  const keyHash = sourceKeyHashFor('s-crash-binding');
+  const reservation = sourceLockPath(dir, keyHash);
+  const h1 = new SourceHarness({
+    sessionId: 's-crash-binding', context: groupA, dir, detached: true,
+    env: {
+      FAKE_ORCA_BLOCK_ROLE: 'bot-chats',
+      FAKE_ORCA_BLOCK_UNTIL_FILE: blockUntil,
+      FAKE_ORCA_BLOCK_ABORT_FILE: abortBlock,
+    },
+  });
+  try {
+    h1.start();
+    await waitForFile(reservation);
+    await waitForState(dir, 's-crash-binding', (state) => typeof state.openingMessageId === 'string');
+    const sourcePaths = coordinatorLockPaths(join(dir, 'state'), 'source', keyHash, 'source-locks');
+    assert.equal(existsSync(sourcePaths.mutex), true, 'source-binding flock is held during the crash');
+    const pending = JSON.parse(readFileSync(reservation, 'utf8')) as { phase?: string };
+    assert.equal(pending.phase, 'sending', 'the provider was killed while holding the source-binding mutex after its opening receipt');
+    await killSourceProcessGroup(h1);
+  } finally {
+    writeFileSync(abortBlock, 'abort any blocked synthetic child');
+    await h1.close();
+  }
+
+  const h2 = new SourceHarness({ sessionId: 's-crash-binding', context: groupA, dir });
+  const h3 = new SourceHarness({ sessionId: 's-crash-binding-sibling', context: groupA, dir });
+  try {
+    h2.start();
+    h3.start();
+    const [r2, r3] = await Promise.all([
+      h2.next((e) => e.type === 'ready'),
+      h3.next((e) => e.type === 'ready'),
+    ]);
+    const chat2 = r2.type === 'ready' ? r2.state.remoteSessionId : '';
+    const chat3 = r3.type === 'ready' ? r3.state.remoteSessionId : '';
+    assert.ok(chat2);
+    assert.equal(chat3, chat2, 'concurrent recovery converges on the same source chat');
+    const world = h2.world();
+    assert.equal(world.botChats.length, 1, 'a source-binding crash never creates a duplicate chat');
+    assert.equal(world.calls.filter((c) => c.args.includes('new')).length, 1);
+    assert.equal(bindingHashes(dir).length, 1);
+    h2.turn('t1', 'after-binding-crash', 'work', caller());
+    const final = await h2.next((e) => e.type === 'final' && e.turnId === 'after-binding-crash');
+    assert.equal(final.type === 'final' && final.content, 'pong');
+  } finally {
+    await Promise.all([h2.close(), h3.close()]);
+  }
+});
+
+test('source-chat flock releases on provider SIGKILL and an attested original-turn retry recovers one question', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'bridge-crash-chat-'));
+  const releaseReply = join(dir, 'release-chat-reply');
+  const h1 = new SourceHarness({
+    sessionId: 's-crash-chat', context: groupA, dir, detached: true,
+    env: {
+      FAKE_ORCA_BOT_REPLY_TEXT: 'OPEN_OK', FAKE_ORCA_TURN_REPLY_TEXT: 'RECOVERED',
+      FAKE_ORCA_TURN_REPLY_DELAY_MS: '0', ORCA_BRIDGE_SOURCE_LOCK_WAIT_S: '1', ORCA_BRIDGE_MAX_TURN_WAIT_S: '5',
+    },
+  });
+  const seeded = h1.world();
+  seeded.holdFinalUntilFile = { path: releaseReply, bodyIncludes: 'RECOVERED' };
+  h1.writeWorld(seeded);
+  let saved: Extract<Event, { type: 'ready' }>['state'] | undefined;
+  let chatId = '';
+  try {
+    h1.start();
+    const ready = await h1.next((e) => e.type === 'ready');
+    assert.equal(ready.type, 'ready');
+    saved = ready.state;
+    chatId = ready.state.remoteSessionId ?? '';
+    h1.turn('t1', 'crash-chat-turn', 'work', caller());
+    await h1.next((e) => e.type === 'status' && e.status === 'busy');
+    await waitForMessage(h1, (m) => m.subject === 'botmux: turn crash-chat-turn');
+    await waitForState(dir, 's-crash-chat', (state) => {
+      const turn = state.lastTurn as Record<string, unknown> | undefined;
+      return turn?.turnId === 'crash-chat-turn' && turn?.phase === 'waiting';
+    });
+    const paths = coordinatorLockPaths(join(dir, 'state'), 'chat', chatId.toLowerCase());
+    assert.equal(existsSync(paths.mutex), true);
+    assert.equal(existsSync(paths.reservation), true);
+    await killSourceProcessGroup(h1);
+  } finally {
+    await h1.close();
+  }
+
+  const h2 = new SourceHarness({
+    sessionId: 's-crash-chat', context: groupA, dir,
+    env: {
+      FAKE_ORCA_BOT_REPLY_TEXT: 'OPEN_OK', FAKE_ORCA_TURN_REPLY_TEXT: 'RECOVERED',
+      FAKE_ORCA_TURN_REPLY_DELAY_MS: '0', ORCA_BRIDGE_SOURCE_LOCK_WAIT_S: '1', ORCA_BRIDGE_MAX_TURN_WAIT_S: '5',
+    },
+  });
+  try {
+    assert.ok(saved);
+    h2.resume('resume', saved);
+    await h2.next((e) => e.type === 'ready' && e.requestId === 'resume');
+    h2.turn('t2', 'crash-chat-turn', 'work', caller());
+    writeFileSync(releaseReply, 'release');
+    const final = await h2.next((e) => e.type === 'final' && e.turnId === 'crash-chat-turn');
+    assert.equal(final.type === 'final' && final.content, 'RECOVERED');
+    const paths = coordinatorLockPaths(join(dir, 'state'), 'chat', chatId.toLowerCase());
+    assert.equal(existsSync(paths.mutex), true, 'the stable flock file remains after crash recovery');
+    assert.equal(existsSync(paths.reservation), false, 'the recovered reservation is cleared');
+    assert.equal(h2.world().orchestrationMessages.filter((m) => m.subject === 'botmux: turn crash-chat-turn').length, 1,
+      'retry reuses the saved question instead of sending a duplicate');
+  } finally {
+    await h2.close();
+  }
+});
+
+test('target-handoff flock releases on provider SIGKILL and retry reuses one handoff and reservation', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'bridge-crash-handoff-'));
+  const hB = new SourceHarness({ sessionId: 's-handoff-crash-target', context: groupB, dir });
+  try {
+  hB.start();
+  const targetReady = await hB.next((e) => e.type === 'ready');
+  const chatB = targetReady.type === 'ready' ? targetReady.state.remoteSessionId ?? '' : '';
+  assert.ok(chatB);
+  const releaseHandoff = join(dir, 'release-handoff-reply');
+  const itemUid = '12121212-1212-4212-8212-121212121212';
+  const handoffEnv = {
+    FAKE_ORCA_COORDINATOR_ITEM: itemUid,
+    FAKE_ORCA_COORDINATOR_ITEM_CHAT: chatB,
+    FAKE_ORCA_TURN_REPLY_DELAY_MS: '0',
+    FAKE_ORCA_BOT_REPLY_TEXT: 'SOURCE_UNUSED',
+    FAKE_ORCA_HANDOFF_REPLY_TEXT: 'OWNER_RECOVERED',
+    ORCA_BRIDGE_SOURCE_LOCK_WAIT_S: '1',
+    ORCA_BRIDGE_MAX_TURN_WAIT_S: '5',
+  };
+  const hA = new SourceHarness({
+    sessionId: 's-handoff-crash', context: groupA, dir, detached: true, env: handoffEnv,
+  });
+  const seeded = hA.world();
+  seeded.holdFinalUntilFile = { path: releaseHandoff, bodyIncludes: 'OWNER_RECOVERED' };
+  hA.writeWorld(seeded);
+  let saved: Extract<Event, { type: 'ready' }>['state'] | undefined;
+  try {
+    hA.start();
+    const ready = await hA.next((e) => e.type === 'ready');
+    assert.equal(ready.type, 'ready');
+    saved = ready.state;
+    hA.turn('t1', 'handoff-crash', 'work', caller());
+    await hA.next((e) => e.type === 'status' && e.status === 'busy');
+    await waitForMessage(hA, (m) => m.type === 'handoff');
+    const targetPaths = coordinatorLockPaths(join(dir, 'state'), 'chat', chatB.toLowerCase());
+    await waitForFile(targetPaths.reservation);
+    assert.equal(existsSync(targetPaths.mutex), true);
+    await waitForState(dir, 's-handoff-crash', (state) => {
+      const turn = state.lastTurn as Record<string, unknown> | undefined;
+      const handoff = turn?.sourceHandoff as Record<string, unknown> | undefined;
+      return handoff?.phase === 'waiting';
+    });
+    await killSourceProcessGroup(hA);
+  } finally {
+    await hA.close();
+  }
+
+  const h2 = new SourceHarness({ sessionId: 's-handoff-crash', context: groupA, dir, env: handoffEnv });
+  try {
+    assert.ok(saved);
+    h2.resume('resume', saved);
+    await h2.next((e) => e.type === 'ready' && e.requestId === 'resume');
+    h2.turn('t2', 'handoff-crash', 'work', caller());
+    writeFileSync(releaseHandoff, 'release');
+    const final = await h2.next((e) => e.type === 'final' && e.turnId === 'handoff-crash');
+    assert.equal(final.type === 'final' && final.content, 'OWNER_RECOVERED');
+    const world = h2.world();
+    assert.equal(world.orchestrationMessages.filter((m) => m.type === 'handoff').length, 1,
+      'recovery never sends a duplicate handoff');
+    assert.equal(world.orchestrationMessages.filter((m) => m.subject === 'botmux: turn handoff-crash').length, 1,
+      'recovery never sends a duplicate source question');
+    const targetPaths = coordinatorLockPaths(join(dir, 'state'), 'chat', chatB.toLowerCase());
+    assert.equal(existsSync(targetPaths.mutex), true, 'target flock file remains stable');
+    assert.equal(existsSync(targetPaths.reservation), false, 'the target reservation clears only after the correlated final');
+    assert.equal(world.calls.some((c) => c.args[0] === 'worker-start' || c.args[1] === 'worker-start'), false,
+      'recovery never starts a replacement worker');
+  } finally {
+    await h2.close();
+  }
+  } finally {
+    await hB.close();
+  }
 });

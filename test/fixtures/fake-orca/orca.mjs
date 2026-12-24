@@ -11,6 +11,15 @@ if (!worldPath) {
 }
 
 const args = process.argv.slice(2).filter((arg) => arg !== '--json');
+const blockRole = process.env.FAKE_ORCA_BLOCK_ROLE;
+const blockUntil = process.env.FAKE_ORCA_BLOCK_UNTIL_FILE;
+const blockAbort = process.env.FAKE_ORCA_BLOCK_ABORT_FILE;
+if (blockRole && blockUntil && matchesBlockRole(args, blockRole)) {
+  while (!existsSync(blockUntil)) {
+    if (blockAbort && existsSync(blockAbort)) process.exit(1);
+    sleepSync(10);
+  }
+}
 // The provider may run a turn and a cancel at the same time, so every
 // invocation takes an exclusive lock around its read-modify-write.
 const lockDir = `${worldPath}.lock`;
@@ -116,6 +125,7 @@ function loadWorld() {
     lostReplyConsumed: {},
     roleCounts: { agentRead: 0, itemShow: 0, inbox: 0, check: 0 },
     itemShowCounts: {},
+    itemShowReaderCounts: {},
     progressMailsByThread: {},
   };
   try {
@@ -152,6 +162,49 @@ function normalizeChatId(value) {
 
 function normalizeRunId(value) {
   return value.replace(/^run:/, '');
+}
+
+function matchesBlockRole(args, role) {
+  if (role === 'orchestration-send-new') {
+    return args[0] === 'orchestration' && args[1] === 'send' && flag(args, '--chat') === 'new';
+  }
+  if (role === 'orchestration-send-handoff') {
+    return args[0] === 'orchestration' && args[1] === 'send' && flag(args, '--type') === 'handoff';
+  }
+  if (role === 'run-create') return args[0] === 'orchestration' && args[1] === 'run-create';
+  if (role === 'bot-chats') return args[0] === 'bot' && args[1] === 'chats';
+  return false;
+}
+
+function gateReader(entry) {
+  return {
+    threadId: entry?.gateThreadId ?? entry?.message?.thread_id ?? '',
+    runId: entry?.gateRunId ?? entry?.message?.run_id ?? '',
+  };
+}
+
+/** A missing side is a legacy wildcard; two present identities must match. */
+function readerMatches(expectedThreadId, expectedRunId, actualThreadId, actualRunId) {
+  return (!expectedThreadId || !actualThreadId || expectedThreadId === actualThreadId)
+    && (!expectedRunId || !actualRunId || expectedRunId === actualRunId);
+}
+
+function readerCountKey(uid, threadId, runId) {
+  return `${uid}|${threadId || '*'}|${runId || '*'}`;
+}
+
+function readerCount(world, uid, threadId, runId) {
+  const counts = world.itemShowReaderCounts ?? {};
+  const keys = [
+    readerCountKey(uid, threadId, runId),
+    readerCountKey(uid, threadId, ''),
+    readerCountKey(uid, '', runId),
+    readerCountKey(uid, '', ''),
+  ];
+  for (const key of keys) {
+    if (Object.prototype.hasOwnProperty.call(counts, key)) return counts[key];
+  }
+  return 0;
 }
 
 function pushOrchestrationMessage(world, message) {
@@ -219,9 +272,10 @@ function materializeBotReplies(world, currentArgs) {
     // until the bridge has read every pending Item event and then made one
     // further call (the fence inbox read happens before progress is emitted).
     if (entry.holdUntilItemEvents) {
+      const gate = gateReader(entry);
       const pendingEvents = (world.pendingItemEvents ?? []).some((pending) =>
         pending && pending.uid === entry.holdUntilItemEvents && !pending.late
-        && (!entry.gateThreadId || pending.threadId === entry.gateThreadId));
+        && readerMatches(gate.threadId, gate.runId, pending.threadId, pending.runId));
       if (pendingEvents) {
         remaining.push(entry);
         continue;
@@ -235,8 +289,11 @@ function materializeBotReplies(world, currentArgs) {
     // (including a denied one) before the final arrives.
     if (entry.holdUntilItemReads) {
       const requiredReads = Number(entry.requiredItemReads ?? process.env.FAKE_ORCA_HOLD_FINAL_UNTIL_ITEM_READ_COUNT ?? 1);
+      const gate = gateReader(entry);
       const itemShows = entry.itemReadUid
-        ? (world.itemShowCounts?.[entry.itemReadUid] ?? 0)
+        ? (gate.threadId || gate.runId
+          ? readerCount(world, entry.itemReadUid, gate.threadId, gate.runId)
+          : (world.itemShowCounts?.[entry.itemReadUid] ?? 0))
         : (world.roleCounts?.itemShow ?? 0);
       // Role-correlated: only Item-show calls advance this counter, so unrelated
       // inbox/agent reads cannot consume the acknowledgement. Release on an
@@ -695,6 +752,7 @@ function dispatch(args, world) {
         ? Number(process.env.FAKE_ORCA_HOLD_FINAL_UNTIL_ITEM_READ_COUNT ?? 1)
         : undefined;
       const itemReadUid = holdUntilItemReads ? process.env.FAKE_ORCA_COORDINATOR_ITEM : undefined;
+      const itemGate = holdUntilItemRead || holdUntilItemEvents || holdUntilItemReads;
       if (deliverAt <= Date.now() && !holdUntilItemRead && !holdUntilProgressRead && !holdUntilItemEvents
         && !holdUntilProgressMail && !holdUntilItemReads) {
         pushOrchestrationMessage(world, message);
@@ -708,7 +766,7 @@ function dispatch(args, world) {
           ...(holdUntilItemRead ? { holdUntilItemRead } : {}),
           ...(holdUntilProgressRead ? { holdUntilProgressRead } : {}),
           ...(holdUntilItemEvents ? { holdUntilItemEvents } : {}),
-          ...(holdUntilItemEvents ? {
+          ...(itemGate ? {
             gateThreadId: handoff?.questionId ?? message.thread_id,
             gateRunId: handoff?.runId ?? runId,
           } : {}),
@@ -1006,11 +1064,16 @@ function dispatch(args, world) {
     world.itemShowCounts[itemUidForCount] = (world.itemShowCounts[itemUidForCount] ?? 0) + 1;
     const readerThreadId = process.env.ORCA_FAKE_READER_THREAD_ID ?? '';
     const readerRunId = process.env.ORCA_FAKE_READER_RUN_ID ?? '';
+    world.itemShowReaderCounts ??= {};
+    const readerKey = readerCountKey(itemUidForCount, readerThreadId, readerRunId);
+    world.itemShowReaderCounts[readerKey] = (world.itemShowReaderCounts[readerKey] ?? 0) + 1;
     const count = world.calls.filter((c) => c.args.slice(0, 3).join(' ') === 'bot item show').length;
     const readTarget = Number(process.env.FAKE_ORCA_HOLD_FINAL_UNTIL_ITEM_READ_COUNT ?? 0);
     if (readTarget > 0 && count >= readTarget && Array.isArray(world.pendingBotReplies)) {
       for (const entry of world.pendingBotReplies) {
-        if (entry && entry.holdUntilItemReads && entry.readsDoneCall === undefined) {
+        const gate = gateReader(entry);
+        if (entry && entry.holdUntilItemReads && entry.readsDoneCall === undefined
+          && readerMatches(gate.threadId, gate.runId, readerThreadId, readerRunId)) {
           entry.readsDoneCall = world.calls.length;
         }
       }
@@ -1027,8 +1090,7 @@ function dispatch(args, world) {
       const heldFinal = (world.pendingBotReplies ?? []).some((entry) => entry && entry.holdUntilItemEvents);
       const next = [...(world.pendingItemEvents ?? [])]
         .filter((pending) => pending && pending.uid === uid && (!pending.late || !heldFinal)
-          && (!readerThreadId || pending.threadId === readerThreadId)
-          && (!readerRunId || pending.runId === readerRunId))
+          && readerMatches(readerThreadId, readerRunId, pending.threadId, pending.runId))
         .sort((a, b) => a.deliverAt - b.deliverAt)[0];
       if (next) {
         world.pendingItemEvents.splice(world.pendingItemEvents.indexOf(next), 1);
@@ -1040,19 +1102,20 @@ function dispatch(args, world) {
     if (Array.isArray(world.pendingBotReplies)) {
       const hasReaderPendingEvent = (world.pendingItemEvents ?? []).some((pending) =>
         pending && pending.uid === uid && !pending.late
-        && (!readerThreadId || pending.threadId === readerThreadId)
-        && (!readerRunId || pending.runId === readerRunId));
+        && readerMatches(readerThreadId, readerRunId, pending.threadId, pending.runId));
       if (!hasReaderPendingEvent) {
         for (const entry of world.pendingBotReplies) {
+          const gate = gateReader(entry);
           if (entry && entry.holdUntilItemEvents === uid && entry.eventsDrainedCall === undefined
-            && (!readerThreadId || entry.gateThreadId === readerThreadId)
-            && (!readerRunId || entry.gateRunId === readerRunId)) {
+            && readerMatches(gate.threadId, gate.runId, readerThreadId, readerRunId)) {
             entry.eventsDrainedCall = world.calls.length;
           }
         }
     }
       for (const entry of world.pendingBotReplies) {
-        if (entry && entry.holdUntilItemRead === uid && entry.itemReadCall === undefined) {
+        const gate = gateReader(entry);
+        if (entry && entry.holdUntilItemRead === uid && entry.itemReadCall === undefined
+          && readerMatches(gate.threadId, gate.runId, readerThreadId, readerRunId)) {
           entry.itemReadCall = world.calls.length;
         }
       }

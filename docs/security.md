@@ -24,8 +24,12 @@ In source-scoped mode the bridge also stores, under
 `<stateDir>/source-bindings/`, one JSON file per source key hash containing the
 kind, Orca chat UUID and display title. The canonical source key (which
 contains Feishu chat, topic root and private user identifiers) is derived at
-runtime from the authoritative host observation and is never persisted. Per-key
-locks and in-flight reservations live under `<stateDir>/source-locks/`.
+runtime from the authoritative host observation and is never persisted.
+Stable `.flock` mutex files and separate `.json` reservations live under
+`<stateDir>/source-locks/` and `<stateDir>/coordinator-locks/`. A `.flock`
+file contains only diagnostic owner metadata (PID, host, random token,
+timestamp); the kernel lock, not that metadata or file age, is the ownership
+authority.
 
 ## What is logged
 
@@ -57,6 +61,12 @@ Logs go to stderr as JSON lines. Prompt text passed to `--prompt`, `--text` or
 - A source-scoped Item read that is denied, unavailable, malformed or fails
   ownership/cursor verification fails the turn (`read_failed`) instead of
   accepting the source chat's own reply or dispatching a replacement worker.
+- A legacy directory-style `.lock` path is never removed, renamed or adopted
+  as a mutex. If present, the affected operation fails closed with
+  `state_corrupt` until all old providers are idle and an explicit migration or
+  fresh state directory is used; old and new lock implementations must not run
+  together. Durable `.json` reservations are retained across crashes and are
+  reconciled only from exact receipts after acquiring the kernel mutex.
 - A cross-conversation Item handoff verifies both source and target privacy
   from bridge-owned source bindings before exposing any Item metadata. A
   private source, a private target, or an unknown target privacy is refused

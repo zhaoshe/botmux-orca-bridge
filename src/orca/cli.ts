@@ -56,7 +56,8 @@ export class OrcaCli {
         env: { ...(this.options.env ?? process.env), ...(options?.env ?? {}) },
         stdio: ['ignore', 'pipe', 'pipe'],
       });
-      recordDispatchSpawn(child.pid ?? -1, fullArgs, options?.traceRole);
+      recordDispatchSpawn(child.pid ?? -1, fullArgs, options?.traceRole,
+        this.options.env?.ORCA_BRIDGE_DISPATCH_LOG ?? process.env.ORCA_BRIDGE_DISPATCH_LOG);
       const onAbort = () => {
         child.kill('SIGTERM');
         setTimeout(() => child.kill('SIGKILL'), 2000).unref();
@@ -129,8 +130,7 @@ export class OrcaCli {
   }
 }
 
-function recordDispatchSpawn(pid: number, args: string[], traceRole?: string): void {
-  const logPath = process.env.ORCA_BRIDGE_DISPATCH_LOG;
+function recordDispatchSpawn(pid: number, args: string[], traceRole?: string, logPath = process.env.ORCA_BRIDGE_DISPATCH_LOG): void {
   if (!logPath) return;
   const role = traceRole ?? roleForArgs(args);
   try {

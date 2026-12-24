@@ -173,11 +173,19 @@ export async function assertPollingStopped(options: PollingStopOptions): Promise
   const newRecords = recordsAfter.slice(recordCountAtDrain);
   const newPolling = newRecords.filter((record) =>
     (record.phase === 'spawn' || record.phase === 'start') && isPollingRole(record.role));
+  const analysisAfter = analyze(recordsAfter);
+  const fenceAfter = fenceIndex(analysisAfter, implicitFenceLineCount);
+  const postScreensAfter = [...analysisAfter.origins.values()].filter((origin) =>
+    origin.index > fenceAfter && isScreenRole(origin.role));
+  const allowedScreens = options.allowTerminalScreen === false ? 0 : 1;
   const countAfter = options.readCount();
   const lateOutput = postFinalOutput(options.events, options.finalIndex);
   const failures: string[] = [];
   if (newPolling.length > 0) {
     failures.push(`new agent-read dispatch after drain (${newPolling.length})`);
+  }
+  if (postScreensAfter.length > allowedScreens) {
+    failures.push(`unexpected terminal-screen read after final boundary (pids=${postScreensAfter.map((o) => o.pid).join(',')})`);
   }
   if (countAfter > countAtDrain) failures.push(`agent-read call count grew after drain (${countAtDrain} -> ${countAfter})`);
   if (options.events.length > eventsAtDrain && lateOutput.length > 0) {

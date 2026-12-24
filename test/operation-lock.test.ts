@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -8,6 +8,7 @@ import {
   OperationLock,
   classifyKillError,
   defaultIsAlive,
+  legacyLockPathFor,
   lockPathFor,
   probeProcess,
 } from '../src/state/operation-lock.js';
@@ -186,4 +187,15 @@ test('an old release cannot remove or replace a newer owner instance', async () 
   assert.equal(JSON.parse(readFileSync(oldPath, 'utf8')).token, newToken);
   oldRelease(); // idempotent stale release must not affect the new instance
   assert.equal(JSON.parse(readFileSync(oldPath, 'utf8')).token, newToken);
+});
+
+test('a legacy operation-lock directory fails closed and is not reclaimed', async () => {
+  const dir = makeDir();
+  const legacy = legacyLockPathFor(dir, 'legacy');
+  mkdirSync(legacy, { recursive: true });
+  writeFileSync(join(legacy, 'pid'), '999999');
+  const lock = new OperationLock(dir, 'legacy', 'legacy');
+  await assert.rejects(lock.acquire(Date.now() + 1000), /legacy lock path/);
+  assert.equal(existsSync(legacy), true);
+  assert.equal(existsSync(lockPathFor(dir, 'legacy')), false);
 });

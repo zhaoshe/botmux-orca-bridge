@@ -90,8 +90,11 @@ with its own topic route.
 
 `<stateDir>/source-bindings/<keyHash>.json` stores the mapping from a source
 key hash to one Orca chat UUID, written atomically (temp file + rename, mode
-0600). `<stateDir>/source-locks/` holds a per-key cross-process lock plus an
-in-flight reservation.
+0600). `<stateDir>/source-locks/` holds a per-key cross-process mutex
+`source-<sha256(keyHash)>.flock` plus its separate durable reservation
+`source-<sha256(keyHash)>.json`. The key is the 64-hex source key hash; the
+mutex filename hashes that value again, matching the operation-lock derivation
+below.
 
 Resolution under the key lock:
 
@@ -124,35 +127,68 @@ the source route fails closed in source-scoped mode.
 
 ## Concurrency
 
-Two locks have separate jobs:
+The mutexes have separate, load-bearing jobs. Every mutex is a stable `.flock`
+file; the matching `.json` file is a durable reservation and is never treated
+as the mutex:
 
-- A per-source operation lock (`source-locks/op-<keyHash>.flock`) is held for
-  the whole turn and handoff lifecycle, so a second provider for the same
-  source cannot send or finish while the first turn or handoff is unsettled.
-- The existing per-chat lock (`coordinator-locks/`) plus its outstanding-request
-  reservation serializes traffic to one mapped chat (its own turns and any
-  handoff into it).
+- **Source operation lock** — `source-locks/op-<sha256(keyHash)>.flock`. Acquired
+  in `runBotChatTurn` before source-chat dispatch and held for the full source
+  turn and handoff lifecycle, so a second provider for the same source cannot
+  send or finish while the first turn or handoff is unsettled.
+- **Source-binding lock** — `source-locks/source-<sha256(keyHash)>.flock`.
+  Acquired in `ensureSourceChat` before reading the binding or its reservation;
+  held through opening-send/receipt reconciliation and binding write. The
+  matching `.json` reservation records `prepared`/`sending` creation intent.
+- **Source-chat dispatch lock** — `coordinator-locks/chat-<sha256(lowercase chatId)>.flock`.
+  Acquired by `acquireCoordinatorTurn` before reading the
+  source chat reservation and sending a turn; held through the wait/final, or
+  released before a cross-conversation handoff.
+- **Target-handoff lock** — the same chat-lock path for the Item owner's chat,
+  acquired in `ensureSourceHandoff` after releasing the source-chat lock and
+  held through the handoff send, wait and correlated reply. Its `.json`
+  reservation records the handoff subject/message id and survives local timeouts.
+- **Coordinator title lock** — `coordinator-locks/title-<sha256(JSON.stringify([environment, botName, title]))>.flock`,
+  acquired in `resolveCoordinatorChat` while
+  resolving or creating a title-selected coordinator chat.
 
-Both use a bounded wait (`ORCA_BRIDGE_SOURCE_LOCK_WAIT_S`, default 60 seconds)
-and the same exact recovery. A cross-conversation handoff releases the source
-chat lock before acquiring the owning chat's lock while keeping the source
-operation lock, so reciprocal A-to-B and B-to-A handoffs cannot form a lock
-cycle and at most one chat lock is held at a time. Different source keys do not
-share a global lock, so independent sources run concurrently. The locks only
-serialize bridge traffic; they do not make the Bot's workers or shared memory
-mutually exclusive.
+All of these locks use advisory `flock(2)` on a local file through `fs-ext`.
+The kernel linearizes acquisition and releases the lock when the holder exits
+or crashes. A restart acquires the mutex before inspecting the durable
+reservation, then reconciles the exact opening/question/handoff receipt rather
+than issuing a duplicate. Release unlocks and closes only the holder's file
+descriptor; it never deletes, renames or steals a newer owner's lock. The
+`.flock` file also contains diagnostic owner metadata (PID, host and random
+token); that metadata is not used to reclaim ownership. Unknown liveness,
+remote-host ownership and age are never treated as death.
 
-The operation lock uses an advisory `flock(2)` on a stable local file through
-`fs-ext`. The kernel linearizes acquisition and releases the lock when the
-holder exits or crashes, so concurrent contenders cannot rename or delete a
-newer owner's lock. The file also contains diagnostic owner metadata (PID,
-host and random token); that metadata is not used to steal a lock. Release
-unlocks and closes only the holder's file descriptor and never deletes the
-shared lock file. This requires a local filesystem supporting `flock` and a
-working native build for Node 20/22 on macOS/Linux; CI installs and builds
-`fs-ext` for each Node matrix. PID probes elsewhere distinguish `ESRCH`
-(dead), `EPERM` (alive) and unknown errors, and unknown results are never
-treated as death.
+Both the operation and coordinator mutexes use a bounded wait
+(`ORCA_BRIDGE_SOURCE_LOCK_WAIT_S` or
+`ORCA_BRIDGE_COORDINATOR_LOCK_WAIT_S`, default 60 seconds) and the same exact
+recovery. A cross-conversation handoff releases the source-chat lock before
+acquiring the owning chat's lock while keeping the source operation lock, so
+reciprocal A-to-B and B-to-A handoffs cannot form a lock cycle and at most one
+chat lock is held at a time. Different source keys do not share a global lock,
+so independent sources run concurrently. The locks only serialize bridge
+traffic; they do not make the Bot's workers or shared memory mutually
+exclusive.
+
+The native `fs-ext` addon is required eagerly in every target/mode (it is not
+loaded lazily only for source-scoped routing). It must be built for the target
+Node ABI; `npm ci`/`npm rebuild fs-ext` after changing Node versions is
+required. The tested matrix is Node 20/22 on macOS and Linux; Windows and
+network filesystems are not supported. See [deployment](deployment.md#native-lock-prerequisites).
+
+### Legacy Lock Directories
+
+Older bridge builds used `mkdir`-style `<base>.lock` directories for chat,
+title, source and operation locks. Those directories have no kernel owner and
+cannot be safely distinguished from a live old provider. The current binary
+therefore never removes, renames or adopts them: if one is present, the
+affected operation fails closed with `state_corrupt` and an explicit legacy
+lock diagnostic. Old and new binaries must not run together against the same
+state directory. Stop all old providers, confirm they are idle, and migrate or
+use a fresh state directory before switching binaries. Durable `.json`
+reservations are retained and are not deleted by this transition.
 
 ## Cross-Conversation Items
 

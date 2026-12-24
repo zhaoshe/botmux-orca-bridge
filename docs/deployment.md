@@ -6,12 +6,36 @@ Run the botmux daemon, this provider and the Orca runtime on one machine. Creati
 
 ## Steps
 
-1. Install Node.js 20 or newer and confirm `orca --version` works from the botmux daemon's environment.
-2. Build this repository: `npm install && npm run build`.
+1. Install Node.js 20 or 22 (the tested matrix; Linux CI covers both and macOS arm64 is tested locally) and confirm `orca --version` works from the botmux daemon's environment. Native builds for `fs-ext` require a C/C++ toolchain and Python: Xcode Command Line Tools on macOS, or `build-essential`/`python3` on Linux.
+2. Install and build this repository: `npm ci && npm run build`. The `fs-ext` native addon is loaded eagerly in every target/mode, so verify it loads with the target Node binary (`node -e "require('fs-ext')"`).
 3. Point `cliPathOverride` at `bin/botmux-orca-provider` and set `remoteRunner.expectedProvider` to `orca`.
 4. Choose a target. `ORCA_BRIDGE_TARGET` defaults to `agent`. Set it to `bot-chat` and set `ORCA_BRIDGE_BOT` to the Orca Bot name to map sessions to Bot chats instead.
 5. For the agent target, choose a surface. `chat` is the default. Use `terminal` only when you need `cancel`.
 6. Start with a dedicated botmux bot and IM app so development traffic never competes with a production long connection.
+
+## Native Lock Prerequisites
+
+The bridge uses advisory `flock(2)` locks through the native `fs-ext` package
+for source-scoped, coordinator and default bot-chat operations. The package is
+built for the exact Node ABI; an addon built under one Node version must not be
+loaded by another. After changing Node versions, run `npm ci` (or
+`npm rebuild fs-ext`) with the target Node before starting the provider.
+Do not copy or ship a macOS `.node` binary as a portable artifact; `npm pack`
+contains no compiled addon and each target host must build it for its own
+platform, CPU and Node ABI.
+
+The tested matrix is Node 20/22 on macOS and Linux. Windows and network/shared
+filesystems are not supported; the lock guarantee is advisory and relies on
+all participating bridge processes using the same local state directory and
+the same kernel filesystem semantics. Keep the state directory local and
+private.
+
+Old bridge versions used directory-style `.lock` paths. Do not run old and new
+providers against the same state directory. Stop all old providers, confirm
+they are idle, and use an explicit idle-gated migration or a fresh state
+directory before switching binaries. The new binary never removes or adopts a
+legacy `.lock` directory; it fails closed and preserves durable `.json`
+reservations for reconciliation.
 
 ## Bot-chat target
 
@@ -105,6 +129,10 @@ conversation, set:
   can establish the source, start fails closed with `source_unresolved`.
 - `ORCA_BRIDGE_SOURCE_LOCK_WAIT_S` bounds the per-source and per-chat lock wait
   (default 60 seconds).
+- Source-binding, source-chat and target-handoff mutexes are stable `.flock`
+  files under `source-locks/` and `coordinator-locks/`; their matching `.json`
+  files are durable reservations. A provider crash releases the kernel mutex
+  and leaves the reservation for exact receipt reconciliation on restart.
 - Existing per-session or coordinator state is not migrated; a session created
   in another mode fails closed in source-scoped mode. Deploy it on a fresh
   state directory and a test Bot before a production cutover.

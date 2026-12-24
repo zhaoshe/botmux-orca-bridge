@@ -2,9 +2,15 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { appendFileSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { OrcaCli } from '../src/orca/cli.js';
+import { Logger } from '../src/log.js';
 import { assertPollingStopped, postFinalOutput } from './helpers/dispatch-barrier.js';
+
+const dispatchRecorder = fileURLToPath(new URL('../../test/fixtures/fake-orca/dispatch-recorder.sh', import.meta.url));
+const fakeOrca = fileURLToPath(new URL('../../test/fixtures/fake-orca/orca.mjs', import.meta.url));
 
 function logPath(): string {
   return join(mkdtempSync(join(tmpdir(), 'barrier-')), 'dispatches.jsonl');
@@ -163,4 +169,50 @@ test('barrier allows one labeled terminal-screen read but rejects a second', asy
     }),
     /terminal-screen read after final boundary/,
   );
+});
+
+test('barrier rejects a second post-final terminal-screen dispatched during observation', async () => {
+  const path = logPath();
+  const gate = join(dirname(path), 'release-terminal-screen');
+  writeFileSync(path, `${JSON.stringify({ phase: 'final-boundary' })}\n${rec(1, 'spawn', 'terminal-screen')}\n${rec(1, 'start', 'terminal-screen')}\n${rec(1, 'end', 'terminal-screen')}\n`);
+  const cli = new OrcaCli({
+    bin: dispatchRecorder,
+    timeoutMs: 5000,
+    logger: new Logger('error'),
+    env: {
+      ...process.env,
+      ORCA_BRIDGE_DISPATCH_LOG: path,
+      FAKE_ORCA_DISPATCH_LOG: path,
+      FAKE_ORCA_REAL_BIN: fakeOrca,
+      FAKE_ORCA_GATE_FILE: gate,
+    },
+  });
+  let launched = false;
+  let second: Promise<unknown> | undefined;
+  const readCount = () => {
+    if (!launched) {
+      launched = true;
+      // Dispatch the real child at the observation baseline; the recorder is
+      // gated so it remains in flight when the barrier returns.
+      second = cli.run(['agent', 'read', 'chat-1', '--json'], { traceRole: 'terminal-screen' });
+    }
+    return 1;
+  };
+  try {
+    await assert.rejects(
+      assertPollingStopped({
+        logPath: path,
+        readCount,
+        events: [{ type: 'final' }],
+        finalIndex: 0,
+        observeMs: 140,
+        drainTimeoutMs: 2000,
+      }),
+      /terminal-screen read after final boundary/,
+    );
+    assert.ok(second, 'second screen dispatch must have been launched');
+  } finally {
+    writeFileSync(gate, 'release');
+    if (second) await second.catch(() => undefined);
+  }
 });
