@@ -14,8 +14,11 @@ gate on that side; the bridge performs no additional user authorization.
 
 State files hold Orca identifiers, a generation counter, a worktree path or
 bot-chat Run/chat identifiers, and a bounded SHA-256 prefix of the last prompt.
-They never hold prompt bodies, replies, caller identities, tokens or cookies.
-Files are written with mode 0600 inside a 0700 directory.
+They never hold replies, caller identities, tokens or cookies. In source-scoped
+mode the state also persists, per turn, a cleaned copy of the request text
+capped at 8000 characters, so a cross-conversation handoff and its retries can
+reuse the original request; that text is untrusted input, not a trusted
+instruction. Files are written with mode 0600 inside a 0700 directory.
 
 In source-scoped mode the bridge also stores, under
 `<stateDir>/source-bindings/`, one JSON file per source key hash containing the
@@ -41,11 +44,19 @@ Logs go to stderr as JSON lines. Prompt text passed to `--prompt`, `--text` or
 - In source-scoped mode a source that the public `interaction-context` API and
   the documented host source env cannot classify fails closed with
   `source_unresolved`; a classification that changes after trusted ingress
-  fails with `source_mismatch`. A missing, closed or ambiguous mapped chat is
-  never silently replaced.
-- A private-source request whose Item belongs to another conversation is
-  refused (`handoff_blocked`) rather than moving private content into a shared
-  chat. Independent conversations do not isolate the Bot's own shared memory.
+  fails with `source_mismatch`. A turn without a host-attested
+  `trustedCaller` actor fails closed; the host source env is used only at
+  start/resume. A persisted chat id without its verified source binding, a
+  missing, closed or ambiguous mapped chat, or a title-only match is never
+  silently adopted or replaced.
+- A source-scoped Item read that is denied, unavailable, malformed or fails
+  ownership/cursor verification fails the turn (`read_failed`) instead of
+  accepting the source chat's own reply or dispatching a replacement worker.
+- A cross-conversation Item handoff verifies both source and target privacy
+  from bridge-owned source bindings before exposing any Item metadata. A
+  private source, a private target, or an unknown target privacy is refused
+  (`handoff_blocked`); `item.chat.kind` alone is never proof of audience.
+  Independent conversations do not isolate the Bot's own shared memory.
 
 ## Deployment guidance
 

@@ -488,6 +488,12 @@ function dispatch(args, world) {
       chat.lastAsked = `From: ${from} (${type}) Subject: ${subject} ${body}`;
     }
     const messageId = `msg_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    if (type === 'handoff' && process.env.FAKE_ORCA_HANDOFF_REFUSED === '1') {
+      fail('handoff_refused', 'handoff was refused by the owning chat');
+    }
+    if (type === 'handoff' && process.env.FAKE_ORCA_HANDOFF_LOST_UNDELIVERED === '1') {
+      return lostReply('transport failure before accept', '');
+    }
     const question = {
       id: messageId,
       type,
@@ -609,10 +615,12 @@ function dispatch(args, world) {
               itemLinks = [];
             }
           }
-          item = { uid: itemUid, number: world.items.length + 1, owner: { botId, name: botName },
-            title: process.env.FAKE_ORCA_ITEM_TITLE ?? 'Public deliverable', status: 'in_progress',
+          item = { uid: itemUid, number: world.items.length + 1,
+            owner: { botId, name: process.env.FAKE_ORCA_COORDINATOR_ITEM_OWNER_NAME_NULL === '1' ? null : botName },
+            title: process.env.FAKE_ORCA_ITEM_TITLE ?? 'Public deliverable',
+            status: process.env.FAKE_ORCA_COORDINATOR_ITEM_INITIAL_STATUS ?? 'in_progress',
             chat: { id: process.env.FAKE_ORCA_COORDINATOR_ITEM_CHAT ?? '55555555-5555-4555-8555-555555555555' },
-            ...(itemLinks.length > 0 ? { links: itemLinks } : {}),
+            ...(process.env.FAKE_ORCA_COORDINATOR_ITEM_NO_LINKS_FIELD === '1' ? {} : { links: itemLinks }),
             events: [
               { id: `e${world.nextItemEvent++}`, kind: 'made', data: {} },
               { id: `e${world.nextItemEvent++}`, kind: 'commented', data: { text: 'PRIVATE_OLD_ANALYSIS' } },
@@ -833,6 +841,7 @@ function dispatch(args, world) {
     if (process.env.FAKE_ORCA_ITEM_SLIDING) events = events.slice(-Number(process.env.FAKE_ORCA_ITEM_SLIDING));
     if (process.env.FAKE_ORCA_ITEM_NO_EVENTS === '1') events = [];
     const { events: omitted, ...publicItem } = item;
+    if (process.env.FAKE_ORCA_ITEM_MALFORMED === '1') return { item: { ...publicItem, uid: 'not-a-uuid' }, events };
     return { item: publicItem, events };
   }
   if (group === 'bot' && action === 'chats') {

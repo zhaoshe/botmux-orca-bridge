@@ -9,6 +9,8 @@ export interface Reservation {
   botName: string;
   subject: string;
   messageId?: string;
+  /** Source-creation reservations distinguish intent from an actual send. */
+  phase?: 'prepared' | 'sending';
 }
 
 /** The mutex serializes local operations; the reservation survives an ambiguous remote outcome. */

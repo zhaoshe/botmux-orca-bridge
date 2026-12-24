@@ -49,9 +49,12 @@ describe a source:
    `BOTMUX_OWNER_OPEN_ID`. The bridge uses this snapshot only to corroborate a
    live interaction context, or when an ownerless group session cannot answer
    `interaction-context` without an actor yet (`interaction_actor_required` at
-   `start`/`resume`). Every later turn re-queries the live API with the real
-   actor and must still match. If the snapshot is incomplete the bridge names
-   the missing field instead of guessing.
+   `start`/`resume`). It is never authority for a turn: a source-scoped turn
+   must carry a host-attested `trustedCaller.requestUserOpenId`, and the bridge
+   re-queries the live API with that actor (`canTalk`) before anything is sent.
+   A missing or malformed actor fails with `source_unresolved`; a contradictory
+   context fails with `source_mismatch`. If the snapshot is incomplete the
+   bridge names the missing field instead of guessing.
 
 The bridge never classifies a source from prompt XML, chat titles, message
 content or a newest-Item heuristic. A source that neither contract can
@@ -97,21 +100,26 @@ Resolution under the key lock:
    or is missing, the start fails with `remote_gone` and no replacement chat is
    created. A chat id that disagrees with the session state fails with
    `state_mismatch`.
-2. An in-flight reservation is reconciled from its Run inbox and then from a
-   unique chat title. If neither proves the created chat, the start fails
-   `reconcile_failed` (ambiguous) and creates nothing.
-3. With no binding and no reservation, a unique non-Home chat that already
-   carries the deterministic source title is adopted; two or more matches fail
-   ambiguous.
+2. A persisted session `chatId` with no verified binding fails with
+   `state_mismatch`. A chat title is display-only: it is never proof of source
+   identity, and a matching title is never adopted in place of a binding.
+3. An in-flight reservation records a phase. A `prepared` reservation only
+   proves intent (no opening send was attempted), so it is cleared and creation
+   proceeds. A `sending` reservation is reconciled from the opening question's
+   Run inbox first and then from a unique chat title; if neither proves the
+   created chat, the start fails `reconcile_failed` (ambiguous) and creates
+   nothing.
 4. Otherwise the provider creates one Run and one opening question
-   (`--chat new`, subject = the deterministic title), recovers the chat from
-   the Run inbox or title, renames it, and writes the binding before releasing
-   the lock.
+   (`--chat new`, subject = the deterministic title), marks the reservation
+   `sending` before the send, recovers the chat from the Run inbox or title,
+   renames it, and writes the binding before releasing the lock.
 
 A lost opening reply keeps the reservation and replays with `--retry-request`;
-concurrent starts for one key converge on a single binding. Existing
-per-session and coordinator sessions are never migrated or rewritten: a
-persisted state without the source route fails closed in source-scoped mode.
+concurrent starts for one key converge on a single binding. A mapped chat that
+disappears, closes without a supported reopen, or matches ambiguously is never
+deleted and replaced to make startup succeed. Existing per-session and
+coordinator sessions are never migrated or rewritten: a persisted state without
+the source route fails closed in source-scoped mode.
 
 ## Concurrency
 
@@ -121,7 +129,10 @@ serialize with a bounded wait (`ORCA_BRIDGE_SOURCE_LOCK_WAIT_S`, default 60
 seconds) and the same exact recovery. Different source keys do not share a
 global lock, so independent sources run concurrently. The lock only serializes
 bridge traffic to that conversation; it does not make the Bot's workers or
-shared memory mutually exclusive.
+shared memory mutually exclusive. A cross-conversation handoff releases the
+source chat lock before acquiring the owning chat's lock, so two handoffs in
+opposite directions cannot form a lock cycle; at most one chat lock is held at
+a time.
 
 ## Cross-Conversation Items
 
@@ -137,7 +148,9 @@ owning conversation (`item.chat.id`):
 - **Same conversation**: the existing Item progress flow applies unchanged.
 - **Another conversation**: the bridge does not accept the source chat's
   reply and does not let it execute for that Item. It verifies that the owning
-  conversation is an open non-Home chat, acquires that chat's lock, and sends
+  conversation is an open non-Home chat, checks the source and target privacy
+  against bridge-owned source bindings before exposing any Item metadata,
+  acquires that chat's lock, and sends
   a `--type handoff` question to `--to bot:<name> --chat <owning-chat>` from
   the same Run. The handoff body carries the original source request identity
   (`runId`, original `questionId`, `turnId`, `generation`, `requestTag`), the
@@ -150,8 +163,14 @@ owning conversation (`item.chat.id`):
 - A refusal is relayed as the final; a definitive send refusal
   (`handoff_unavailable`, `handoff_failed`, `handoff_blocked`) fails the turn
   without falling back to another conversation or worker. An unknown handoff
-  send is `ambiguous` and replays the saved request with `--retry-request`; it
-  is never sent twice.
+  send is reconciled from the Run inbox first. A lost receipt with a retry id
+  replays the saved request with `--retry-request`; without one, the handoff is
+  recorded `unresolved` and fails `handoff_failed` (`ambiguous`, not retryable)
+  so a retry never sends a second handoff. The outstanding chat reservation is
+  kept until the outcome is proven.
+- If the Item read is denied, unavailable, malformed or fails ownership/cursor
+  verification, source-scoped mode fails the turn with `read_failed` instead of
+  accepting the source chat's own reply.
 
 The bridge never borrows another conversation's identity, never resumes the
 Item's worker directly, and never forces a stop. Genuine independent
@@ -164,7 +183,12 @@ an executor". Busy or unknown executors require wait or clarification.
 Each source request has its own binding, Item watermark and display channel,
 so milestones and finals never leak into another source's progress. A
 private-source request whose Item belongs to another conversation is refused
-with `handoff_blocked` rather than moving private content into a shared chat.
+with `handoff_blocked` rather than moving private content into a shared chat,
+and a group/topic request whose Item belongs to a private chat is refused the
+same way. The target chat's privacy is taken from bridge-owned source bindings,
+never from `item.chat.kind`; an unknown target privacy fails closed with
+`handoff_blocked` before any Item title, status, handoff, milestone or final is
+exposed.
 Independent conversations do not isolate the Bot's own shared memory: the Bot
 is still one Bot with one memory and its skills. Private content can only be
 kept out of group/thread progress by the bridge's source-local display rules
@@ -179,7 +203,8 @@ and the Bot's own handling.
   never closes the mapped chat, another source or a shared Item, and an active
   turn still yields a retryable `cancel_unsupported`.
 - A turn timeout keeps the source question (or handoff) persisted; a retry
-  waits again instead of sending a second question.
+  waits again instead of sending a second question. A re-wait retry still
+  requires a host-attested actor and a live `canTalk` check.
 
 ## What Is Not Proven
 

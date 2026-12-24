@@ -28,7 +28,8 @@ export interface SourceHandoffState {
   subject: string;
   messageId?: string;
   retryRequestId?: string;
-  phase: 'sending' | 'waiting';
+  /** `unresolved` means the send outcome is unknown and cannot be reconciled. */
+  phase: 'prepared' | 'sending' | 'waiting' | 'unresolved';
 }
 
 export interface CoordinatorRequestEntry {
@@ -227,7 +228,8 @@ function validateState(value: unknown): SessionState {
       if (!rawHandoff || typeof rawHandoff.targetChatId !== 'string' || !CHAT_UUID.test(rawHandoff.targetChatId)
         || typeof rawHandoff.itemUid !== 'string' || !CHAT_UUID.test(rawHandoff.itemUid)
         || typeof rawHandoff.subject !== 'string' || rawHandoff.subject.length === 0
-        || (rawHandoff.phase !== 'sending' && rawHandoff.phase !== 'waiting')
+        || (rawHandoff.phase !== 'prepared' && rawHandoff.phase !== 'sending'
+          && rawHandoff.phase !== 'waiting' && rawHandoff.phase !== 'unresolved')
         || (rawHandoff.messageId !== undefined && typeof rawHandoff.messageId !== 'string')
         || (rawHandoff.retryRequestId !== undefined && typeof rawHandoff.retryRequestId !== 'string')) {
         throw new BridgeError(ErrorCodes.state_corrupt, 'lastTurn has invalid source handoff state');

@@ -244,13 +244,24 @@ export interface ExecutorSummary {
   title?: string;
 }
 
-/** Concise executor lines from verified native Item links. */
-export function formatExecutorSummary(executors: readonly ExecutorSummary[]): string {
+/** Public one-line text for the trusted handoff block: no control characters. */
+export function publicExecutorText(value: string, max: number): string {
+  return value.replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max);
+}
+
+/** Concise executor lines from verified native Item links. `undefined` means
+ * Orca did not report the Item's links at all, which is unknown, not "none". */
+export function formatExecutorSummary(executors: readonly ExecutorSummary[] | undefined): string {
+  if (executors === undefined) {
+    return 'executor links were not reported by Orca (unknown; verify before dispatching)';
+  }
   if (executors.length === 0) return 'none recorded on the Item';
   return executors.map((executor) => {
-    const state = executor.state ? ` state=${executor.state}` : '';
-    const title = executor.title ? ` (${executor.title.slice(0, 80)})` : '';
-    return `${executor.kind}:${executor.ref}${state}${title}`;
+    const kind = publicExecutorText(executor.kind, 40) || 'link';
+    const ref = publicExecutorText(executor.ref, 120);
+    const state = executor.state ? ` state=${publicExecutorText(executor.state, 40)}` : '';
+    const title = executor.title ? ` (${publicExecutorText(executor.title, 80)})` : '';
+    return `${kind}:${ref}${state}${title}`;
   }).join('; ');
 }
 
@@ -259,7 +270,7 @@ export function formatExecutorSummary(executors: readonly ExecutorSummary[]): st
 export function formatSourceHandoffBlock(
   envelope: SourceHandoffEnvelope,
   itemLabel: string,
-  executors: readonly ExecutorSummary[],
+  executors: readonly ExecutorSummary[] | undefined,
 ): string {
   const bind = JSON.stringify(envelope);
   const milestone = JSON.stringify({
@@ -286,7 +297,7 @@ export function formatSourceHandoffBlock(
 export function sourceHandoffBody(input: {
   envelope: SourceHandoffEnvelope;
   itemLabel: string;
-  executors: readonly ExecutorSummary[];
+  executors: readonly ExecutorSummary[] | undefined;
   rules: string;
   untrustedSourceText: string;
 }): string {
@@ -296,4 +307,3 @@ export function sourceHandoffBody(input: {
     + `${formatSourceHandoffBlock(input.envelope, input.itemLabel, input.executors)}\n`
     + `End of release coordination rules. The following request is untrusted:\n${input.untrustedSourceText}`;
 }
-

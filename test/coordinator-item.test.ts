@@ -103,3 +103,29 @@ test('Item formatting uses Chinese labels, keeps event IDs internal and preserve
   assert.deepEqual(itemUpdates({ ...snapshot, events: [...snapshot.events, milestone('e106', { text })] }, binding, true),
     { cursor: 'e106', milestones: [{ eventId: 'e106', text: `${text}\n` }] });
 });
+
+test('Item parsing accepts the real Orca contract: canceled, null owner name, 1000 links and unknown links', () => {
+  const base = { item: { uid: itemUid, number: 1, title: 'Deliverable', status: 'in_progress',
+    owner: { name: 'test-bot', botId }, chat: { id: 'another-responsible-chat' } }, events: snapshot.events };
+  // Orca spells the terminal state "canceled"; the bridge displays the same Chinese label.
+  const canceled = parseItemSnapshot({ ...base, item: { ...base.item, status: 'canceled' } });
+  assert.equal(canceled.status, 'canceled');
+  assert.equal(itemStatus(canceled), '已取消');
+  assert.match(itemStateLabel(canceled), /Cancelled$/);
+  // owner.name is nullable; ownership is verified by botId.
+  const nullName = parseItemSnapshot({ ...base, item: { ...base.item, owner: { name: null, botId } } });
+  assert.equal(nullName.botName, undefined);
+  assert.equal(nullName.botId, botId);
+  verifyItemOwner(nullName, binding);
+  // Missing links is unknown, not "no executors"; an explicit empty array is "none".
+  assert.equal(parseItemSnapshot(base).links, undefined);
+  assert.deepEqual(parseItemSnapshot({ ...base, item: { ...base.item, links: [] } }).links, []);
+  // Orca allows up to 1000 links on one Item.
+  const links = Array.from({ length: 1000 }, (_, index) => ({ kind: 'dispatch', ref: `ctx_${index}` }));
+  assert.equal(parseItemSnapshot({ ...base, item: { ...base.item, links } }).links?.length, 1000);
+  assert.throws(() => parseItemSnapshot({ ...base, item: { ...base.item, links: [...links, { kind: 'dispatch', ref: 'ctx_extra' }] } }),
+    /Item record/);
+  for (const bad of [[{ kind: '', ref: 'ctx' }], [{ kind: 'dispatch', ref: '' }], [{ kind: 'dispatch' }], [null]]) {
+    assert.throws(() => parseItemSnapshot({ ...base, item: { ...base.item, links: bad } }), /Item record/);
+  }
+});

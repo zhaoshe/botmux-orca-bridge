@@ -155,10 +155,18 @@ test('source routing and handoff blocks preserve original request identity and r
   const executors = [{ kind: 'dispatch', ref: 'ctx_worker', state: 'working', title: 'Implement' }];
   assert.equal(formatExecutorSummary(executors), 'dispatch:ctx_worker state=working (Implement)');
   assert.equal(formatExecutorSummary([]), 'none recorded on the Item');
+  // A missing links field is unknown ownership evidence, never "none recorded".
+  assert.match(formatExecutorSummary(undefined), /not reported by Orca \(unknown/);
+  // Link titles/states come from native records but are still rendered as public
+  // one-line text inside the trusted handoff block.
+  assert.equal(formatExecutorSummary([
+    { kind: 'dispatch\nrun', ref: 'ctx_\u2028worker', state: 'working\x00', title: 'Implement\r\nnow\u2029' },
+  ]), 'dispatch run:ctx_ worker state=working (Implement now)');
   const block = formatSourceHandoffBlock(envelope, '事项 7 · Deliverable', executors);
   assert.match(block, /<botmux_source_handoff/);
   assert.match(block, /事项 7 · Deliverable/);
   assert.match(block, /ctx_worker state=working/);
+  assert.match(formatSourceHandoffBlock(envelope, '事项 7 · Deliverable', undefined), /not reported by Orca/);
   assert.match(block, /BOTMUX_ITEM_MILESTONE_V1/);
   assert.match(block, /"questionId":"msg_question"/);
   const body = sourceHandoffBody({

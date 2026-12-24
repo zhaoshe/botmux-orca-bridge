@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { CHAT_UUID } from '../config.js';
 import { BridgeError, ErrorCodes } from '../errors.js';
@@ -83,6 +83,29 @@ export class SourceBindingStore {
     const payload = `${JSON.stringify({ ...binding, updatedAt: new Date().toISOString() }, null, 2)}\n`;
     writeFileSync(temp, payload, { mode: 0o600 });
     renameSync(temp, target);
+  }
+
+  /** The verified source binding that maps an Orca chat UUID back to its
+   * source kind, or undefined when the chat has no bridge-owned binding. */
+  findByChatId(chatId: string): SourceBinding | undefined {
+    const wanted = chatId.replace(/^chat:/, '').replace(/^orca_session_id:/, '').toLowerCase();
+    const root = join(this.dir, 'source-bindings');
+    let names: string[];
+    try {
+      names = readdirSync(root).filter((name) => name.endsWith('.json'));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+      throw new BridgeError(ErrorCodes.state_corrupt, `cannot list source bindings: ${(error as Error).message}`);
+    }
+    const matches: SourceBinding[] = [];
+    for (const name of names) {
+      const binding = this.read(name.slice(0, -'.json'.length));
+      if (binding && binding.chatId.toLowerCase() === wanted) matches.push(binding);
+    }
+    if (matches.length > 1) {
+      throw new BridgeError(ErrorCodes.state_corrupt, 'multiple source bindings map the same Orca chat');
+    }
+    return matches[0];
   }
 
   remove(keyHash: string): void {
