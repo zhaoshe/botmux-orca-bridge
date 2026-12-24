@@ -171,6 +171,23 @@ test('barrier allows one labeled terminal-screen read but rejects a second', asy
   );
 });
 
+test('barrier allows one post-final terminal-screen after a pre-boundary screen', async () => {
+  const path = logPath();
+  writeFileSync(path, [
+    rec(1, 'spawn', 'terminal-screen'), rec(1, 'start', 'terminal-screen'), rec(1, 'end', 'terminal-screen'),
+    JSON.stringify({ phase: 'final-boundary' }),
+    rec(2, 'spawn', 'terminal-screen'), rec(2, 'start', 'terminal-screen'), rec(2, 'end', 'terminal-screen'),
+  ].join('\n') + '\n');
+  await assertPollingStopped({
+    logPath: path,
+    readCount: () => 2,
+    events: [{ type: 'final' }],
+    finalIndex: 0,
+    observeMs: 20,
+    drainTimeoutMs: 1000,
+  });
+});
+
 test('barrier rejects a second post-final terminal-screen dispatched during observation', async () => {
   const path = logPath();
   const gate = join(dirname(path), 'release-terminal-screen');
