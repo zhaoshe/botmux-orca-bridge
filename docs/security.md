@@ -49,6 +49,11 @@ Logs go to stderr as JSON lines. Prompt text passed to `--prompt`, `--text` or
   start/resume. A persisted chat id without its verified source binding, a
   missing, closed or ambiguous mapped chat, or a title-only match is never
   silently adopted or replaced.
+- A source-scoped `resume` never executes a recovered re-wait on its own: it
+  keeps the recovery state and requires a host-attested `turn` retry with a
+  live `canTalk` check. Ordinary turns and ready-state start recovery also
+  re-verify the source-to-chat binding, and an unresolved handoff quarantines
+  the source and its target reservation until a positive receipt settles it.
 - A source-scoped Item read that is denied, unavailable, malformed or fails
   ownership/cursor verification fails the turn (`read_failed`) instead of
   accepting the source chat's own reply or dispatching a replacement worker.

@@ -57,7 +57,7 @@ import {
   type BotChatProgressState,
   type BotChatTurnProtocol,
 } from './bot-chat-protocol.js';
-import { contentHash, type CoordinatorRequestEntry, type SessionState, type SourceHandoffState, type SourceScopedState } from './state/store.js';
+import { contentHash, type CoordinatorRequestEntry, type LastTurn, type SessionState, type SourceHandoffState, type SourceScopedState } from './state/store.js';
 import { SourceBindingStore, type SourceBinding } from './state/source-bindings.js';
 import { CoordinatorLock, type Reservation } from './state/coordinator-lock.js';
 import { coordinatorReply, coordinatorTurnBody, formalReply, renderCoordinatorScreen } from './coordinator.js';
@@ -152,6 +152,14 @@ function botChatOpeningBodyFor(state: SessionState): string {
 
 function botChatTurnSubject(turnId: string): string {
   return `botmux: turn ${turnId}`;
+}
+
+/** An unknown handoff outcome is a durable quarantine: a new source turn must
+ * not overwrite its identity, recovery evidence or target chat reservation. */
+function handoffQuarantined(turn: LastTurn | undefined): boolean {
+  const handoff = turn?.sourceHandoff;
+  if (!handoff) return false;
+  return handoff.phase === 'unresolved' || (handoff.phase === 'sending' && !handoff.retryRequestId);
 }
 
 function botChatTurnBody(content: string, caller?: TrustedCaller, protocol?: BotChatTurnProtocol): string {
@@ -491,6 +499,13 @@ export class SessionController {
     return new CoordinatorLock(this.deps.config.stateDir, 'source', keyHash, `source ${keyHash.slice(0, 12)}`, 'source-locks');
   }
 
+  /** Held for the full turn/handoff lifecycle of one source so two providers
+   * for the same source never overlap, while the target chat lock stays a
+   * separate, releasable dispatch lock (no reciprocal deadlock). */
+  private sourceOperationLock(keyHash: string): CoordinatorLock {
+    return new CoordinatorLock(this.deps.config.stateDir, 'op', keyHash, `source ${keyHash.slice(0, 12)}`, 'source-locks');
+  }
+
   /** The source conversation must still match its own verified binding before
    * any Item metadata, handoff or reply is exposed. */
   private assertSourceBinding(state: SessionState): SourceBinding {
@@ -502,6 +517,11 @@ export class SessionController {
     if (!own || own.kind !== scoped.kind
       || normalizeChatId(own.chatId).toLowerCase() !== normalizeChatId(state.chatId).toLowerCase()) {
       throw new BridgeError(ErrorCodes.source_mismatch, 'source conversation does not match its verified source binding');
+    }
+    // A chat claimed by two source keys is ambiguous; never pick one.
+    const byChat = this.sourceBindings().findByChatId(state.chatId);
+    if (!byChat || byChat.keyHash !== scoped.keyHash) {
+      throw new BridgeError(ErrorCodes.source_mismatch, 'another source binding claims this conversation');
     }
     return own;
   }
@@ -601,6 +621,8 @@ export class SessionController {
     if (!state.sourceScoped) {
       throw new BridgeError(ErrorCodes.state_mismatch, 'source-scoped session has no frozen ingress route');
     }
+    // The live source conversation must still match its verified binding.
+    this.assertSourceBinding(state);
     // Startup may use the documented host env when no actor is known yet; a
     // turn must carry a host-attested actor and pass a live canTalk check.
     const actor = trustedCaller?.requestUserOpenId;
@@ -630,8 +652,12 @@ export class SessionController {
     state.sourceScoped = this.freezeSourceScopedState(state, route, resolved);
     if (state.chatId) {
       const binding = this.sourceBindings().read(state.sourceScoped.keyHash);
-      if (!binding || binding.chatId !== state.chatId) {
+      if (!binding || normalizeChatId(binding.chatId).toLowerCase() !== normalizeChatId(state.chatId).toLowerCase()) {
         throw new BridgeError(ErrorCodes.state_mismatch, 'persisted session chat does not match the source binding');
+      }
+      const byChat = this.sourceBindings().findByChatId(state.chatId);
+      if (!byChat || byChat.keyHash !== state.sourceScoped.keyHash) {
+        throw new BridgeError(ErrorCodes.state_mismatch, 'another source binding claims this conversation');
       }
     }
     this.save(state);
@@ -765,50 +791,26 @@ export class SessionController {
   private async reconcileSourceReservation(pending: Reservation, title: string): Promise<string | undefined> {
     try {
       const inbox = await this.deps.adapter.orchestrationInbox(pending.runId, { full: true, limit: 1000 });
-      const fromInbox = chatIdFromInbox(inbox, pending.runId, pending.messageId, title);
-      if (fromInbox) return fromInbox;
+      return chatIdFromInbox(inbox, pending.runId, pending.messageId, title);
     } catch (error) {
-      this.deps.logger.warn('source reservation inbox reconciliation failed; trying the title', { message: error instanceof Error ? error.message : String(error) });
+      this.deps.logger.warn('source reservation inbox reconciliation failed', { message: error instanceof Error ? error.message : String(error) });
+      return undefined;
     }
-    try {
-      const rows = await this.deps.adapter.botChats(pending.botName, true);
-      const matches = rows.filter((row) => !row.home && titleMatches(row.title, title));
-      if (matches.length === 1) return normalizeChatId(matches[0]!.id);
-      if (matches.length > 1) {
-        throw new BridgeError(ErrorCodes.reconcile_failed, 'multiple bot chats match this source title', { status: 'ambiguous' });
-      }
-    } catch (error) {
-      if (error instanceof BridgeError) throw error;
-      this.deps.logger.warn('source reservation title reconciliation failed', { message: error instanceof Error ? error.message : String(error) });
-    }
-    return undefined;
   }
 
   private async reconcileSourceChat(state: SessionState, title: string): Promise<string | undefined> {
     const botName = state.botName;
     const runId = state.runId;
     if (!botName || !runId) return undefined;
-    // The opening question's destination is the creation receipt; a title match
-    // is only a fallback and must be unique.
+    // Only the opening question's own destination proves the created chat.
+    // Titles are display-only on every path, so a missing receipt is unknown.
     try {
       const inbox = await this.deps.adapter.orchestrationInbox(runId);
-      const fromInbox = chatIdFromInbox(inbox, runId, state.openingMessageId, title);
-      if (fromInbox) return fromInbox;
+      return chatIdFromInbox(inbox, runId, state.openingMessageId, title);
     } catch (error) {
-      this.deps.logger.warn('source chat inbox reconciliation failed; trying the title', { message: error instanceof Error ? error.message : String(error) });
+      this.deps.logger.warn('source chat inbox reconciliation failed', { message: error instanceof Error ? error.message : String(error) });
+      return undefined;
     }
-    let chats: BotChatRow[] = [];
-    try {
-      chats = await this.deps.adapter.botChats(botName, true);
-    } catch (error) {
-      this.deps.logger.warn('source chat title reconciliation failed', { message: error instanceof Error ? error.message : String(error) });
-    }
-    const matches = chats.filter((row) => !row.home && titleMatches(row.title, title));
-    if (matches.length > 1) {
-      throw new BridgeError(ErrorCodes.reconcile_failed, 'multiple bot chats match this source title', { status: 'ambiguous' });
-    }
-    if (matches.length === 1) return normalizeChatId(matches[0]!.id);
-    return undefined;
   }
 
   private async sendSourceOpening(state: SessionState, title: string, replay: boolean, onAttempt?: () => void): Promise<void> {
@@ -883,6 +885,9 @@ export class SessionController {
     const { chatId, title } = await this.ensureSourceChat(state, resolved.identity);
     state.chatId = chatId;
     state.chatTitle = title;
+    // The binding written by ensureSourceChat must still be the one mapping
+    // this session's chat before the session claims ready.
+    this.assertSourceBinding(state);
     await this.ensureBotChatRun(state);
     if (state.sourceScoped.titlePending) await this.tryRenameSourceChat(state, chatId, title);
     const verified = await this.verifyBotChatRemote(state, true, true);
@@ -898,6 +903,7 @@ export class SessionController {
     const state = this.state;
     if (!state) throw new BridgeError(ErrorCodes.internal_error, 'no state to recover');
     if (state.status !== 'starting') {
+      if (state.sourceScoped) this.assertSourceBinding(state);
       const verified = await this.verifyBotChatRemote(state, true, true);
       if (!verified.ok) throw new BridgeError(ErrorCodes.remote_gone, verified.detail);
       this.upgradeCoordinatorRules(state);
@@ -1579,7 +1585,10 @@ export class SessionController {
       : undefined;
     this.deps.emit(readyEvent(requestId, this.toBackendState(state), recovered));
     await this.queueBotChatScreen(state);
-    if (recovered) void this.resumeRecoveredBotChatTurn(state);
+    // Source-scoped turns need a host-attested actor and a live canTalk check.
+    // Resume cannot supply either, so it keeps the recovery state and lets the
+    // host re-submit the turn with trustedCaller instead of executing it here.
+    if (recovered && !state.sourceScoped) void this.resumeRecoveredBotChatTurn(state);
   }
 
   private async rebuildBotChat(requestId: string, state: SessionState): Promise<void> {
@@ -1747,6 +1756,18 @@ export class SessionController {
         this.failFrom(error, requestId, turnId);
         return;
       }
+      // An unresolved handoff is a quarantine: a new turn must not overwrite
+      // its identity, recovery evidence or the target chat's reservation.
+      if (pending && pending.turnId !== turnId && handoffQuarantined(pending)) {
+        this.fail({
+          requestId, turnId,
+          code: 'handoff_failed',
+          message: `source has an unresolved handoff for turn ${pending.turnId}; retry that turn to reconcile or inspect Orca before sending new work`,
+          status: 'ambiguous',
+          retryable: false,
+        });
+        return;
+      }
     }
     const hash = contentHash(content);
     if (pending && pending.turnId === turnId) {
@@ -1815,7 +1836,15 @@ export class SessionController {
     let stopProgress: (() => void) | undefined;
     let unlock: (() => void) | undefined;
     let coordinatorLock: CoordinatorLock | undefined;
+    let sourceOpUnlock: (() => void) | undefined;
     try {
+      if (state.sourceScoped) {
+        // Serialize the whole turn/handoff lifecycle for one source across
+        // providers. The chat lock below is released on a handoff; this one
+        // is not, so a second provider for the same source cannot overlap.
+        sourceOpUnlock = await this.sourceOperationLock(state.sourceScoped.keyHash)
+          .acquire(this.turnLockDeadline(), active.abort.signal);
+      }
       const reservation: Reservation | undefined = this.isScopedRouting(state) ? {
         runId: state.runId!, botName: state.botName!, subject: botChatTurnSubject(turnId),
         ...(knownMessageId ? { messageId: knownMessageId } : {}),
@@ -1930,6 +1959,8 @@ export class SessionController {
       this.save(state);
       this.failFrom(error, undefined, turnId);
     } finally {
+      sourceOpUnlock?.();
+      sourceOpUnlock = undefined;
       unlock?.();
       active.handoff?.unlock();
       delete active.handoff;
@@ -1958,7 +1989,8 @@ export class SessionController {
           return [];
         });
         const outgoing = pending.messageId ? [] : inbox.filter((mail) =>
-          mail.type === 'question' && mail.subject === pending.subject && mail.raw.run_id === pending.runId
+          (mail.type === 'question' || mail.type === 'handoff') && mail.subject === pending.subject
+          && mail.raw.run_id === pending.runId
           && mail.from === `run:${pending.runId}` && mail.to && normalizeChatId(mail.to) === chatId);
         const messageId = pending.messageId ?? (outgoing.length === 1 ? outgoing[0]!.id : undefined);
         if (messageId && formalReply(inbox, chatId, pending.runId, pending.botName, pending.subject, messageId)) {
@@ -2850,6 +2882,7 @@ export class SessionController {
     try {
       if (state.status === 'closed') throw new BridgeError(ErrorCodes.remote_gone, 'the session was closed by cancel');
       if (state.target === 'bot-chat') {
+        if (state.sourceScoped) this.assertSourceBinding(state);
         const verified = await this.verifyBotChatRemote(state);
         if (!verified.ok) throw new BridgeError(ErrorCodes.remote_gone, verified.detail);
         state.status = 'ready';

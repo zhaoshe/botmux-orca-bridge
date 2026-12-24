@@ -1,17 +1,15 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createHash } from 'node:crypto';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { loadConfig } from '../src/config.js';
 import { coordinatorReply, coordinatorTurnBody, renderCoordinatorScreen } from '../src/coordinator.js';
 import { COORDINATOR_PROGRESS_SCHEMA, coordinatorProgress } from '../src/coordinator-progress.js';
 import { BUNDLED_COORDINATION_RULES, COORDINATION_RULES_MAX_BYTES, loadCoordinationRules } from '../src/coordination-rules.js';
 import type { OrchestrationMail } from '../src/orca/adapter.js';
 import type { SessionState } from '../src/state/store.js';
-
-// The test compiler mirrors src under dist-test/src; mirror its static asset too.
-mkdirSync(new URL('../rules/', import.meta.url), { recursive: true });
-writeFileSync(BUNDLED_COORDINATION_RULES, readFileSync(new URL('../../rules/bot-coordination.md', import.meta.url)));
 
 const state: SessionState = {
   version: 1, botmuxSessionId: 'topic-one', cwd: '/tmp/test', target: 'bot-chat',
@@ -65,14 +63,18 @@ test('delivery coordinator config refuses incomplete, combined and default-state
 });
 
 test('empty, oversized or invalid rules fail closed only when delivery mode is enabled', () => {
-  const original = readFileSync(BUNDLED_COORDINATION_RULES);
-  try {
-    for (const bytes of [Buffer.alloc(0), Buffer.alloc(COORDINATION_RULES_MAX_BYTES + 1), Buffer.from([0xff, 0xfe])]) {
-      writeFileSync(BUNDLED_COORDINATION_RULES, bytes);
-      assert.throws(() => loadConfig(deliveryEnv));
-      assert.equal(loadConfig({}).coordinator, undefined, 'defaults never need the coordinator asset');
-    }
-  } finally { writeFileSync(BUNDLED_COORDINATION_RULES, original); }
+  // Each case uses its own temporary file so parallel test files that read the
+  // bundled asset are never affected.
+  const dir = mkdtempSync(join(tmpdir(), 'bridge-rules-'));
+  for (const [index, bytes] of [Buffer.alloc(0), Buffer.alloc(COORDINATION_RULES_MAX_BYTES + 1), Buffer.from([0xff, 0xfe])].entries()) {
+    const file = join(dir, `rules-${index}.md`);
+    writeFileSync(file, bytes);
+    assert.throws(() => loadCoordinationRules(file));
+    assert.throws(() => loadConfig(deliveryEnv, { coordinationRulesPath: file }));
+    assert.equal(loadConfig({}, { coordinationRulesPath: file }).coordinator, undefined, 'defaults never need the coordinator asset');
+  }
+  // The bundled asset itself stays readable and valid.
+  assert.ok(loadCoordinationRules().text.length > 0);
 });
 
 test('release rules precede untrusted request and source fields are structured without choosing an executor', () => {

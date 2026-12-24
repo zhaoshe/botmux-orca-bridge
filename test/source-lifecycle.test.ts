@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -51,6 +51,7 @@ interface FakeOrcaWorld {
   orchestrationMessages: Array<{
     id: string; type: string; from: string; to: string; subject: string; body: string;
     payload?: Record<string, unknown>; run_id?: string; thread_id?: string | null;
+    created_at?: string; sequence?: number; handled?: boolean;
   }>;
   items: Array<{ uid: string; number: number; title: string; status: string; chat?: { id: string };
     events: Array<{ id: string; kind: string }>; links?: Array<Record<string, unknown>> }>;
@@ -552,8 +553,13 @@ test('independent sources run concurrently while requests to one mapped chat que
   const hA2 = new SourceHarness({ sessionId: 's-conc-a2', context: groupA, dir: hA.dir,
     env: { ORCA_BRIDGE_SOURCE_LOCK_WAIT_S: '1', FAKE_ORCA_BOT_REPLY_TEXT: 'A2_DONE' } });
   try {
-    for (const h of [hA, hB, hA2]) h.start();
-    await Promise.all([hA, hB, hA2].map((h) => h.next((e) => e.type === 'ready')));
+    // Start the two independent sources first, then the second provider for
+    // source A: its 1s lock wait is for the turn assertion below, not for the
+    // first provider's chat creation.
+    hA.start(); hB.start();
+    await Promise.all([hA, hB].map((h) => h.next((e) => e.type === 'ready')));
+    hA2.start();
+    await hA2.next((e) => e.type === 'ready');
     hA.turn('t1', 'a-turn', 'slow source A', caller());
     await waitForMessage(hA, (m) => m.subject === 'botmux: turn a-turn');
     hB.turn('t1', 'b-turn', 'fast source B', caller());
@@ -563,7 +569,7 @@ test('independent sources run concurrently while requests to one mapped chat que
     hA2.turn('t1', 'a2-turn', 'same source queue', caller());
     const busy = await hA2.next((e) => e.type === 'failure' && e.turnId === 'a2-turn');
     assert.equal(busy.type === 'failure' && busy.code, 'busy');
-    assert.match(busy.type === 'failure' ? busy.message : '', /timed out waiting for coordinator chat/);
+    assert.match(busy.type === 'failure' ? busy.message : '', /timed out waiting for coordinator (chat|source)/);
     await hA.next((e) => e.type === 'final' && e.turnId === 'a-turn');
     hA2.turn('t2', 'a2-turn', 'same source queue', caller());
     await hA2.next((e) => e.type === 'final' && e.turnId === 'a2-turn');
@@ -600,6 +606,7 @@ test('a cross-source follow-up uses the same Item through its owning coordinator
     FAKE_ORCA_BOT_REPLY_TEXT: 'SOURCE_CHAT_ANSWER',
     FAKE_ORCA_HANDOFF_REPLY_TEXT: 'OWNER_HANDOFF_RESULT',
     FAKE_ORCA_HANDOFF_MILESTONES: JSON.stringify(['OWNER_PUBLIC_PROGRESS']),
+    FAKE_ORCA_ITEM_EVENTS_ON_READ: '1', FAKE_ORCA_HOLD_FINAL_UNTIL_ITEM_EVENTS: '1',
   } });
   try {
     hA.start();
@@ -713,11 +720,14 @@ test('source milestones and finals stay isolated; direct chat content and privat
     FAKE_ORCA_ITEM_MILESTONES: JSON.stringify(['A_MILESTONE_ONE', 'A_MILESTONE_ONE']),
     FAKE_ORCA_COORDINATOR_PROGRESS: JSON.stringify(['A_PROGRESS', 'A_PROGRESS']),
     FAKE_ORCA_CHAT_GROWTH: JSON.stringify([{ kind: 'message', role: 'assistant', text: 'DIRECT_CHAT_SECRET' }]),
+    FAKE_ORCA_ITEM_EVENTS_ON_READ: '1', FAKE_ORCA_HOLD_FINAL_UNTIL_ITEM_EVENTS: '1',
+    FAKE_ORCA_HOLD_FINAL_UNTIL_PROGRESS_MAIL: '1',
   } });
   const hB = new SourceHarness({ sessionId: 's-iso-b', context: groupB, dir: hA.dir, env: {
     FAKE_ORCA_NEW_CHAT_ID: chatB, FAKE_ORCA_COORDINATOR_ITEM: itemB, FAKE_ORCA_COORDINATOR_ITEM_CHAT: chatB,
     FAKE_ORCA_TURN_REPLY_DELAY_MS: '2200', FAKE_ORCA_BOT_REPLY_TEXT: 'B_FINAL',
     FAKE_ORCA_ITEM_MILESTONES: JSON.stringify(['B_MILESTONE_ONE']),
+    FAKE_ORCA_ITEM_EVENTS_ON_READ: '1', FAKE_ORCA_HOLD_FINAL_UNTIL_ITEM_EVENTS: '1',
   } });
   try {
     hA.start(); hB.start();
@@ -758,6 +768,7 @@ test('timeout, reattach and final-before-late-progress preserve the source water
     FAKE_ORCA_NEW_CHAT_ID: chatId, FAKE_ORCA_COORDINATOR_ITEM: itemUid, FAKE_ORCA_COORDINATOR_ITEM_CHAT: chatId,
     FAKE_ORCA_TURN_REPLY_DELAY_MS: '3200', ORCA_BRIDGE_MAX_TURN_WAIT_S: '2',
     FAKE_ORCA_ITEM_MILESTONES: JSON.stringify(['BEFORE_TIMEOUT', 'AFTER_TIMEOUT']),
+    FAKE_ORCA_HOLD_FINAL_UNTIL_ITEM_EVENTS: '1',
   } });
   let saved: Extract<Event, { type: 'ready' }>['state'];
   try {
@@ -772,11 +783,17 @@ test('timeout, reattach and final-before-late-progress preserve the source water
   const h2 = new SourceHarness({ sessionId: 's-reattach', context: groupA, dir: h1.dir, env: {
     FAKE_ORCA_NEW_CHAT_ID: chatId, FAKE_ORCA_COORDINATOR_ITEM: itemUid, FAKE_ORCA_COORDINATOR_ITEM_CHAT: chatId,
     FAKE_ORCA_TURN_REPLY_DELAY_MS: '3200',
+    FAKE_ORCA_HOLD_FINAL_UNTIL_ITEM_EVENTS: '1',
   } });
   try {
     h2.resume('resume', saved!);
     const ready = await h2.next((e) => e.type === 'ready' && e.requestId === 'resume');
     assert.equal(ready.type === 'ready' && ready.recoveredTurn?.turnId, 'timeout-turn');
+    // Source-scoped resume cannot supply a host-attested actor, so it keeps the
+    // recovery state instead of executing the recovered re-wait itself.
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    assert.equal(h2.events.some((e) => e.type === 'final'), false, 'resume alone never emits the recovered final');
+    h2.turn('t1', 'timeout-turn', 'work', caller());
     await h2.next((e) => e.type === 'final' && e.turnId === 'timeout-turn');
     const progress = h2.events.filter((e) => e.type === 'progress').map((e) => e.content).join('');
     assert.match(progress, /AFTER_TIMEOUT/);
@@ -1159,4 +1176,300 @@ test('cross-source handoffs in both directions do not deadlock on chat locks', a
     assert.equal(handoffs.length, 2);
     assert.deepEqual(new Set(handoffs.map((m) => m.to)), new Set([`orca_session_id:${chatA}`, `orca_session_id:${chatB}`]));
   } finally { await Promise.all([hA.close(), hB.close()]); }
+});
+
+test('a sending reservation never adopts an unrelated chat by title', async () => {
+  const title = expectedTitle(groupA);
+  const unrelated = 'aaaaaaaa-1111-4111-8111-111111111111';
+  const first = new SourceHarness({ sessionId: 's-sending-title', context: groupA });
+  let runId: string;
+  try {
+    first.start();
+    await first.next((e) => e.type === 'ready');
+    runId = String(readState(first.dir, 's-sending-title').runId);
+  } finally { await first.close(); }
+  const sf = stateFilePath(first.dir, 's-sending-title');
+  const state = JSON.parse(readFileSync(sf, 'utf8')) as Record<string, unknown>;
+  delete state.chatId;
+  delete state.chatTitle;
+  delete state.openingMessageId;
+  delete state.openingAttempts;
+  state.status = 'starting';
+  writeFileSync(sf, JSON.stringify(state));
+  for (const name of bindingHashes(first.dir)) rmSync(join(first.dir, 'state', 'source-bindings', name));
+  const world = first.world();
+  world.orchestrationMessages = [];
+  world.botChats = [{ id: unrelated, bot, title, home: false, closed: false }];
+  first.writeWorld(world);
+  const callsBefore = world.calls.filter((c) => c.args.includes('new')).length;
+  writeFileSync(sourceLockPath(first.dir, sourceKeyHashFor('s-sending-title')),
+    JSON.stringify({ runId, botName: bot, subject: title, phase: 'sending' }));
+  const restarted = new SourceHarness({ sessionId: 's-sending-title', context: groupA, dir: first.dir });
+  try {
+    restarted.start('restart');
+    const failed = await restarted.next((e) => e.type === 'failure' && e.requestId === 'restart');
+    assert.equal(failed.type === 'failure' && failed.code, 'reconcile_failed');
+    assert.equal(failed.type === 'failure' && failed.status, 'ambiguous');
+    assert.equal(bindingHashes(restarted.dir).length, 0, 'a title match never records a binding');
+    assert.equal(restarted.world().calls.filter((c) => c.args.includes('new')).length, callsBefore,
+      'an unproven send never issues another opening question');
+    assert.notEqual(readState(restarted.dir, 's-sending-title').chatId, unrelated);
+  } finally { await restarted.close(); }
+});
+
+test('post-send chat reconciliation fails closed without an opening receipt', async () => {
+  const title = expectedTitle(groupA);
+  const seeded = 'aaaaaaaa-2222-4222-8222-222222222222';
+  const h = new SourceHarness({ sessionId: 's-post-send', context: groupA,
+    env: { FAKE_ORCA_INBOX_EMPTY: '1' },
+    world: { botChats: [{ id: seeded, bot, title, home: false, closed: false }] } });
+  try {
+    h.start();
+    const failed = await h.next((e) => e.type === 'failure' && e.requestId === 'start');
+    assert.equal(failed.type === 'failure' && failed.code, 'reconcile_failed');
+    assert.equal(failed.type === 'failure' && failed.status, 'ambiguous');
+    assert.equal(bindingHashes(h.dir).length, 0);
+    assert.notEqual(readState(h.dir, 's-post-send').chatId, seeded, 'a same-title chat is never adopted');
+    assert.equal(h.world().calls.filter((c) => c.args.includes('new')).length, 1);
+  } finally { await h.close(); }
+});
+
+test('a second provider for the same source cannot overlap a pending handoff', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'bridge-source-'));
+  const chatA = 'aaaaaaaa-2222-4222-8222-222222222222';
+  const chatB = 'bbbbbbbb-2222-4222-8222-222222222222';
+  const target = new SourceHarness({ sessionId: 's-overlap-target', context: groupB, dir, env: { FAKE_ORCA_NEW_CHAT_ID: chatB } });
+  target.start();
+  await target.next((e) => e.type === 'ready');
+  const itemInB = 'cccccccc-2222-4222-8222-222222222222';
+  const h1 = new SourceHarness({ sessionId: 's-overlap-a1', context: groupA, dir, env: {
+    FAKE_ORCA_NEW_CHAT_ID: chatA, FAKE_ORCA_COORDINATOR_ITEM: itemInB, FAKE_ORCA_COORDINATOR_ITEM_CHAT: chatB,
+    FAKE_ORCA_TURN_REPLY_DELAY_MS: '6000', FAKE_ORCA_HANDOFF_REPLY_TEXT: 'FIRST_OWNER_REPLY',
+    ORCA_BRIDGE_SOURCE_LOCK_WAIT_S: '1',
+  } });
+  const h2 = new SourceHarness({ sessionId: 's-overlap-a2', context: groupA, dir, env: {
+    ORCA_BRIDGE_SOURCE_LOCK_WAIT_S: '1', FAKE_ORCA_TURN_REPLY_DELAY_MS: '50', FAKE_ORCA_BOT_REPLY_TEXT: 'SECOND_SOURCE_REPLY',
+  } });
+  try {
+    h1.start();
+    await h1.next((e) => e.type === 'ready');
+    // Start the second provider before the turn so its startup never eats the
+    // first handoff's reply window.
+    h2.start();
+    await h2.next((e) => e.type === 'ready');
+    h1.turn('t1', 'first-turn', 'first request', caller());
+    await waitForMessage(h1, (m) => m.type === 'handoff');
+    h2.turn('t1', 'second-turn', 'second request', caller());
+    const blocked = await h2.next((e) => e.type === 'failure' && e.turnId === 'second-turn');
+    assert.equal(blocked.type === 'failure' && blocked.code, 'busy');
+    assert.equal(h1.events.some((e) => e.type === 'final'), false, 'the first handoff had not settled yet');
+    assert.equal(h1.world().orchestrationMessages.some((m) => m.subject === 'botmux: turn second-turn'), false,
+      'the second provider sent nothing while the first handoff was pending');
+    const firstFinal = await h1.next((e) => e.type === 'final' && e.turnId === 'first-turn');
+    assert.equal(firstFinal.type === 'final' && firstFinal.content, 'FIRST_OWNER_REPLY');
+    h2.turn('t2', 'second-turn', 'second request', caller());
+    const secondFinal = await h2.next((e) => e.type === 'final' && e.turnId === 'second-turn');
+    assert.equal(secondFinal.type === 'final' && secondFinal.content, 'SECOND_SOURCE_REPLY');
+    assert.equal(h1.world().orchestrationMessages.filter((m) => m.subject === 'botmux: turn second-turn').length, 1);
+  } finally { await Promise.all([h1.close(), h2.close(), target.close()]); }
+});
+
+test('an unresolved handoff quarantines the source and target reservation until a receipt settles it', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'bridge-source-'));
+  const chatB = 'bbbbbbbb-3333-4333-8333-333333333333';
+  const target = new SourceHarness({ sessionId: 's-quar-target', context: groupB, dir, env: { FAKE_ORCA_NEW_CHAT_ID: chatB } });
+  target.start();
+  await target.next((e) => e.type === 'ready');
+  const itemInB = 'cccccccc-3333-4333-8333-333333333333';
+  const h = new SourceHarness({ sessionId: 's-quarantine', context: groupA, dir, env: {
+    FAKE_ORCA_COORDINATOR_ITEM: itemInB, FAKE_ORCA_COORDINATOR_ITEM_CHAT: chatB,
+    FAKE_ORCA_HANDOFF_LOST_UNDELIVERED: '1', FAKE_ORCA_TURN_REPLY_DELAY_MS: '300',
+    ORCA_BRIDGE_SOURCE_LOCK_WAIT_S: '1', ORCA_BRIDGE_MAX_TURN_WAIT_S: '3',
+  } });
+  const hB = new SourceHarness({ sessionId: 's-quar-b', context: groupB, dir, env: {
+    FAKE_ORCA_TURN_REPLY_DELAY_MS: '50', FAKE_ORCA_BOT_REPLY_TEXT: 'TARGET_OK', ORCA_BRIDGE_SOURCE_LOCK_WAIT_S: '1',
+  } });
+  let restarted: SourceHarness | undefined;
+  try {
+    h.start();
+    await h.next((e) => e.type === 'ready');
+    h.turn('t1', 'unresolved-turn', 'handoff request', caller());
+    const first = await h.next((e) => e.type === 'failure' && e.turnId === 'unresolved-turn');
+    assert.equal(first.type === 'failure' && first.code, 'handoff_failed');
+    assert.equal(first.type === 'failure' && first.status, 'ambiguous');
+    assert.equal(first.type === 'failure' && first.retryable, false);
+    const before = readState(h.dir, 's-quarantine');
+    const beforeTurn = before.lastTurn as Record<string, unknown>;
+    assert.equal(beforeTurn.turnId, 'unresolved-turn');
+    assert.equal((beforeTurn.sourceHandoff as Record<string, unknown>).phase, 'unresolved');
+
+    // A new source turn is rejected without overwriting the quarantine.
+    const questionsBefore = h.world().orchestrationMessages.filter((m) => m.type === 'question').length;
+    h.turn('t2', 'new-turn', 'new request', caller());
+    const blocked = await h.next((e) => e.type === 'failure' && e.turnId === 'new-turn');
+    assert.equal(blocked.type === 'failure' && blocked.code, 'handoff_failed');
+    assert.equal(blocked.type === 'failure' && blocked.retryable, false);
+    assert.match(blocked.type === 'failure' ? blocked.message : '', /unresolved handoff for turn unresolved-turn/);
+    const afterBlocked = readState(h.dir, 's-quarantine');
+    const afterTurn = afterBlocked.lastTurn as Record<string, unknown>;
+    assert.equal(afterTurn.turnId, 'unresolved-turn');
+    assert.equal((afterTurn.sourceHandoff as Record<string, unknown>).phase, 'unresolved');
+    assert.equal(h.world().orchestrationMessages.filter((m) => m.type === 'question').length, questionsBefore,
+      'a quarantined source sends no new question');
+    const reservationPath = join(h.dir, 'state', 'coordinator-locks',
+      `chat-${createHash('sha256').update(chatB).digest('hex')}.json`);
+    assert.equal(existsSync(reservationPath), true, 'the target reservation is retained');
+
+    // The quarantine survives detach/reattach and a full provider restart.
+    h.send({ type: 'detach', requestId: 'detach' });
+    await h.next((e) => e.type === 'status' && e.requestId === 'detach' && e.status === 'detached');
+    h.send({ type: 'reattach', requestId: 'reattach' });
+    await h.next((e) => e.type === 'status' && e.requestId === 'reattach' && e.status === 'ready');
+    h.turn('t3', 'new-turn-after-reattach', 'new request', caller());
+    const blockedReattach = await h.next((e) => e.type === 'failure' && e.turnId === 'new-turn-after-reattach');
+    assert.equal(blockedReattach.type === 'failure' && blockedReattach.code, 'handoff_failed');
+    await h.close();
+    restarted = new SourceHarness({ sessionId: 's-quarantine', context: groupA, dir, env: {
+      FAKE_ORCA_COORDINATOR_ITEM: itemInB, FAKE_ORCA_COORDINATOR_ITEM_CHAT: chatB,
+      FAKE_ORCA_HANDOFF_LOST_UNDELIVERED: '1', FAKE_ORCA_TURN_REPLY_DELAY_MS: '300',
+      ORCA_BRIDGE_SOURCE_LOCK_WAIT_S: '1', ORCA_BRIDGE_MAX_TURN_WAIT_S: '3',
+    } });
+    restarted.start('restart');
+    await restarted.next((e) => e.type === 'ready' && e.requestId === 'restart');
+    const afterRestart = readState(dir, 's-quarantine');
+    assert.equal((afterRestart.lastTurn as Record<string, unknown>).turnId, 'unresolved-turn');
+    assert.equal(((afterRestart.lastTurn as Record<string, unknown>).sourceHandoff as Record<string, unknown>).phase, 'unresolved');
+    restarted.turn('t4', 'new-turn-after-restart', 'new request', caller());
+    const blockedRestart = await restarted.next((e) => e.type === 'failure' && e.turnId === 'new-turn-after-restart');
+    assert.equal(blockedRestart.type === 'failure' && blockedRestart.code, 'handoff_failed');
+    assert.equal(restarted.world().orchestrationMessages.filter((m) => m.type === 'question').length, questionsBefore,
+      'a restart never forgets the quarantine or sends a new question');
+
+    // While the reservation has no receipt, the target chat itself stays busy.
+    hB.start();
+    await hB.next((e) => e.type === 'ready');
+    hB.turn('t1', 'target-turn', 'target request', caller());
+    const targetBusy = await hB.next((e) => e.type === 'failure' && e.turnId === 'target-turn');
+    assert.equal(targetBusy.type === 'failure' && targetBusy.code, 'busy');
+    assert.equal(restarted.world().orchestrationMessages.some((m) => m.subject === 'botmux: turn target-turn'), false);
+
+    // A late receipt proves the handoff: the reservation is reconciled from the
+    // handoff mail shape (no saved message id) and the owner's reply.
+    const sourceRun = String(before.runId);
+    const handoffId = 'msg_late_handoff_1';
+    const world = restarted.world();
+    world.orchestrationMessages.push({
+      id: handoffId, type: 'handoff', from: `run:${sourceRun}`, to: `orca_session_id:${chatB}`,
+      subject: 'botmux: source handoff unresolved-turn', body: 'handoff', run_id: sourceRun,
+      thread_id: null, created_at: new Date().toISOString(), sequence: 0, handled: false,
+    });
+    world.orchestrationMessages.push({
+      id: 'msg_late_owner_reply_1', type: 'status', from: `orca_session_id:${chatB}`, to: `run:${sourceRun}`,
+      subject: 'Re: botmux: source handoff unresolved-turn', body: 'LATE_OWNER_REPLY',
+      payload: { requestId: handoffId, botAnswer: { from: bot, answers: 'your question', next: '...' } },
+      run_id: sourceRun, thread_id: handoffId, created_at: new Date().toISOString(), sequence: 0, handled: false,
+    });
+    restarted.writeWorld(world);
+    hB.turn('t2', 'target-turn', 'target request', caller());
+    const targetFinal = await hB.next((e) => e.type === 'final' && e.turnId === 'target-turn');
+    assert.equal(targetFinal.type === 'final' && targetFinal.content, 'TARGET_OK');
+
+    // Retrying the quarantined turn reconciles positively and finishes once.
+    restarted.turn('t5', 'unresolved-turn', 'handoff request', caller());
+    const final = await restarted.next((e) => e.type === 'final' && e.turnId === 'unresolved-turn');
+    assert.equal(final.type === 'final' && final.content, 'LATE_OWNER_REPLY');
+    assert.equal(restarted.world().orchestrationMessages.filter((m) => m.type === 'handoff').length, 1,
+      'no duplicate handoff is sent');
+  } finally { await Promise.all([h.close(), hB.close(), target.close(), restarted?.close()]); }
+});
+
+test('lost, changed or conflicting source bindings fail closed on live turns and ready starts', async () => {
+  // Live turn after the binding file is removed.
+  const live = new SourceHarness({ sessionId: 's-lost-live', context: groupA, env: { FAKE_ORCA_BOT_REPLY_TEXT: 'LIVE_OK' } });
+  try {
+    live.start();
+    await live.next((e) => e.type === 'ready');
+    for (const name of bindingHashes(live.dir)) rmSync(join(live.dir, 'state', 'source-bindings', name));
+    live.turn('t1', 'live-turn', 'live request', caller());
+    const failed = await live.next((e) => e.type === 'failure' && e.turnId === 'live-turn');
+    assert.equal(failed.type === 'failure' && failed.code, 'source_mismatch');
+    assert.equal(live.world().orchestrationMessages.some((m) => m.subject === 'botmux: turn live-turn'), false,
+      'no question is sent without its verified source binding');
+  } finally { await live.close(); }
+
+  // Ready-state start recovery after the binding file is removed.
+  const ready = new SourceHarness({ sessionId: 's-lost-ready', context: groupA });
+  try {
+    ready.start();
+    await ready.next((e) => e.type === 'ready');
+  } finally { await ready.close(); }
+  for (const name of bindingHashes(ready.dir)) rmSync(join(ready.dir, 'state', 'source-bindings', name));
+  const restarted = new SourceHarness({ sessionId: 's-lost-ready', context: groupA, dir: ready.dir });
+  try {
+    restarted.start('restart');
+    const failed = await restarted.next((e) => e.type === 'failure' && e.requestId === 'restart');
+    assert.equal(failed.type === 'failure' && failed.code, 'source_mismatch');
+  } finally { await restarted.close(); }
+
+  // A second binding claiming the same chat is a conflict, not a route.
+  const conflict = new SourceHarness({ sessionId: 's-conflict', context: groupA, env: { FAKE_ORCA_BOT_REPLY_TEXT: 'LIVE_OK' } });
+  try {
+    conflict.start();
+    await conflict.next((e) => e.type === 'ready');
+    const keyHash = sourceKeyHashFor('s-conflict');
+    const binding = JSON.parse(readFileSync(join(conflict.dir, 'state', 'source-bindings', `${keyHash}.json`), 'utf8')) as Record<string, unknown>;
+    const otherKey = 'f'.repeat(64);
+    writeFileSync(join(conflict.dir, 'state', 'source-bindings', `${otherKey}.json`),
+      JSON.stringify({ ...binding, keyHash: otherKey }));
+    conflict.turn('t1', 'conflict-turn', 'request', caller());
+    const failed = await conflict.next((e) => e.type === 'failure' && e.turnId === 'conflict-turn');
+    assert.equal(failed.type === 'failure' && failed.code, 'state_corrupt');
+    assert.equal(conflict.world().orchestrationMessages.some((m) => m.subject === 'botmux: turn conflict-turn'), false);
+  } finally { await conflict.close(); }
+});
+
+test('source-scoped resume never executes a recovered re-wait without a fresh actor check', async () => {
+  const ownerless: SourceContextSpec = { chatId: 'oc_ownerless_resume', chatType: 'group', scope: 'chat', ownerOpenId: null,
+    canTalkByActor: { [owner]: true } };
+  const h1 = new SourceHarness({ sessionId: 's-resume-rewait', context: ownerless, env: {
+    ORCA_BRIDGE_MAX_TURN_WAIT_S: '1', FAKE_ORCA_TURN_REPLY_DELAY_MS: '2500', FAKE_ORCA_BOT_REPLY_TEXT: 'REWAIT_OK',
+  } });
+  let saved: Extract<Event, { type: 'ready' }>['state'] | undefined;
+  try {
+    h1.start();
+    const ready = await h1.next((e) => e.type === 'ready');
+    assert.equal(ready.type, 'ready');
+    saved = ready.type === 'ready' ? ready.state : undefined;
+    h1.turn('t1', 'rewait-turn', 'work', caller());
+    await h1.next((e) => e.type === 'failure' && e.turnId === 'rewait-turn' && e.code === 'turn_timeout');
+  } finally { await h1.close(); }
+  const botmuxPath = join(h1.dir, 'botmux.json');
+  const botmux = JSON.parse(readFileSync(botmuxPath, 'utf8')) as { contexts: Record<string, Record<string, unknown>> };
+  botmux.contexts['s-resume-rewait']!.canTalkByActor = { [owner]: false };
+  writeFileSync(botmuxPath, JSON.stringify(botmux));
+  const h2 = new SourceHarness({ sessionId: 's-resume-rewait', context: { ...ownerless, canTalkByActor: { [owner]: false } },
+    dir: h1.dir, env: { FAKE_ORCA_TURN_REPLY_DELAY_MS: '2500', FAKE_ORCA_BOT_REPLY_TEXT: 'REWAIT_OK' } });
+  try {
+    h2.resume('resume', saved!);
+    const ready = await h2.next((e) => e.type === 'ready' && e.requestId === 'resume');
+    assert.equal(ready.type === 'ready' && ready.recoveredTurn?.turnId, 'rewait-turn');
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.equal(h2.events.some((e) => e.type === 'final'), false, 'resume must not execute the recovered re-wait');
+    h2.turn('t1', 'rewait-turn', 'work', undefined);
+    const noActor = await h2.next((e) => e.type === 'failure' && e.turnId === 'rewait-turn');
+    assert.equal(noActor.type === 'failure' && noActor.code, 'source_unresolved');
+    const before = h2.events.length;
+    h2.turn('t2', 'rewait-turn', 'work', caller());
+    const muted = await h2.nextAfter(before, (e) => e.type === 'failure' && e.turnId === 'rewait-turn');
+    assert.equal(muted.type === 'failure' && muted.code, 'source_unresolved');
+    assert.match(muted.type === 'failure' ? muted.message : '', /talk permission/);
+    assert.equal(h2.world().orchestrationMessages.filter((m) => m.subject === 'botmux: turn rewait-turn').length, 1,
+      'no second question is sent');
+    botmux.contexts['s-resume-rewait']!.canTalkByActor = { [owner]: true };
+    writeFileSync(botmuxPath, JSON.stringify(botmux));
+    const beforeOk = h2.events.length;
+    h2.turn('t3', 'rewait-turn', 'work', caller());
+    const final = await h2.nextAfter(beforeOk, (e) => e.type === 'final' && e.turnId === 'rewait-turn');
+    assert.equal(final.type === 'final' && final.content, 'REWAIT_OK');
+  } finally { await h2.close(); }
 });

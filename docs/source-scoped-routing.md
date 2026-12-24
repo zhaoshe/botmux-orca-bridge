@@ -105,34 +105,42 @@ Resolution under the key lock:
    identity, and a matching title is never adopted in place of a binding.
 3. An in-flight reservation records a phase. A `prepared` reservation only
    proves intent (no opening send was attempted), so it is cleared and creation
-   proceeds. A `sending` reservation is reconciled from the opening question's
-   Run inbox first and then from a unique chat title; if neither proves the
-   created chat, the start fails `reconcile_failed` (ambiguous) and creates
-   nothing.
+   proceeds. A `sending` reservation is reconciled only from the opening
+   question's own Run-inbox receipt (`to` address of the opening message). A
+   chat title never proves identity, so a missing or unreadable receipt fails
+   `reconcile_failed` (ambiguous): nothing is recorded and no chat is created.
 4. Otherwise the provider creates one Run and one opening question
    (`--chat new`, subject = the deterministic title), marks the reservation
-   `sending` before the send, recovers the chat from the Run inbox or title,
-   renames it, and writes the binding before releasing the lock.
+   `sending` before the send, recovers the chat only from that opening
+   question's Run-inbox receipt, renames it, and writes the binding before
+   releasing the lock.
 
 A lost opening reply keeps the reservation and replays with `--retry-request`;
 concurrent starts for one key converge on a single binding. A mapped chat that
-disappears, closes without a supported reopen, or matches ambiguously is never
-deleted and replaced to make startup succeed. Existing per-session and
+disappears, closes without a supported reopen, or cannot be proven by its
+receipt is never deleted or replaced to make startup succeed. Existing per-session and
 coordinator sessions are never migrated or rewritten: a persisted state without
 the source route fails closed in source-scoped mode.
 
 ## Concurrency
 
-Each mapped chat keeps the existing per-chat lock (`coordinator-locks/`) and
-outstanding-request reservation, so turns on the same source conversation
-serialize with a bounded wait (`ORCA_BRIDGE_SOURCE_LOCK_WAIT_S`, default 60
-seconds) and the same exact recovery. Different source keys do not share a
-global lock, so independent sources run concurrently. The lock only serializes
-bridge traffic to that conversation; it does not make the Bot's workers or
-shared memory mutually exclusive. A cross-conversation handoff releases the
-source chat lock before acquiring the owning chat's lock, so two handoffs in
-opposite directions cannot form a lock cycle; at most one chat lock is held at
-a time.
+Two locks have separate jobs:
+
+- A per-source operation lock (`source-locks/op-<keyHash>.lock`) is held for
+  the whole turn and handoff lifecycle, so a second provider for the same
+  source cannot send or finish while the first turn or handoff is unsettled.
+- The existing per-chat lock (`coordinator-locks/`) plus its outstanding-request
+  reservation serializes traffic to one mapped chat (its own turns and any
+  handoff into it).
+
+Both use a bounded wait (`ORCA_BRIDGE_SOURCE_LOCK_WAIT_S`, default 60 seconds)
+and the same exact recovery. A cross-conversation handoff releases the source
+chat lock before acquiring the owning chat's lock while keeping the source
+operation lock, so reciprocal A-to-B and B-to-A handoffs cannot form a lock
+cycle and at most one chat lock is held at a time. Different source keys do not
+share a global lock, so independent sources run concurrently. The locks only
+serialize bridge traffic; they do not make the Bot's workers or shared memory
+mutually exclusive.
 
 ## Cross-Conversation Items
 
@@ -168,6 +176,13 @@ owning conversation (`item.chat.id`):
   recorded `unresolved` and fails `handoff_failed` (`ambiguous`, not retryable)
   so a retry never sends a second handoff. The outstanding chat reservation is
   kept until the outcome is proven.
+- An `unresolved` handoff is a durable quarantine: a new turn for that source
+  is refused (`handoff_failed`, not retryable) without overwriting the pending
+  turn, its recovery evidence or the target chat's reservation. Retrying the
+  original turn reconciles from the Run inbox; a positive receipt settles the
+  quarantine and finishes the turn once. Target-chat reservation recovery
+  recognizes both `question` and `handoff` mail shapes, so a missing message id
+  is never mistaken for non-delivery.
 - If the Item read is denied, unavailable, malformed or fails ownership/cursor
   verification, source-scoped mode fails the turn with `read_failed` instead of
   accepting the source chat's own reply.
@@ -203,8 +218,16 @@ and the Bot's own handling.
   never closes the mapped chat, another source or a shared Item, and an active
   turn still yields a retryable `cancel_unsupported`.
 - A turn timeout keeps the source question (or handoff) persisted; a retry
-  waits again instead of sending a second question. A re-wait retry still
-  requires a host-attested actor and a live `canTalk` check.
+  waits again instead of sending a second question.
+- `resume` re-verifies the source route and binding but never executes a
+  recovered re-wait for a source-scoped session: it emits `ready` with
+  `recoveredTurn` and keeps the recovery state, because resume carries no
+  host-attested actor. The host must re-submit the turn with `trustedCaller`;
+  that retry still requires a live `canTalk` check before waiting again.
+- Ordinary live turns and ready-state `start` recovery re-check the verified
+  source-to-chat binding. A deleted, changed or conflicting binding fails closed
+  (`source_mismatch` or `state_corrupt`) before any question, handoff,
+  progress/final relay or `ready` claim.
 
 ## What Is Not Proven
 

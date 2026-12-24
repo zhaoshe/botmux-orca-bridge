@@ -67,7 +67,10 @@ function enumFromEnv<T extends string>(env: NodeJS.ProcessEnv, key: string, allo
   return raw as T;
 }
 
-export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
+export function loadConfig(
+  env: NodeJS.ProcessEnv = process.env,
+  options: { coordinationRulesPath?: URL | string } = {},
+): Config {
   const home = env.HOME ?? '';
   const defaultStateDir = home ? `${home}/.local/state/botmux-orca-bridge` : '.botmux-orca-bridge-state';
   const parentWorktree = env.ORCA_BRIDGE_PARENT_WORKTREE?.trim() || undefined;
@@ -93,7 +96,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     if (!isAbsolute(root) || !isAbsolute(stateDir) || resolve(stateDir) === resolve(defaultStateDir)) {
       throw new BridgeError(ErrorCodes.config_invalid, 'coordinator mode requires an absolute coordinator root and an explicit independent state directory');
     }
-    const rules = loadCoordinationRules();
+    const rules = loadCoordinationRules(options.coordinationRulesPath);
     coordinator = { ...(chatId ? { chatId: chatId.toLowerCase() } : { title }), root: resolve(root), rulesHash: rules.hash };
     coordinatorRules = rules.text;
   }
@@ -103,7 +106,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     if (!isAbsolute(root) || !isAbsolute(stateDir) || resolve(stateDir) === resolve(defaultStateDir)) {
       throw new BridgeError(ErrorCodes.config_invalid, 'source-scoped mode requires an absolute source root and an explicit independent state directory');
     }
-    const rules = loadCoordinationRules();
+    const rules = loadCoordinationRules(options.coordinationRulesPath);
     sourceScoped = {
       root: resolve(root),
       rulesHash: rules.hash,

@@ -157,6 +157,8 @@ function pushOrchestrationMessage(world, message) {
 function materializeBotReplies(world) {
   const now = Date.now();
   const pending = Array.isArray(world.pendingBotReplies) ? world.pendingBotReplies : [];
+  const currentArgs = world.calls.at(-1)?.args ?? [];
+  const isMainLoopCheck = currentArgs[0] === 'orchestration' && currentArgs[1] === 'check';
   const remaining = [];
   const ordered = [...pending].sort((left, right) => {
     const leftAt = left && typeof left === 'object' ? Number(left.deliverAt) : 0;
@@ -169,7 +171,71 @@ function materializeBotReplies(world) {
       remaining.push(entry);
       continue;
     }
+    // Optional deterministic gate for tests that need the bridge to read the
+    // Item and publish its progress before the final arrives. Release only
+    // after one further CLI call (the fence inbox read) has happened.
+    if (entry.holdUntilItemRead && (entry.itemReadCall === undefined || world.calls.length <= entry.itemReadCall + 1)) {
+      remaining.push(entry);
+      continue;
+    }
+    // Optional deterministic gate for polling-progress tests: hold the final
+    // until the bridge has read the chat after all scheduled growth landed.
+    if (entry.holdUntilProgressRead) {
+      const pendingGrowth = (world.pendingChatEntries ?? []).some((pending) =>
+        pending && pending.chatId === entry.holdUntilProgressRead);
+      // Release only on the turn's main wait check: the poller's own final
+      // check (an inbox read inside emit) must not see the final before the
+      // progress event is published.
+      if (pendingGrowth || entry.progressReadCall === undefined || !isMainLoopCheck
+        || world.calls.length <= entry.progressReadCall) {
+        remaining.push(entry);
+        continue;
+      }
+    }
+    // Optional deterministic gate for Item-progress tests: hold the final
+    // until the bridge has read every pending Item event and then made one
+    // further call (the fence inbox read happens before progress is emitted).
+    if (entry.holdUntilItemEvents) {
+      const pendingEvents = (world.pendingItemEvents ?? []).some((pending) =>
+        pending && pending.uid === entry.holdUntilItemEvents && !pending.late);
+      if (pendingEvents) {
+        remaining.push(entry);
+        continue;
+      }
+      if (entry.eventsDrainedCall === undefined || world.calls.length <= entry.eventsDrainedCall + 1) {
+        remaining.push(entry);
+        continue;
+      }
+    }
+    // Optional gate for tests that need a fixed number of Item read attempts
+    // (including a denied one) before the final arrives.
+    if (entry.holdUntilItemReads) {
+      if (entry.readsDoneCall === undefined || world.calls.length <= entry.readsDoneCall + 1) {
+        remaining.push(entry);
+        continue;
+      }
+    }
+    // Optional deterministic gate for coordinator-progress tests: hold the
+    // final until every progress mail was delivered, the bridge read the inbox
+    // after it, and made one further call (so the progress was emitted first).
+    if (entry.holdUntilProgressMail) {
+      const pendingProgress = (world.pendingBotReplies ?? []).some((pending) =>
+        pending && pending.isProgressMail && pending !== entry);
+      if (pendingProgress || !entry.progressMailSeen || entry.inboxAfterProgress === undefined
+        || world.calls.length <= entry.inboxAfterProgress) {
+        remaining.push(entry);
+        continue;
+      }
+    }
     pushOrchestrationMessage(world, entry.message);
+    if (entry.isProgressMail) {
+      for (const other of world.pendingBotReplies ?? []) {
+        if (other && other.holdUntilProgressMail) {
+          other.progressMailSeen = true;
+          other.inboxAfterProgress = undefined;
+        }
+      }
+    }
     if (entry.updateChat !== false) {
       const chat = world.botChats.find((candidate) => candidate.id === entry.chatId);
       if (chat) {
@@ -182,7 +248,20 @@ function materializeBotReplies(world) {
   world.pendingBotReplies = remaining;
 }
 
+function applyChatEntry(chat, entry, now) {
+  if (!Array.isArray(chat.entries)) chat.entries = [];
+  const { updatePreviousTool, ...next } = entry;
+  if (updatePreviousTool) {
+    const index = chat.entries.findLastIndex((candidate) => candidate.kind === 'tool' && candidate.name === next.name);
+    if (index !== -1) chat.entries[index] = { ...chat.entries[index], ...next };
+  } else {
+    chat.entries.push(next);
+  }
+  chat.lastActivityAt = now;
+}
+
 function materializeChatEntries(world) {
+  if (process.env.FAKE_ORCA_CHAT_GROWTH_ON_READ === '1') return;
   const now = Date.now();
   const pending = Array.isArray(world.pendingChatEntries) ? world.pendingChatEntries : [];
   const remaining = [];
@@ -193,17 +272,7 @@ function materializeChatEntries(world) {
       continue;
     }
     const chat = world.botChats.find((candidate) => candidate.id === entry.chatId);
-    if (chat) {
-      if (!Array.isArray(chat.entries)) chat.entries = [];
-      const { updatePreviousTool, ...next } = entry.entry;
-      if (updatePreviousTool) {
-        const index = chat.entries.findLastIndex((candidate) => candidate.kind === 'tool' && candidate.name === next.name);
-        if (index !== -1) chat.entries[index] = { ...chat.entries[index], ...next };
-      } else {
-        chat.entries.push(next);
-      }
-      chat.lastActivityAt = now;
-    }
+    if (chat) applyChatEntry(chat, entry.entry, now);
   }
   world.pendingChatEntries = remaining;
 }
@@ -211,6 +280,7 @@ function materializeChatEntries(world) {
 function materializePending(world) {
   materializeChatEntries(world);
   materializeBotReplies(world);
+  if (process.env.FAKE_ORCA_ITEM_EVENTS_ON_READ === '1') return;
   const remaining = [];
   for (const pending of [...world.pendingItemEvents].sort((a, b) => a.deliverAt - b.deliverAt)) {
     if (pending.deliverAt > Date.now()) {
@@ -565,8 +635,10 @@ function dispatch(args, world) {
       created_at: new Date().toISOString(),
       sequence: 0,
     });
-    const scheduleMessage = (message, updateChat, deliverAt) => {
-      if (deliverAt <= Date.now()) {
+    const scheduleMessage = (message, updateChat, deliverAt, holdUntilItemRead, holdUntilProgressRead,
+      holdUntilItemEvents, isProgressMail, holdUntilProgressMail, holdUntilItemReads) => {
+      if (deliverAt <= Date.now() && !holdUntilItemRead && !holdUntilProgressRead && !holdUntilItemEvents
+        && !holdUntilProgressMail && !holdUntilItemReads) {
         pushOrchestrationMessage(world, message);
         if (updateChat) {
           chat.lastSaid = message.body;
@@ -574,7 +646,13 @@ function dispatch(args, world) {
           recordChatAssistantEntry(chat, message.body);
         }
       } else {
-        world.pendingBotReplies.push({ chatId: chat.id, message, deliverAt, updateChat });
+        world.pendingBotReplies.push({ chatId: chat.id, message, deliverAt, updateChat,
+          ...(holdUntilItemRead ? { holdUntilItemRead } : {}),
+          ...(holdUntilProgressRead ? { holdUntilProgressRead } : {}),
+          ...(holdUntilItemEvents ? { holdUntilItemEvents } : {}),
+          ...(isProgressMail ? { isProgressMail: true } : {}),
+          ...(holdUntilProgressMail ? { holdUntilProgressMail: true } : {}),
+          ...(holdUntilItemReads ? { holdUntilItemReads: true } : {}) });
       }
     };
     const scheduleChatGrowth = () => {
@@ -657,7 +735,7 @@ function dispatch(args, world) {
             deliverAt: sentAt + Math.round(delay / 2) });
         }
         if (process.env.FAKE_ORCA_ITEM_LATE === '1') {
-          world.pendingItemEvents.push({ uid: itemUid, deliverAt: sentAt + delay,
+          world.pendingItemEvents.push({ uid: itemUid, deliverAt: sentAt + delay, late: true,
             event: { kind: 'commented', actor: { kind: 'bot', botId },
               data: { text: 'BOTMUX_ITEM_MILESTONE_V1 ' + JSON.stringify({ runId, questionId: messageId,
                 turnId: coordinator.turnId, generation: coordinator.generation, requestTag: coordinator.requestTag,
@@ -676,14 +754,21 @@ function dispatch(args, world) {
       };
       const updates = parseStringArrayEnv('FAKE_ORCA_COORDINATOR_PROGRESS');
       for (const [i, text] of updates.entries()) {
-        scheduleMessage(makeProgress(text), false, sentAt + Math.round(delay * (i + 1) / (updates.length + 1)));
+        scheduleMessage(makeProgress(text), false, sentAt + Math.round(delay * (i + 1) / (updates.length + 1)),
+          undefined, undefined, undefined, true);
       }
       if (process.env.FAKE_ORCA_EARLY_ENDED_NOTICE === '1') {
         pushOrchestrationMessage(world, {
           ...makeLegacyReply('ended its turn without answering your question'), payload: { requestId: messageId },
         });
       }
-      scheduleMessage(makeLegacyReply(replyBody), true, sentAt + delay);
+      scheduleMessage(makeLegacyReply(replyBody), true, sentAt + delay,
+        process.env.FAKE_ORCA_HOLD_FINAL_UNTIL_ITEM_READ === '1' && process.env.FAKE_ORCA_COORDINATOR_ITEM
+          ? process.env.FAKE_ORCA_COORDINATOR_ITEM : undefined, undefined,
+        process.env.FAKE_ORCA_HOLD_FINAL_UNTIL_ITEM_EVENTS === '1' && process.env.FAKE_ORCA_COORDINATOR_ITEM
+          ? process.env.FAKE_ORCA_COORDINATOR_ITEM : undefined, undefined,
+        process.env.FAKE_ORCA_HOLD_FINAL_UNTIL_PROGRESS_MAIL === '1' && updates.length > 0, undefined,
+        process.env.FAKE_ORCA_HOLD_FINAL_UNTIL_ITEM_READ_COUNT === '1' || process.env.FAKE_ORCA_HOLD_FINAL_UNTIL_ITEM_READ_COUNT === '2');
       const late = process.env.FAKE_ORCA_LATE_COORDINATOR_PROGRESS;
       if (late) {
         const lateAt = sentAt + delay + (late === 'same-batch' ? 0 : 100);
@@ -694,22 +779,27 @@ function dispatch(args, world) {
     } else if (structured) {
       const beforeFinal = [];
       const legacyProgressText = process.env.FAKE_ORCA_BOT_LEGACY_PROGRESS_TEXT;
-      if (legacyProgressText) beforeFinal.push({ message: makeLegacyReply(legacyProgressText), updateChat: false });
+      if (legacyProgressText) beforeFinal.push({ message: makeLegacyReply(legacyProgressText), updateChat: false, progress: true });
       for (const text of parseStringArrayEnv('FAKE_ORCA_BOT_PROGRESS_TEXTS')) {
-        beforeFinal.push({ message: makeStructured('progress', text), updateChat: false });
+        beforeFinal.push({ message: makeStructured('progress', text), updateChat: false, progress: true });
       }
       const finalMessage = makeStructured('final', replyBody);
       const lateProgressText = process.env.FAKE_ORCA_BOT_LATE_PROGRESS_TEXT;
       const lateMessage = lateProgressText ? makeStructured('progress', lateProgressText) : undefined;
       if (delay > 0) {
         beforeFinal.forEach((item, index) => {
-          scheduleMessage(item.message, item.updateChat, sentAt + Math.round((delay * (index + 1)) / (beforeFinal.length + 1)));
+          scheduleMessage(item.message, item.updateChat, sentAt + Math.round((delay * (index + 1)) / (beforeFinal.length + 1)),
+            undefined, undefined, undefined, item.progress === true);
         });
-        scheduleMessage(finalMessage, true, sentAt + delay);
+        scheduleMessage(finalMessage, true, sentAt + delay, undefined,
+          process.env.FAKE_ORCA_HOLD_FINAL_UNTIL_PROGRESS_READ === '1' ? chat.id : undefined, undefined, undefined,
+          process.env.FAKE_ORCA_HOLD_FINAL_UNTIL_PROGRESS_MAIL === '1' && beforeFinal.length > 0);
         if (lateMessage) scheduleMessage(lateMessage, false, sentAt + delay + 100);
       } else {
-        beforeFinal.forEach((item) => scheduleMessage(item.message, item.updateChat, sentAt));
-        scheduleMessage(finalMessage, true, sentAt);
+        beforeFinal.forEach((item) => scheduleMessage(item.message, item.updateChat, sentAt, undefined, undefined, undefined, item.progress === true));
+        scheduleMessage(finalMessage, true, sentAt, undefined,
+          process.env.FAKE_ORCA_HOLD_FINAL_UNTIL_PROGRESS_READ === '1' ? chat.id : undefined, undefined, undefined,
+          process.env.FAKE_ORCA_HOLD_FINAL_UNTIL_PROGRESS_MAIL === '1' && beforeFinal.length > 0);
         if (lateMessage) scheduleMessage(lateMessage, false, sentAt);
       }
       scheduleChatGrowth();
@@ -724,7 +814,9 @@ function dispatch(args, world) {
           ...makeLegacyReply('ended its turn without answering your question'), payload: { requestId: messageId },
         });
       }
-      scheduleMessage(reply, true, sentAt + Math.max(0, delay));
+      scheduleMessage(reply, true, sentAt + Math.max(0, delay), undefined,
+        process.env.FAKE_ORCA_HOLD_FINAL_UNTIL_PROGRESS_READ === '1' ? chat.id : undefined,
+        process.env.FAKE_ORCA_HOLD_FINAL_UNTIL_ITEM_EVENTS === '1' && handoff?.itemUid ? handoff.itemUid : undefined);
       scheduleChatGrowth();
     }
     const requestId = `send-${randomUUID()}`;
@@ -808,6 +900,14 @@ function dispatch(args, world) {
     const full = has(args, '--full') || process.env.FAKE_ORCA_INBOX_FULL === '1';
     if (full && process.env.FAKE_ORCA_INBOX_FULL_FAIL === '1') fail('inbox_unavailable', 'simulated inbox read failure');
     if (full && process.env.FAKE_ORCA_INBOX_FULL_EMPTY === '1') return { messages: [], count: 0 };
+    if (process.env.FAKE_ORCA_INBOX_EMPTY === '1') return { messages: [], count: 0 };
+    if (Array.isArray(world.pendingBotReplies)) {
+      for (const entry of world.pendingBotReplies) {
+        if (entry && entry.holdUntilProgressMail && entry.progressMailSeen && entry.inboxAfterProgress === undefined) {
+          entry.inboxAfterProgress = world.calls.length;
+        }
+      }
+    }
     const runId = normalizeRunId(flag(args, '--run') ?? '');
     if (!world.runs.some((run) => run.id === runId)) fail('run_not_found', `no Run ${runId}`);
     const limit = Number(flag(args, '--limit') ?? 100);
@@ -829,12 +929,49 @@ function dispatch(args, world) {
   }
   if (group === 'bot' && action === 'item' && rest[0] === 'show') {
     const count = world.calls.filter((c) => c.args.slice(0, 3).join(' ') === 'bot item show').length;
+    const readTarget = Number(process.env.FAKE_ORCA_HOLD_FINAL_UNTIL_ITEM_READ_COUNT ?? 0);
+    if (readTarget > 0 && count >= readTarget && Array.isArray(world.pendingBotReplies)) {
+      for (const entry of world.pendingBotReplies) {
+        if (entry && entry.holdUntilItemReads && entry.readsDoneCall === undefined) {
+          entry.readsDoneCall = world.calls.length;
+        }
+      }
+    }
     if (process.env.FAKE_ORCA_ITEM_DENY === '1' || count > Number(process.env.FAKE_ORCA_ITEM_DENY_AFTER ?? Infinity)) {
       fail('permission_denied', 'Item is not readable');
     }
     const uid = rest[1];
     const item = world.items.find((i) => i.uid === uid);
     if (!item) fail('item_not_found', 'Item is unavailable');
+    if (process.env.FAKE_ORCA_ITEM_EVENTS_ON_READ === '1') {
+      // Deliver exactly one pending event per read so progress order never
+      // depends on how fast the bridge polls under parallel test load.
+      const heldFinal = (world.pendingBotReplies ?? []).some((entry) => entry && entry.holdUntilItemEvents);
+      const next = [...(world.pendingItemEvents ?? [])]
+        .filter((pending) => pending && pending.uid === uid && (!pending.late || !heldFinal))
+        .sort((a, b) => a.deliverAt - b.deliverAt)[0];
+      if (next) {
+        world.pendingItemEvents.splice(world.pendingItemEvents.indexOf(next), 1);
+        next.event.id = `e${world.nextItemEvent++}`;
+        item.events.push(next.event);
+        if (next.event.kind === 'status') item.status = next.event.data.to;
+      }
+    }
+    if (Array.isArray(world.pendingBotReplies)
+      && !(world.pendingItemEvents ?? []).some((pending) => pending && pending.uid === uid && !pending.late)) {
+      for (const entry of world.pendingBotReplies) {
+        if (entry && entry.holdUntilItemEvents === uid && entry.eventsDrainedCall === undefined) {
+          entry.eventsDrainedCall = world.calls.length;
+        }
+      }
+    }
+    if (Array.isArray(world.pendingBotReplies)) {
+      for (const entry of world.pendingBotReplies) {
+        if (entry && entry.holdUntilItemRead === uid && entry.itemReadCall === undefined) {
+          entry.itemReadCall = world.calls.length;
+        }
+      }
+    }
     const after = flag(args, '--after');
     let events = item.events;
     if (after && process.env.FAKE_ORCA_ITEM_REPLAY !== '1') events = events.filter((e) => BigInt(e.id.slice(1)) > BigInt(after.slice(1)));
@@ -1022,6 +1159,25 @@ function dispatch(args, world) {
     }
     const chat = world.botChats.find((candidate) => normalizeChatId(candidate.id) === id);
     if (!chat) fail('not_found', `no agent ${id}`);
+    if (process.env.FAKE_ORCA_CHAT_GROWTH_ON_READ === '1') {
+      // Deliver one chat growth entry per poll read so progress snapshots never
+      // depend on poll timing under parallel test load.
+      const next = [...(world.pendingChatEntries ?? [])]
+        .filter((pending) => pending && pending.chatId === chat.id)
+        .sort((a, b) => a.deliverAt - b.deliverAt)[0];
+      if (next) {
+        world.pendingChatEntries.splice(world.pendingChatEntries.indexOf(next), 1);
+        applyChatEntry(chat, next.entry, Date.now());
+      }
+    }
+    const pendingGrowth = (world.pendingChatEntries ?? []).some((pending) => pending && pending.chatId === chat.id);
+    if (Array.isArray(world.pendingBotReplies) && !pendingGrowth) {
+      for (const entry of world.pendingBotReplies) {
+        if (entry && entry.holdUntilProgressRead === chat.id && entry.progressReadCall === undefined) {
+          entry.progressReadCall = world.calls.length;
+        }
+      }
+    }
     return { orcaSessionId: chat.id, entries: chatEntriesForRead(chat).slice(-limit), state: process.env.FAKE_ORCA_BOT_CHAT_STATE ?? 'done' };
   }
   if (group === 'terminal' && action === 'send') {
