@@ -1277,7 +1277,7 @@ export class SessionController {
     }
     const [inboxResult, agentResult] = await Promise.allSettled([
       this.deps.adapter.orchestrationInbox(runId, { full: true, limit: TRANSCRIPT_MAX_MESSAGES }),
-      this.deps.adapter.agentRead(chatId, TRANSCRIPT_AGENT_LIMIT),
+    this.deps.adapter.agentRead(chatId, TRANSCRIPT_AGENT_LIMIT, { traceRole: 'terminal-screen' }),
     ]);
     let agent: AgentTranscriptInput;
     if (agentResult.status === 'fulfilled') {
@@ -2027,7 +2027,7 @@ export class SessionController {
       structured ? entries.filter(isBotChatProgressEntry) : entries;
     let baseline: ReadEntry[] | undefined;
     try {
-      baseline = (await this.deps.adapter.agentRead(chatId, TRANSCRIPT_AGENT_LIMIT)).entries;
+      baseline = (await this.deps.adapter.agentRead(chatId, TRANSCRIPT_AGENT_LIMIT, { traceRole: 'progress-read' })).entries;
     } catch (error) {
       this.deps.logger.warn('bot-chat progress baseline read failed; the first poll will set the baseline', {
         message: error instanceof Error ? error.message : String(error),
@@ -2064,7 +2064,7 @@ export class SessionController {
       tracker,
       filterProgress: filter,
       tools: new BotChatToolTracker(baseline),
-      read: async () => (await this.deps.adapter.agentRead(chatId, TRANSCRIPT_AGENT_LIMIT)).entries,
+      read: async () => (await this.deps.adapter.agentRead(chatId, TRANSCRIPT_AGENT_LIMIT, { traceRole: 'progress-read' })).entries,
       emit: async (content, tools) => {
         const isActive = () => this.activeTurn === active && !active.abandoned && !active.cancelled;
         if (!isActive()) return;
@@ -2552,7 +2552,12 @@ export class SessionController {
       }
       const binding = { ...(stored ?? selected!) };
       const snapshot = await this.deps.adapter.botItemShow(binding.itemUid, stored ? binding.afterEventId : undefined,
-        { signal, timeoutMs: Math.max(250, Math.min(5000, deadline - Date.now())) });
+        {
+          signal,
+          timeoutMs: Math.max(250, Math.min(5000, deadline - Date.now())),
+          readerThreadId: questionId,
+          readerRunId: state.runId ?? '',
+        });
       verifyItemOwner(snapshot, binding);
       const update = itemUpdates(snapshot, binding, !stored);
       const contents: Array<{ text: string; identity?: string }> = [];

@@ -126,7 +126,7 @@ the source route fails closed in source-scoped mode.
 
 Two locks have separate jobs:
 
-- A per-source operation lock (`source-locks/op-<keyHash>.lock`) is held for
+- A per-source operation lock (`source-locks/op-<keyHash>.flock`) is held for
   the whole turn and handoff lifecycle, so a second provider for the same
   source cannot send or finish while the first turn or handoff is unsettled.
 - The existing per-chat lock (`coordinator-locks/`) plus its outstanding-request
@@ -142,13 +142,17 @@ share a global lock, so independent sources run concurrently. The locks only
 serialize bridge traffic; they do not make the Bot's workers or shared memory
 mutually exclusive.
 
-The operation lock records its owner (`owner.json` with PID, host and a random
-token). A later provider reclaims it only on positive evidence that the same
-local owner PID is gone (`kill(pid, 0)` returns `ESRCH`), using an atomic
-rename so concurrent reclaimers converge. It never reclaims by age or timeout,
-never signals a live process, and a release removes the lock only when its
-token still matches. Missing, malformed or cross-host owner metadata fails
-conservatively instead of being adopted.
+The operation lock uses an advisory `flock(2)` on a stable local file through
+`fs-ext`. The kernel linearizes acquisition and releases the lock when the
+holder exits or crashes, so concurrent contenders cannot rename or delete a
+newer owner's lock. The file also contains diagnostic owner metadata (PID,
+host and random token); that metadata is not used to steal a lock. Release
+unlocks and closes only the holder's file descriptor and never deletes the
+shared lock file. This requires a local filesystem supporting `flock` and a
+working native build for Node 20/22 on macOS/Linux; CI installs and builds
+`fs-ext` for each Node matrix. PID probes elsewhere distinguish `ESRCH`
+(dead), `EPERM` (alive) and unknown errors, and unknown results are never
+treated as death.
 
 ## Cross-Conversation Items
 

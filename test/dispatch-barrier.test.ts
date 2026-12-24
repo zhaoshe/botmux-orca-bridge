@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { appendFileSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -8,7 +9,7 @@ import { assertPollingStopped, postFinalOutput } from './helpers/dispatch-barrie
 function logPath(): string {
   return join(mkdtempSync(join(tmpdir(), 'barrier-')), 'dispatches.jsonl');
 }
-function rec(pid: number, phase: 'start' | 'end', role = 'agent-read'): string {
+function rec(pid: number, phase: 'spawn' | 'start' | 'end', role = 'agent-read'): string {
   return JSON.stringify({ pid, phase, role });
 }
 function seedSettledRead(path: string, pid = 1): void {
@@ -82,4 +83,84 @@ test('barrier FAILS for a continuing poller that keeps dispatching reads', async
   } finally {
     clearInterval(timer);
   }
+});
+
+test('barrier waits for a parent-spawned child whose wrapper start is delayed', async () => {
+  const path = logPath();
+  seedSettledRead(path, 1);
+  const command = [
+    'sleep 0.12',
+    `printf '{"pid":%s,"phase":"start","role":"agent-read"}\\n' "$$" >> ${JSON.stringify(path)}`,
+    `printf '{"pid":%s,"phase":"end","role":"agent-read"}\\n' "$$" >> ${JSON.stringify(path)}`,
+  ].join('; ');
+  const child = spawn('/bin/sh', ['-c', command], {
+    stdio: 'ignore',
+  });
+  assert.ok(child.pid);
+  appendFileSync(path, `${rec(child.pid, 'spawn')}\n`);
+  const started = Date.now();
+  await assertPollingStopped({
+    logPath: path,
+    readCount: () => 1,
+    events: [{ type: 'final' }],
+    finalIndex: 0,
+    observeMs: 40,
+    drainTimeoutMs: 2000,
+  });
+  assert.ok(Date.now() - started >= 100, 'barrier must wait for the in-flight parent dispatch');
+  if (child.exitCode === null) await new Promise((resolve) => child.on('exit', resolve));
+});
+
+test('barrier FAILS for a read that starts and completes during drain', async () => {
+  const path = logPath();
+  writeFileSync(path, rec(1, 'start') + '\n');
+  let reads = 1;
+  const lateTimer = setTimeout(() => {
+    reads = 2;
+    appendFileSync(path, rec(2, 'start') + '\n' + rec(2, 'end') + '\n');
+  }, 20);
+  const endTimer = setTimeout(() => appendFileSync(path, rec(1, 'end') + '\n'), 70);
+  try {
+    await assert.rejects(
+      assertPollingStopped({
+        logPath: path,
+        readCount: () => reads,
+        events: [{ type: 'final' }],
+        finalIndex: 0,
+        observeMs: 40,
+        drainTimeoutMs: 1000,
+      }),
+      /new agent-read dispatch after final boundary/,
+    );
+  } finally {
+    clearTimeout(lateTimer);
+    clearTimeout(endTimer);
+  }
+});
+
+test('barrier allows one labeled terminal-screen read but rejects a second', async () => {
+  const path = logPath();
+  writeFileSync(path, `${JSON.stringify({ phase: 'final-boundary' })}\n${rec(1, 'start', 'terminal-screen')}\n${rec(1, 'end', 'terminal-screen')}\n`);
+  await assertPollingStopped({
+    logPath: path,
+    readCount: () => 1,
+    events: [{ type: 'final' }],
+    finalIndex: 0,
+    observeMs: 20,
+    drainTimeoutMs: 1000,
+  });
+
+  const second = logPath();
+  writeFileSync(second, `${JSON.stringify({ phase: 'final-boundary' })}\n${rec(1, 'start', 'terminal-screen')}\n${rec(1, 'end', 'terminal-screen')}\n${rec(2, 'start', 'terminal-screen')}\n${rec(2, 'end', 'terminal-screen')}\n`);
+  await assert.rejects(
+    assertPollingStopped({
+      logPath: second,
+      readCount: () => 2,
+      events: [{ type: 'final' }],
+      finalIndex: 0,
+      observeMs: 20,
+      drainTimeoutMs: 1000,
+    }),
+    /terminal-screen read after final boundary/,
+  );
 });

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -36,10 +36,12 @@ class Harness {
   readonly worldPath: string;
   readonly repoDir: string;
   readonly dispatchLogPath: string;
+  private readonly dispatchLogEnabled: boolean;
   stderr = '';
   private readonly waiters: Array<{ predicate: (event: Event) => boolean; resolve: (event: Event) => void; reject: (error: Error) => void; timer: NodeJS.Timeout }> = [];
 
   constructor(options: HarnessOptions = {}) {
+    this.dispatchLogEnabled = options.dispatchLog === true;
     this.dir = options.dir ?? mkdtempSync(join(tmpdir(), 'bridge-lifecycle-'));
     this.worldPath = join(this.dir, 'world.json');
     this.dispatchLogPath = join(this.dir, 'dispatches.jsonl');
@@ -66,7 +68,11 @@ class Harness {
         ORCA_BRIDGE_DRAIN_TIMEOUT_S: '2',
         ORCA_BRIDGE_LOG_LEVEL: 'debug',
         FAKE_ORCA_WORLD: this.worldPath,
-        ...(options.dispatchLog ? { FAKE_ORCA_DISPATCH_LOG: this.dispatchLogPath, FAKE_ORCA_REAL_BIN: fakeOrca } : {}),
+        ...(options.dispatchLog ? {
+          FAKE_ORCA_DISPATCH_LOG: this.dispatchLogPath,
+          FAKE_ORCA_REAL_BIN: fakeOrca,
+          ORCA_BRIDGE_DISPATCH_LOG: this.dispatchLogPath,
+        } : {}),
         ...(options.coordinator ? {
           ORCA_BRIDGE_BOT_CHAT_MODE: 'coordinator',
           ORCA_BRIDGE_COORDINATOR_CHAT: options.coordinator === 'title' ? '' : coordinatorId,
@@ -104,6 +110,13 @@ class Harness {
 
   private receive(event: Event): void {
     this.events.push(event);
+    if (this.dispatchLogEnabled && event.type === 'final') {
+      try {
+        appendFileSync(this.dispatchLogPath, `${JSON.stringify({ phase: 'final-boundary', at: Date.now() })}\n`);
+      } catch {
+        // Test tracing must not affect the provider event loop.
+      }
+    }
     for (const waiter of [...this.waiters]) {
       if (waiter.predicate(event)) {
         clearTimeout(waiter.timer);

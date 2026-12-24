@@ -220,7 +220,8 @@ function materializeBotReplies(world, currentArgs) {
     // further call (the fence inbox read happens before progress is emitted).
     if (entry.holdUntilItemEvents) {
       const pendingEvents = (world.pendingItemEvents ?? []).some((pending) =>
-        pending && pending.uid === entry.holdUntilItemEvents && !pending.late);
+        pending && pending.uid === entry.holdUntilItemEvents && !pending.late
+        && (!entry.gateThreadId || pending.threadId === entry.gateThreadId));
       if (pendingEvents) {
         remaining.push(entry);
         continue;
@@ -707,6 +708,10 @@ function dispatch(args, world) {
           ...(holdUntilItemRead ? { holdUntilItemRead } : {}),
           ...(holdUntilProgressRead ? { holdUntilProgressRead } : {}),
           ...(holdUntilItemEvents ? { holdUntilItemEvents } : {}),
+          ...(holdUntilItemEvents ? {
+            gateThreadId: handoff?.questionId ?? message.thread_id,
+            gateRunId: handoff?.runId ?? runId,
+          } : {}),
           ...(isProgressMail ? { isProgressMail: true } : {}),
           ...(holdUntilProgressMail ? { holdUntilProgressMail: true } : {}),
           ...(requiredProgressMails ? { requiredProgressMails } : {}),
@@ -734,6 +739,7 @@ function dispatch(args, world) {
           generation: handoff.generation, requestTag: handoff.requestTag, botId: handoff.botId,
           itemUid: handoff.itemUid, text };
         world.pendingItemEvents.push({ uid: handoff.itemUid,
+          threadId: handoff.questionId ?? messageId, runId: handoff.runId,
           event: { kind: 'commented', actor: { kind: 'bot', botId: handoff.botId, chatId: chat.id },
             data: { text: `BOTMUX_ITEM_MILESTONE_V1 ${JSON.stringify(fields)}` } },
           deliverAt: sentAt + Math.round(delay * (index + 1) / (texts.length + 1)) });
@@ -785,6 +791,7 @@ function dispatch(args, world) {
             Object.assign(fields, JSON.parse(process.env.FAKE_ORCA_ITEM_MILESTONE_OVERRIDE));
           }
           world.pendingItemEvents.push({ uid: itemUid,
+            threadId: messageId, runId,
             event: { kind: 'commented',
               actor: { kind: 'bot', botId, chatId: item.chat.id },
               data: { text: `BOTMUX_ITEM_MILESTONE_V1 ${JSON.stringify(fields)}` } },
@@ -792,11 +799,12 @@ function dispatch(args, world) {
         });
         if (process.env.FAKE_ORCA_ITEM_STATUS) {
           world.pendingItemEvents.push({ uid: itemUid,
+            threadId: messageId, runId,
             event: { kind: 'status', data: { to: process.env.FAKE_ORCA_ITEM_STATUS } },
             deliverAt: sentAt + Math.round(delay / 2) });
         }
         if (process.env.FAKE_ORCA_ITEM_LATE === '1') {
-          world.pendingItemEvents.push({ uid: itemUid, deliverAt: sentAt + delay, late: true,
+          world.pendingItemEvents.push({ uid: itemUid, threadId: messageId, runId, deliverAt: sentAt + delay, late: true,
             event: { kind: 'commented', actor: { kind: 'bot', botId },
               data: { text: 'BOTMUX_ITEM_MILESTONE_V1 ' + JSON.stringify({ runId, questionId: messageId,
                 turnId: coordinator.turnId, generation: coordinator.generation, requestTag: coordinator.requestTag,
@@ -996,6 +1004,8 @@ function dispatch(args, world) {
     const itemUidForCount = rest[1];
     world.itemShowCounts ??= {};
     world.itemShowCounts[itemUidForCount] = (world.itemShowCounts[itemUidForCount] ?? 0) + 1;
+    const readerThreadId = process.env.ORCA_FAKE_READER_THREAD_ID ?? '';
+    const readerRunId = process.env.ORCA_FAKE_READER_RUN_ID ?? '';
     const count = world.calls.filter((c) => c.args.slice(0, 3).join(' ') === 'bot item show').length;
     const readTarget = Number(process.env.FAKE_ORCA_HOLD_FINAL_UNTIL_ITEM_READ_COUNT ?? 0);
     if (readTarget > 0 && count >= readTarget && Array.isArray(world.pendingBotReplies)) {
@@ -1016,7 +1026,9 @@ function dispatch(args, world) {
       // depends on how fast the bridge polls under parallel test load.
       const heldFinal = (world.pendingBotReplies ?? []).some((entry) => entry && entry.holdUntilItemEvents);
       const next = [...(world.pendingItemEvents ?? [])]
-        .filter((pending) => pending && pending.uid === uid && (!pending.late || !heldFinal))
+        .filter((pending) => pending && pending.uid === uid && (!pending.late || !heldFinal)
+          && (!readerThreadId || pending.threadId === readerThreadId)
+          && (!readerRunId || pending.runId === readerRunId))
         .sort((a, b) => a.deliverAt - b.deliverAt)[0];
       if (next) {
         world.pendingItemEvents.splice(world.pendingItemEvents.indexOf(next), 1);
@@ -1025,15 +1037,20 @@ function dispatch(args, world) {
         if (next.event.kind === 'status') item.status = next.event.data.to;
       }
     }
-    if (Array.isArray(world.pendingBotReplies)
-      && !(world.pendingItemEvents ?? []).some((pending) => pending && pending.uid === uid && !pending.late)) {
-      for (const entry of world.pendingBotReplies) {
-        if (entry && entry.holdUntilItemEvents === uid && entry.eventsDrainedCall === undefined) {
-          entry.eventsDrainedCall = world.calls.length;
-        }
-      }
-    }
     if (Array.isArray(world.pendingBotReplies)) {
+      const hasReaderPendingEvent = (world.pendingItemEvents ?? []).some((pending) =>
+        pending && pending.uid === uid && !pending.late
+        && (!readerThreadId || pending.threadId === readerThreadId)
+        && (!readerRunId || pending.runId === readerRunId));
+      if (!hasReaderPendingEvent) {
+        for (const entry of world.pendingBotReplies) {
+          if (entry && entry.holdUntilItemEvents === uid && entry.eventsDrainedCall === undefined
+            && (!readerThreadId || entry.gateThreadId === readerThreadId)
+            && (!readerRunId || entry.gateRunId === readerRunId)) {
+            entry.eventsDrainedCall = world.calls.length;
+          }
+        }
+    }
       for (const entry of world.pendingBotReplies) {
         if (entry && entry.holdUntilItemRead === uid && entry.itemReadCall === undefined) {
           entry.itemReadCall = world.calls.length;

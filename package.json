@@ -28,6 +28,7 @@
     "smoke": "node scripts/live-smoke.mjs"
   },
   "devDependencies": {
+    "@types/fs-ext": "^2.0.3",
     "@types/node": "^20.17.0",
     "typescript": "^5.6.0"
   },
@@ -37,5 +38,8 @@
     "remote-runner",
     "bridge",
     "cli"
-  ]
+  ],
+  "dependencies": {
+    "fs-ext": "^2.1.1"
+  }
 }

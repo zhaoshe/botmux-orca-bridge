@@ -2,15 +2,29 @@ import { readFileSync } from 'node:fs';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 export interface DispatchRecord {
-  pid: number;
-  phase: 'start' | 'end';
+  pid?: number;
+  phase: 'spawn' | 'start' | 'end' | 'final-boundary';
   role?: string;
   rc?: number;
+  at?: number;
 }
 
 export interface TimelineEvent {
   type: string;
   turnId?: string;
+}
+
+interface Origin {
+  pid: number;
+  index: number;
+  role: string;
+}
+
+interface Analysis {
+  records: DispatchRecord[];
+  boundaryIndex: number | null;
+  origins: Map<number, Origin>;
+  ended: Set<number>;
 }
 
 export function parseDispatchLog(text: string): DispatchRecord[] {
@@ -23,11 +37,42 @@ export function readDispatchLog(path: string): DispatchRecord[] {
   try { return parseDispatchLog(readFileSync(path, 'utf8')); } catch { return []; }
 }
 
+function isPollingRole(role: string | undefined): boolean {
+  return role === 'agent-read' || role === 'progress-read';
+}
+
+function isScreenRole(role: string | undefined): boolean {
+  return role === 'terminal-screen';
+}
+
+function analyze(records: DispatchRecord[]): Analysis {
+  let boundaryIndex: number | null = null;
+  const origins = new Map<number, Origin>();
+  const ended = new Set<number>();
+  records.forEach((record, index) => {
+    if (record.phase === 'final-boundary') {
+      boundaryIndex = index;
+      return;
+    }
+    if (typeof record.pid !== 'number') return;
+    if (record.phase === 'end') {
+      ended.add(record.pid);
+      return;
+    }
+    if (record.phase !== 'spawn' && record.phase !== 'start') return;
+    if (!isPollingRole(record.role) && !isScreenRole(record.role)) return;
+    const existing = origins.get(record.pid);
+    if (!existing || index < existing.index) {
+      origins.set(record.pid, { pid: record.pid, index, role: record.role ?? 'agent-read' });
+    }
+  });
+  return { records, boundaryIndex, origins, ended };
+}
+
 /**
- * Wait until every agent-read dispatch recorded at process start (including a
- * child starved before Node/lock acquisition) has logged its end. End is
- * written by the recorder after the fake process exits and persists world.json.
- * A dispatch that never ends keeps the barrier waiting until the deadline.
+ * Wait until every agent-read dispatch already observed at the parent spawn
+ * boundary has ended. A parent `spawn` record exists before the wrapper's
+ * first shell line, so a starved child cannot create a false quiescent window.
  */
 export async function waitForAgentReadSettled(
   logPath: string,
@@ -36,16 +81,10 @@ export async function waitForAgentReadSettled(
 ): Promise<{ count: number; starts: number }> {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
-    const records = readDispatchLog(logPath).filter((r) => r.role === 'agent-read');
-    const started = new Set<number>();
-    const ended = new Set<number>();
-    for (const record of records) {
-      if (record.phase === 'start') started.add(record.pid);
-      else ended.add(record.pid);
-    }
-    const pending = [...started].filter((pid) => !ended.has(pid));
-    if (started.size > 0 && pending.length === 0) {
-      return { count: readCount(), starts: started.size };
+    const analysis = analyze(readDispatchLog(logPath));
+    const pending = [...analysis.origins.values()].filter((origin) => !analysis.ended.has(origin.pid));
+    if (analysis.origins.size > 0 && pending.length === 0) {
+      return { count: readCount(), starts: analysis.origins.size };
     }
     if (Date.now() >= deadline) {
       throw new Error(`dispatched agent reads did not settle (pending=${pending.length})`);
@@ -55,7 +94,7 @@ export async function waitForAgentReadSettled(
 }
 
 export function agentReadStartCount(logPath: string): number {
-  return readDispatchLog(logPath).filter((r) => r.role === 'agent-read' && r.phase === 'start').length;
+  return analyze(readDispatchLog(logPath)).origins.size;
 }
 
 /** Progress/tool/CoT event types that must never follow the formal final. */
@@ -74,25 +113,73 @@ export interface PollingStopOptions {
   finalIndex: number;
   observeMs?: number;
   drainTimeoutMs?: number;
+  /** Allow the single intentional post-final terminal-screen transcript read. */
+  allowTerminalScreen?: boolean;
+}
+
+function fenceIndex(analysis: Analysis, implicitFenceLineCount: number | undefined): number {
+  if (analysis.boundaryIndex !== null) return analysis.boundaryIndex;
+  return (implicitFenceLineCount ?? analysis.records.length) - 1;
 }
 
 /**
- * Positive post-final barrier: drain reads already dispatched, then observe an
- * explicit window spanning several 50 ms poll intervals. Fails if a new read is
- * dispatched/counted or any progress/tool/CoT output lands after the final.
+ * Positive post-final barrier. The final-boundary marker is written when the
+ * test observes the final event. Every polling read whose parent spawn record
+ * follows that fence fails immediately, even if it starts and ends during
+ * drain. Pre-final reads are drained, then an observation window catches new
+ * polling work and late public output.
  */
 export async function assertPollingStopped(options: PollingStopOptions): Promise<void> {
   const observeMs = options.observeMs ?? 350;
-  const drained = await waitForAgentReadSettled(options.logPath, options.readCount, options.drainTimeoutMs ?? 8000);
-  const startsAtDrain = agentReadStartCount(options.logPath);
+  const drainTimeoutMs = options.drainTimeoutMs ?? 8000;
+  const deadline = Date.now() + drainTimeoutMs;
+  let implicitFenceLineCount: number | undefined;
+
+  for (;;) {
+    const analysis = analyze(readDispatchLog(options.logPath));
+    if (analysis.boundaryIndex === null && implicitFenceLineCount === undefined) {
+      implicitFenceLineCount = analysis.records.length;
+    }
+    const fence = fenceIndex(analysis, implicitFenceLineCount);
+    const postPolling: Origin[] = [];
+    const postScreens: Origin[] = [];
+    for (const origin of analysis.origins.values()) {
+      if (origin.index <= fence) continue;
+      if (isScreenRole(origin.role)) postScreens.push(origin);
+      else postPolling.push(origin);
+    }
+    if (postPolling.length > 0) {
+      throw new Error(`new agent-read dispatch after final boundary (pids=${postPolling.map((o) => o.pid).join(',')})`);
+    }
+    if (postScreens.length > (options.allowTerminalScreen === false ? 0 : 1)) {
+      throw new Error(`unexpected terminal-screen read after final boundary (pids=${postScreens.map((o) => o.pid).join(',')})`);
+    }
+
+    const pending = [...analysis.origins.values()].filter((origin) => !analysis.ended.has(origin.pid));
+    if (analysis.origins.size > 0 && pending.length === 0) break;
+    if (Date.now() >= deadline) {
+      throw new Error(`dispatched reads did not settle before post-final barrier (pending=${pending.length})`);
+    }
+    await sleep(15);
+  }
+
+  const recordsAtDrain = readDispatchLog(options.logPath);
+  const recordCountAtDrain = recordsAtDrain.length;
+  const countAtDrain = options.readCount();
   const eventsAtDrain = options.events.length;
   await sleep(observeMs);
-  const startsAfter = agentReadStartCount(options.logPath);
+
+  const recordsAfter = readDispatchLog(options.logPath);
+  const newRecords = recordsAfter.slice(recordCountAtDrain);
+  const newPolling = newRecords.filter((record) =>
+    (record.phase === 'spawn' || record.phase === 'start') && isPollingRole(record.role));
   const countAfter = options.readCount();
   const lateOutput = postFinalOutput(options.events, options.finalIndex);
   const failures: string[] = [];
-  if (startsAfter > startsAtDrain) failures.push(`new agent-read dispatch after final (${startsAtDrain} -> ${startsAfter})`);
-  if (countAfter > drained.count) failures.push(`agent-read call count grew after drain (${drained.count} -> ${countAfter})`);
+  if (newPolling.length > 0) {
+    failures.push(`new agent-read dispatch after drain (${newPolling.length})`);
+  }
+  if (countAfter > countAtDrain) failures.push(`agent-read call count grew after drain (${countAtDrain} -> ${countAfter})`);
   if (options.events.length > eventsAtDrain && lateOutput.length > 0) {
     failures.push(`progress/tool/CoT output after final: ${lateOutput.map((e) => e.type).join(',')}`);
   } else if (lateOutput.length > 0) {

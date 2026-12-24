@@ -297,8 +297,20 @@ export class OrcaAdapter {
 
   // ------------------------------------------------------- bot-chat / Run
 
-  async botItemShow(uid: string, after: string | undefined, options: { signal: AbortSignal; timeoutMs: number }): Promise<ItemSnapshot> {
-    const result = await this.cli.run(['bot', 'item', 'show', uid, ...(after ? ['--after', after] : [])], options);
+  async botItemShow(uid: string, after: string | undefined, options: {
+    signal: AbortSignal;
+    timeoutMs: number;
+    readerThreadId?: string;
+    readerRunId?: string;
+  }): Promise<ItemSnapshot> {
+    const { readerThreadId, readerRunId, ...runOptions } = options;
+    const result = await this.cli.run(['bot', 'item', 'show', uid, ...(after ? ['--after', after] : [])], {
+      ...runOptions,
+      env: {
+        ORCA_FAKE_READER_THREAD_ID: readerThreadId ?? '',
+        ORCA_FAKE_READER_RUN_ID: readerRunId ?? '',
+      },
+    });
     return parseItemSnapshot(expectOkValue(result, ErrorCodes.read_failed, 'bot item show'));
   }
 
@@ -682,8 +694,14 @@ export class OrcaAdapter {
     return { outcome, raw: result.result };
   }
 
-  async agentRead(sessionId: string, limit = 20): Promise<ReadResult> {
-    const result = expectOk(await this.cli.run(['agent', 'read', sessionId, '--limit', String(limit)]), ErrorCodes.read_failed, 'agent read');
+  async agentRead(sessionId: string, limit = 20, options: { traceRole?: string } = {}): Promise<ReadResult> {
+    const result = expectOk(
+      await this.cli.run(['agent', 'read', sessionId, '--limit', String(limit)], {
+        ...(options.traceRole ? { traceRole: options.traceRole } : {}),
+      }),
+      ErrorCodes.read_failed,
+      'agent read',
+    );
     const entries = Array.isArray(result.entries) ? result.entries : [];
     const parsed: ReadEntry[] = entries.flatMap((raw) => {
       if (!isRecord(raw)) return [];
