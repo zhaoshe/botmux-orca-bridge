@@ -19,7 +19,7 @@ function rec(pid: number, phase: 'spawn' | 'start' | 'end', role = 'agent-read')
   return JSON.stringify({ pid, phase, role });
 }
 function seedSettledRead(path: string, pid = 1): void {
-  writeFileSync(path, `${rec(pid, 'start')}\n${rec(pid, 'end')}\n`);
+  writeFileSync(path, `${rec(pid, 'start')}\n${rec(pid, 'end')}\n${JSON.stringify({ phase: 'final-boundary' })}\n`);
 }
 
 test('post-final output detector flags progress/tool/CoT after the final', () => {
@@ -93,7 +93,7 @@ test('barrier FAILS for a continuing poller that keeps dispatching reads', async
 
 test('barrier waits for a parent-spawned child whose wrapper start is delayed', async () => {
   const path = logPath();
-  seedSettledRead(path, 1);
+  writeFileSync(path, `${rec(1, 'start')}\n${rec(1, 'end')}\n`);
   const command = [
     'sleep 0.12',
     `printf '{"pid":%s,"phase":"start","role":"agent-read"}\\n' "$$" >> ${JSON.stringify(path)}`,
@@ -104,6 +104,7 @@ test('barrier waits for a parent-spawned child whose wrapper start is delayed', 
   });
   assert.ok(child.pid);
   appendFileSync(path, `${rec(child.pid, 'spawn')}\n`);
+  appendFileSync(path, `${JSON.stringify({ phase: 'final-boundary' })}\n`);
   const started = Date.now();
   await assertPollingStopped({
     logPath: path,
@@ -119,7 +120,7 @@ test('barrier waits for a parent-spawned child whose wrapper start is delayed', 
 
 test('barrier FAILS for a read that starts and completes during drain', async () => {
   const path = logPath();
-  writeFileSync(path, rec(1, 'start') + '\n');
+  writeFileSync(path, `${rec(1, 'start')}\n${JSON.stringify({ phase: 'final-boundary' })}\n`);
   let reads = 1;
   const lateTimer = setTimeout(() => {
     reads = 2;

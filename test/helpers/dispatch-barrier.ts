@@ -117,11 +117,6 @@ export interface PollingStopOptions {
   allowTerminalScreen?: boolean;
 }
 
-function fenceIndex(analysis: Analysis, implicitFenceLineCount: number | undefined): number {
-  if (analysis.boundaryIndex !== null) return analysis.boundaryIndex;
-  return (implicitFenceLineCount ?? analysis.records.length) - 1;
-}
-
 /**
  * Positive post-final barrier. The final-boundary marker is written when the
  * test observes the final event. Every polling read whose parent spawn record
@@ -133,14 +128,13 @@ export async function assertPollingStopped(options: PollingStopOptions): Promise
   const observeMs = options.observeMs ?? 350;
   const drainTimeoutMs = options.drainTimeoutMs ?? 8000;
   const deadline = Date.now() + drainTimeoutMs;
-  let implicitFenceLineCount: number | undefined;
 
   for (;;) {
     const analysis = analyze(readDispatchLog(options.logPath));
-    if (analysis.boundaryIndex === null && implicitFenceLineCount === undefined) {
-      implicitFenceLineCount = analysis.records.length;
+    if (analysis.boundaryIndex === null) {
+      throw new Error('final-boundary marker is missing; cannot assert post-final polling');
     }
-    const fence = fenceIndex(analysis, implicitFenceLineCount);
+    const fence = analysis.boundaryIndex;
     const postPolling: Origin[] = [];
     const postScreens: Origin[] = [];
     for (const origin of analysis.origins.values()) {
@@ -174,7 +168,10 @@ export async function assertPollingStopped(options: PollingStopOptions): Promise
   const newPolling = newRecords.filter((record) =>
     (record.phase === 'spawn' || record.phase === 'start') && isPollingRole(record.role));
   const analysisAfter = analyze(recordsAfter);
-  const fenceAfter = fenceIndex(analysisAfter, implicitFenceLineCount);
+  if (analysisAfter.boundaryIndex === null) {
+    throw new Error('final-boundary marker disappeared during observation');
+  }
+  const fenceAfter = analysisAfter.boundaryIndex;
   const postScreensAfter = [...analysisAfter.origins.values()].filter((origin) =>
     origin.index > fenceAfter && isScreenRole(origin.role));
   const allowedScreens = options.allowTerminalScreen === false ? 0 : 1;
