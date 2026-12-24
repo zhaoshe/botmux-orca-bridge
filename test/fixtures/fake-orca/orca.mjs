@@ -115,6 +115,8 @@ function loadWorld() {
     orchestrationRetries: {},
     lostReplyConsumed: {},
     roleCounts: { agentRead: 0, itemShow: 0, inbox: 0, check: 0 },
+    itemShowCounts: {},
+    progressMailsByThread: {},
   };
   try {
     return { ...empty, ...JSON.parse(readFileSync(worldPath, 'utf8')) };
@@ -232,7 +234,9 @@ function materializeBotReplies(world, currentArgs) {
     // (including a denied one) before the final arrives.
     if (entry.holdUntilItemReads) {
       const requiredReads = Number(entry.requiredItemReads ?? process.env.FAKE_ORCA_HOLD_FINAL_UNTIL_ITEM_READ_COUNT ?? 1);
-      const itemShows = world.roleCounts?.itemShow ?? 0;
+      const itemShows = entry.itemReadUid
+        ? (world.itemShowCounts?.[entry.itemReadUid] ?? 0)
+        : (world.roleCounts?.itemShow ?? 0);
       // Role-correlated: only Item-show calls advance this counter, so unrelated
       // inbox/agent reads cannot consume the acknowledgement. Release on an
       // inbox/fence call after the required reads have completed.
@@ -245,9 +249,11 @@ function materializeBotReplies(world, currentArgs) {
     // final until every progress mail was delivered, the bridge read the inbox
     // after it, and made one further call (so the progress was emitted first).
     if (entry.holdUntilProgressMail) {
-      const requiredProgress = parseStringArrayEnv('FAKE_ORCA_COORDINATOR_PROGRESS').length
-        || parseStringArrayEnv('FAKE_ORCA_BOT_PROGRESS_TEXTS').length;
-      const deliveredProgress = world.progressMailsDelivered ?? 0;
+      const requiredProgress = Number(entry.requiredProgressMails
+        ?? (parseStringArrayEnv('FAKE_ORCA_COORDINATOR_PROGRESS').length
+          || parseStringArrayEnv('FAKE_ORCA_BOT_PROGRESS_TEXTS').length));
+      const threadKey = entry.message?.thread_id ?? entry.message?.id ?? 'default';
+      const deliveredProgress = world.progressMailsByThread?.[threadKey] ?? 0;
       if (deliveredProgress < requiredProgress) {
         remaining.push(entry);
         continue;
@@ -268,6 +274,9 @@ function materializeBotReplies(world, currentArgs) {
     pushOrchestrationMessage(world, entry.message);
     if (entry.isProgressMail) {
       world.progressMailsDelivered = (world.progressMailsDelivered ?? 0) + 1;
+      const threadKey = entry.message.thread_id ?? entry.message.id ?? 'default';
+      world.progressMailsByThread ??= {};
+      world.progressMailsByThread[threadKey] = (world.progressMailsByThread[threadKey] ?? 0) + 1;
       for (const other of world.pendingBotReplies ?? []) {
         if (other && other.holdUntilProgressMail) {
           other.progressMailSeen = true;
@@ -677,6 +686,14 @@ function dispatch(args, world) {
     });
     const scheduleMessage = (message, updateChat, deliverAt, holdUntilItemRead, holdUntilProgressRead,
       holdUntilItemEvents, isProgressMail, holdUntilProgressMail, holdUntilItemReads) => {
+      const requiredProgressMails = holdUntilProgressMail
+        ? (parseStringArrayEnv('FAKE_ORCA_COORDINATOR_PROGRESS').length
+          || parseStringArrayEnv('FAKE_ORCA_BOT_PROGRESS_TEXTS').length)
+        : undefined;
+      const requiredItemReads = holdUntilItemReads
+        ? Number(process.env.FAKE_ORCA_HOLD_FINAL_UNTIL_ITEM_READ_COUNT ?? 1)
+        : undefined;
+      const itemReadUid = holdUntilItemReads ? process.env.FAKE_ORCA_COORDINATOR_ITEM : undefined;
       if (deliverAt <= Date.now() && !holdUntilItemRead && !holdUntilProgressRead && !holdUntilItemEvents
         && !holdUntilProgressMail && !holdUntilItemReads) {
         pushOrchestrationMessage(world, message);
@@ -692,7 +709,11 @@ function dispatch(args, world) {
           ...(holdUntilItemEvents ? { holdUntilItemEvents } : {}),
           ...(isProgressMail ? { isProgressMail: true } : {}),
           ...(holdUntilProgressMail ? { holdUntilProgressMail: true } : {}),
-          ...(holdUntilItemReads ? { holdUntilItemReads: true } : {}) });
+          ...(requiredProgressMails ? { requiredProgressMails } : {}),
+          ...(holdUntilItemReads ? { holdUntilItemReads: true } : {}),
+          ...(requiredItemReads ? { requiredItemReads } : {}),
+          ...(itemReadUid ? { itemReadUid } : {}),
+        });
       }
     };
     const scheduleChatGrowth = () => {
@@ -972,6 +993,9 @@ function dispatch(args, world) {
   if (group === 'bot' && action === 'item' && rest[0] === 'show') {
     world.roleCounts ??= { agentRead: 0, itemShow: 0, inbox: 0, check: 0 };
     world.roleCounts.itemShow += 1;
+    const itemUidForCount = rest[1];
+    world.itemShowCounts ??= {};
+    world.itemShowCounts[itemUidForCount] = (world.itemShowCounts[itemUidForCount] ?? 0) + 1;
     const count = world.calls.filter((c) => c.args.slice(0, 3).join(' ') === 'bot item show').length;
     const readTarget = Number(process.env.FAKE_ORCA_HOLD_FINAL_UNTIL_ITEM_READ_COUNT ?? 0);
     if (readTarget > 0 && count >= readTarget && Array.isArray(world.pendingBotReplies)) {
