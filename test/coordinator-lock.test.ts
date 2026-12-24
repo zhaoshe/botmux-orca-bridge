@@ -11,6 +11,7 @@ function makeDir(): string {
 }
 
 function waitForExit(child: ReturnType<typeof spawn>): Promise<number | null> {
+  if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve(child.exitCode);
   return new Promise((resolve, reject) => {
     child.on('exit', resolve);
     child.on('error', reject);
