@@ -788,7 +788,10 @@ test('timeout, reattach and final-before-late-progress preserve the source water
   try {
     h2.resume('resume', saved!);
     const ready = await h2.next((e) => e.type === 'ready' && e.requestId === 'resume');
-    assert.equal(ready.type === 'ready' && ready.recoveredTurn?.turnId, 'timeout-turn');
+    // Pinned botmux 3.86.0 rejects recoveredTurn without turn_recovery, and
+    // source-scoped resume has no fresh actor authority: plain ready only.
+    assert.equal(ready.type === 'ready', true);
+    assert.equal((ready as { recoveredTurn?: unknown }).recoveredTurn, undefined);
     // Source-scoped resume cannot supply a host-attested actor, so it keeps the
     // recovery state instead of executing the recovered re-wait itself.
     await new Promise((resolve) => setTimeout(resolve, 250));
@@ -1309,7 +1312,7 @@ test('an unresolved handoff quarantines the source and target reservation until 
     const blocked = await h.next((e) => e.type === 'failure' && e.turnId === 'new-turn');
     assert.equal(blocked.type === 'failure' && blocked.code, 'handoff_failed');
     assert.equal(blocked.type === 'failure' && blocked.retryable, false);
-    assert.match(blocked.type === 'failure' ? blocked.message : '', /unresolved handoff for turn unresolved-turn/);
+    assert.match(blocked.type === 'failure' ? blocked.message : '', /handoff for turn unresolved-turn is unresolved/);
     const afterBlocked = readState(h.dir, 's-quarantine');
     const afterTurn = afterBlocked.lastTurn as Record<string, unknown>;
     assert.equal(afterTurn.turnId, 'unresolved-turn');
@@ -1383,6 +1386,59 @@ test('an unresolved handoff quarantines the source and target reservation until 
   } finally { await Promise.all([h.close(), hB.close(), target.close(), restarted?.close()]); }
 });
 
+test('a sending handoff with a retry id is quarantined from other turns and replayed by the original turn', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'bridge-source-'));
+  const chatB = 'bbbbbbbb-2222-4222-8222-222222222222';
+  const target = new SourceHarness({ sessionId: 's-retry-target', context: groupB, dir, env: { FAKE_ORCA_NEW_CHAT_ID: chatB } });
+  target.start();
+  await target.next((e) => e.type === 'ready');
+  const itemInB = 'cccccccc-2222-4222-8222-222222222222';
+  const h = new SourceHarness({ sessionId: 's-retry-source', context: groupA, dir, env: {
+    FAKE_ORCA_COORDINATOR_ITEM: itemInB, FAKE_ORCA_COORDINATOR_ITEM_CHAT: chatB,
+    FAKE_ORCA_TURN_REPLY_DELAY_MS: '600', FAKE_ORCA_HANDOFF_REPLY_TEXT: 'RETRY_OWNER_OK',
+    FAKE_ORCA_LOST_REPLY: 'orchestration-send-handoff', FAKE_ORCA_LOST_REPLY_ONCE: '1',
+    ORCA_BRIDGE_SOURCE_LOCK_WAIT_S: '1', ORCA_BRIDGE_MAX_TURN_WAIT_S: '5',
+  } });
+  try {
+    h.start();
+    await h.next((e) => e.type === 'ready');
+    h.turn('t1', 'first-turn', 'first request', caller());
+    const first = await h.next((e) => e.type === 'failure' && e.turnId === 'first-turn');
+    assert.equal(first.type === 'failure' && first.code, 'send_failed');
+    assert.equal(first.type === 'failure' && first.retryable, true);
+    const statePath = stateFilePath(dir, 's-retry-source');
+    const before = JSON.parse(readFileSync(statePath, 'utf8')) as Record<string, unknown>;
+    const handoffBefore = (before.lastTurn as Record<string, unknown>).sourceHandoff as Record<string, unknown>;
+    assert.equal(handoffBefore.phase, 'sending');
+    assert.match(String(handoffBefore.retryRequestId), /^send-/);
+    const retryId = String(handoffBefore.retryRequestId);
+
+    // A different turn is rejected without touching identity or retry evidence.
+    const idx = h.events.length;
+    h.turn('t2', 'new-turn', 'second request', caller());
+    const blocked = await h.nextAfter(idx, (e) => e.type === 'failure' && e.turnId === 'new-turn');
+    assert.equal(blocked.type === 'failure' && blocked.code, 'handoff_failed');
+    assert.equal(blocked.type === 'failure' && blocked.retryable, false);
+    const after = JSON.parse(readFileSync(statePath, 'utf8')) as Record<string, unknown>;
+    assert.equal((after.lastTurn as Record<string, unknown>).turnId, 'first-turn');
+    const handoffAfter = (after.lastTurn as Record<string, unknown>).sourceHandoff as Record<string, unknown>;
+    assert.equal(handoffAfter.retryRequestId, retryId);
+    assert.ok(existsSync(join(dir, 'state', 'coordinator-locks', `chat-${createHash('sha256').update(chatB).digest('hex')}.json`)),
+      'target reservation is retained');
+
+    // The original turn retries and reuses the saved retry id; exactly one handoff.
+    const beforeRetry = h.world().orchestrationMessages.filter((m) => m.type === 'handoff').length;
+    h.turn('t3', 'first-turn', 'first request', caller());
+    const final = await h.next((e) => e.type === 'final' && e.turnId === 'first-turn');
+    assert.equal(final.type === 'final' && final.content, 'RETRY_OWNER_OK');
+    const world = h.world();
+    assert.equal(world.orchestrationMessages.filter((m) => m.type === 'handoff').length, beforeRetry,
+      'retry-request replay must not create a second handoff message');
+    const retryCall = world.calls.filter((c) => c.args.includes('--retry-request')).at(-1);
+    assert.ok(retryCall && retryCall.args.includes(retryId), 'the saved retry id is reused');
+  } finally { await Promise.all([h.close(), target.close()]); }
+});
+
 test('lost, changed or conflicting source bindings fail closed on live turns and ready starts', async () => {
   // Live turn after the binding file is removed.
   const live = new SourceHarness({ sessionId: 's-lost-live', context: groupA, env: { FAKE_ORCA_BOT_REPLY_TEXT: 'LIVE_OK' } });
@@ -1452,7 +1508,8 @@ test('source-scoped resume never executes a recovered re-wait without a fresh ac
   try {
     h2.resume('resume', saved!);
     const ready = await h2.next((e) => e.type === 'ready' && e.requestId === 'resume');
-    assert.equal(ready.type === 'ready' && ready.recoveredTurn?.turnId, 'rewait-turn');
+    assert.equal(ready.type === 'ready', true);
+    assert.equal((ready as { recoveredTurn?: unknown }).recoveredTurn, undefined);
     await new Promise((resolve) => setTimeout(resolve, 300));
     assert.equal(h2.events.some((e) => e.type === 'final'), false, 'resume must not execute the recovered re-wait');
     h2.turn('t1', 'rewait-turn', 'work', undefined);

@@ -57,9 +57,11 @@ import {
   type BotChatProgressState,
   type BotChatTurnProtocol,
 } from './bot-chat-protocol.js';
-import { contentHash, type CoordinatorRequestEntry, type LastTurn, type SessionState, type SourceHandoffState, type SourceScopedState } from './state/store.js';
+import { contentHash, type CoordinatorRequestEntry, type SessionState, type SourceHandoffState, type SourceScopedState } from './state/store.js';
 import { SourceBindingStore, type SourceBinding } from './state/source-bindings.js';
 import { CoordinatorLock, type Reservation } from './state/coordinator-lock.js';
+import { OperationLock } from './state/operation-lock.js';
+import { classifyHandoff, handoffDeliveryLabel } from './state/handoff-recovery.js';
 import { coordinatorReply, coordinatorTurnBody, formalReply, renderCoordinatorScreen } from './coordinator.js';
 import { COORDINATOR_PROGRESS_LIMIT, coordinatorProgress, formatCoordinatorProgress } from './coordinator-progress.js';
 import { bindingMatches, formatCoordinatorItem, hasItemBindMail, itemBindingFromMail, itemLabel, itemStateLabel, itemStatus, itemUpdates, verifyItemOwner, type CoordinatorItemBinding, type ItemSnapshot } from './coordinator-item.js';
@@ -152,14 +154,6 @@ function botChatOpeningBodyFor(state: SessionState): string {
 
 function botChatTurnSubject(turnId: string): string {
   return `botmux: turn ${turnId}`;
-}
-
-/** An unknown handoff outcome is a durable quarantine: a new source turn must
- * not overwrite its identity, recovery evidence or target chat reservation. */
-function handoffQuarantined(turn: LastTurn | undefined): boolean {
-  const handoff = turn?.sourceHandoff;
-  if (!handoff) return false;
-  return handoff.phase === 'unresolved' || (handoff.phase === 'sending' && !handoff.retryRequestId);
 }
 
 function botChatTurnBody(content: string, caller?: TrustedCaller, protocol?: BotChatTurnProtocol): string {
@@ -502,8 +496,8 @@ export class SessionController {
   /** Held for the full turn/handoff lifecycle of one source so two providers
    * for the same source never overlap, while the target chat lock stays a
    * separate, releasable dispatch lock (no reciprocal deadlock). */
-  private sourceOperationLock(keyHash: string): CoordinatorLock {
-    return new CoordinatorLock(this.deps.config.stateDir, 'op', keyHash, `source ${keyHash.slice(0, 12)}`, 'source-locks');
+  private sourceOperationLock(keyHash: string): OperationLock {
+    return new OperationLock(this.deps.config.stateDir, keyHash, `source ${keyHash.slice(0, 12)}`);
   }
 
   /** The source conversation must still match its own verified binding before
@@ -1583,7 +1577,13 @@ export class SessionController {
     const recovered = state.lastTurn && state.lastTurn.messageId && state.lastTurn.phase === 'waiting'
       ? { turnId: state.lastTurn.turnId, generation: state.generation }
       : undefined;
-    this.deps.emit(readyEvent(requestId, this.toBackendState(state), recovered));
+    // The pinned botmux 3.86.0 host rejects ready.recoveredTurn unless the
+    // provider advertised and implemented `turn_recovery`. Source-scoped
+    // resume has no fresh host-attested actor or live canTalk verdict, so emit
+    // plain ready and keep the waiting lastTurn; only an attested host `turn`
+    // retry of the same turn may re-enter the wait. Default modes retain the
+    // existing recoveredTurn + automatic re-wait contract.
+    this.deps.emit(readyEvent(requestId, this.toBackendState(state), state.sourceScoped ? undefined : recovered));
     await this.queueBotChatScreen(state);
     // Source-scoped turns need a host-attested actor and a live canTalk check.
     // Resume cannot supply either, so it keeps the recovery state and lets the
@@ -1756,13 +1756,18 @@ export class SessionController {
         this.failFrom(error, requestId, turnId);
         return;
       }
-      // An unresolved handoff is a quarantine: a new turn must not overwrite
-      // its identity, recovery evidence or the target chat's reservation.
-      if (pending && pending.turnId !== turnId && handoffQuarantined(pending)) {
+      // One canonical coordination entry per outstanding source handoff. Any
+      // non-settled handoff (prepared, send-uncertain with/without a retry id,
+      // delivered-waiting or unresolved) blocks a different turn from
+      // overwriting lastTurn, request identity, retry id or target reservation.
+      // The original turn's own retry is allowed and reconciles/replays below.
+      const handoff = pending?.sourceHandoff;
+      const classification = classifyHandoff(handoff);
+      if (pending && pending.turnId !== turnId && classification.blocksOtherTurn) {
         this.fail({
           requestId, turnId,
           code: 'handoff_failed',
-          message: `source has an unresolved handoff for turn ${pending.turnId}; retry that turn to reconcile or inspect Orca before sending new work`,
+          message: `source handoff for turn ${pending.turnId} is ${handoffDeliveryLabel(handoff)}; retry that original turn to reconcile or inspect Orca before sending new work`,
           status: 'ambiguous',
           retryable: false,
         });
@@ -2377,7 +2382,9 @@ export class SessionController {
       active.handoff.lock.write(reservation);
     }
     if (handoff.phase === 'waiting' && handoff.messageId) return handoff;
-    if (handoff.phase === 'unresolved' || (handoff.phase === 'sending' && !handoff.retryRequestId)) {
+    const recovery = classifyHandoff(handoff);
+    if (recovery.delivery === 'unresolved'
+      || (recovery.delivery === 'send-uncertain' && !recovery.replayable)) {
       // Never send a second handoff. A late receipt may still prove the earlier
       // send; otherwise report a non-retryable unresolved state.
       const reconciled = await this.reconcileHandoffMessage(state, handoff);

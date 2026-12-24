@@ -114,6 +114,7 @@ function loadWorld() {
     nextItemEvent: 1,
     orchestrationRetries: {},
     lostReplyConsumed: {},
+    roleCounts: { agentRead: 0, itemShow: 0, inbox: 0, check: 0 },
   };
   try {
     return { ...empty, ...JSON.parse(readFileSync(worldPath, 'utf8')) };
@@ -157,11 +158,15 @@ function pushOrchestrationMessage(world, message) {
   return message;
 }
 
-function materializeBotReplies(world) {
+function materializeBotReplies(world, currentArgs) {
   const now = Date.now();
+  world.materializeSeq = (world.materializeSeq ?? 0) + 1;
+  const gen = world.materializeSeq;
   const pending = Array.isArray(world.pendingBotReplies) ? world.pendingBotReplies : [];
-  const currentArgs = world.calls.at(-1)?.args ?? [];
-  const isMainLoopCheck = currentArgs[0] === 'orchestration' && currentArgs[1] === 'check';
+  const argsForRole = currentArgs ?? world.calls.at(-1)?.args ?? [];
+  const isMainLoopCheck = argsForRole[0] === 'orchestration' && argsForRole[1] === 'check';
+  const isInbox = argsForRole[0] === 'orchestration' && argsForRole[1] === 'inbox';
+  const isPollRead = isMainLoopCheck || isInbox;
   const remaining = [];
   const ordered = [...pending].sort((left, right) => {
     const leftAt = left && typeof left === 'object' ? Number(left.deliverAt) : 0;
@@ -213,7 +218,12 @@ function materializeBotReplies(world) {
     // Optional gate for tests that need a fixed number of Item read attempts
     // (including a denied one) before the final arrives.
     if (entry.holdUntilItemReads) {
-      if (entry.readsDoneCall === undefined || world.calls.length <= entry.readsDoneCall + 1) {
+      const requiredReads = Number(entry.requiredItemReads ?? process.env.FAKE_ORCA_HOLD_FINAL_UNTIL_ITEM_READ_COUNT ?? 1);
+      const itemShows = world.roleCounts?.itemShow ?? 0;
+      // Role-correlated: only Item-show calls advance this counter, so unrelated
+      // inbox/agent reads cannot consume the acknowledgement. Release on an
+      // inbox/fence call after the required reads have completed.
+      if (itemShows < requiredReads || !isInbox) {
         remaining.push(entry);
         continue;
       }
@@ -222,16 +232,29 @@ function materializeBotReplies(world) {
     // final until every progress mail was delivered, the bridge read the inbox
     // after it, and made one further call (so the progress was emitted first).
     if (entry.holdUntilProgressMail) {
-      const pendingProgress = (world.pendingBotReplies ?? []).some((pending) =>
-        pending && pending.isProgressMail && pending !== entry);
-      if (pendingProgress || !entry.progressMailSeen || entry.inboxAfterProgress === undefined
-        || world.calls.length <= entry.inboxAfterProgress) {
+      const requiredProgress = parseStringArrayEnv('FAKE_ORCA_COORDINATOR_PROGRESS').length
+        || parseStringArrayEnv('FAKE_ORCA_BOT_PROGRESS_TEXTS').length;
+      const deliveredProgress = world.progressMailsDelivered ?? 0;
+      if (deliveredProgress < requiredProgress) {
+        remaining.push(entry);
+        continue;
+      }
+      // Arm on the materialize generation that saw the last progress delivery;
+      // release only on a later polling read (inbox/check), so the progress-only
+      // inbox batch is observed and emitted before the final is delivered.
+      if (entry.progressDeliveredGen === undefined) {
+        entry.progressDeliveredGen = gen;
+        remaining.push(entry);
+        continue;
+      }
+      if (gen <= entry.progressDeliveredGen || !isPollRead) {
         remaining.push(entry);
         continue;
       }
     }
     pushOrchestrationMessage(world, entry.message);
     if (entry.isProgressMail) {
+      world.progressMailsDelivered = (world.progressMailsDelivered ?? 0) + 1;
       for (const other of world.pendingBotReplies ?? []) {
         if (other && other.holdUntilProgressMail) {
           other.progressMailSeen = true;
@@ -280,9 +303,9 @@ function materializeChatEntries(world) {
   world.pendingChatEntries = remaining;
 }
 
-function materializePending(world) {
+function materializePending(world, currentArgs) {
   materializeChatEntries(world);
-  materializeBotReplies(world);
+  materializeBotReplies(world, currentArgs);
   if (process.env.FAKE_ORCA_ITEM_EVENTS_ON_READ === '1') return;
   const remaining = [];
   for (const pending of [...world.pendingItemEvents].sort((a, b) => a.deliverAt - b.deliverAt)) {
@@ -457,7 +480,7 @@ function positional(args, flags) {
 
 function dispatch(args, world) {
   const [group, action, ...rest] = args;
-  materializePending(world);
+  materializePending(world, args);
   if (group === 'orchestration' && action === 'run-create') {
     const retryRequest = flag(args, '--retry-request');
     if (retryRequest) {
@@ -884,7 +907,7 @@ function dispatch(args, world) {
     }
     const deadline = Date.now() + Math.max(0, timeoutMs);
     for (;;) {
-      materializePending(world);
+      materializePending(world, args);
       const messages = read();
       if (messages.length > 0) {
         if (!peek) for (const message of messages) message.handled = true;
@@ -900,6 +923,8 @@ function dispatch(args, world) {
     }
   }
   if (group === 'orchestration' && action === 'inbox') {
+    world.roleCounts ??= { agentRead: 0, itemShow: 0, inbox: 0, check: 0 };
+    world.roleCounts.inbox += 1;
     const full = has(args, '--full') || process.env.FAKE_ORCA_INBOX_FULL === '1';
     if (full && process.env.FAKE_ORCA_INBOX_FULL_FAIL === '1') fail('inbox_unavailable', 'simulated inbox read failure');
     if (full && process.env.FAKE_ORCA_INBOX_FULL_EMPTY === '1') return { messages: [], count: 0 };
@@ -931,6 +956,8 @@ function dispatch(args, world) {
     return { applied: true, name };
   }
   if (group === 'bot' && action === 'item' && rest[0] === 'show') {
+    world.roleCounts ??= { agentRead: 0, itemShow: 0, inbox: 0, check: 0 };
+    world.roleCounts.itemShow += 1;
     const count = world.calls.filter((c) => c.args.slice(0, 3).join(' ') === 'bot item show').length;
     const readTarget = Number(process.env.FAKE_ORCA_HOLD_FINAL_UNTIL_ITEM_READ_COUNT ?? 0);
     if (readTarget > 0 && count >= readTarget && Array.isArray(world.pendingBotReplies)) {
@@ -1152,6 +1179,8 @@ function dispatch(args, world) {
     return { requestId, orcaSessionId: agent.orcaSessionId, status: outcome, turn: 'own', outcome: outcome === 'done' ? 'success' : outcome };
   }
   if (group === 'agent' && action === 'read') {
+    world.roleCounts ??= { agentRead: 0, itemShow: 0, inbox: 0, check: 0 };
+    world.roleCounts.agentRead += 1;
     const id = normalizeSession(positional(rest, ['--limit'])[0]);
     const limit = Number(flag(args, '--limit') ?? 20);
     if (process.env.FAKE_ORCA_AGENT_READ_FAIL === '1') fail('agent_no_transcript', `no transcript for ${id}`);

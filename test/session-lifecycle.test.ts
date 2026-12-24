@@ -1,14 +1,16 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import type { Event } from '../src/protocol/types.js';
+import { assertPollingStopped } from './helpers/dispatch-barrier.js';
 
 const providerBin = fileURLToPath(new URL('../../bin/botmux-orca-provider', import.meta.url));
 const fakeOrca = fileURLToPath(new URL('../../test/fixtures/fake-orca/orca.mjs', import.meta.url));
+const dispatchRecorder = fileURLToPath(new URL('../../test/fixtures/fake-orca/dispatch-recorder.sh', import.meta.url));
 
 interface HarnessOptions {
   surface?: 'chat' | 'terminal';
@@ -20,6 +22,8 @@ interface HarnessOptions {
   dir?: string;
   coordinator?: boolean | 'title';
   coordinatorChat?: 'open' | 'closed' | 'missing';
+  /** Record every fake-Orra dispatch (including pre-lock) to a JSONL log. */
+  dispatchLog?: boolean;
 }
 
 const coordinatorId = '11111111-1111-4111-8111-111111111111';
@@ -31,12 +35,14 @@ class Harness {
   readonly dir: string;
   readonly worldPath: string;
   readonly repoDir: string;
+  readonly dispatchLogPath: string;
   stderr = '';
   private readonly waiters: Array<{ predicate: (event: Event) => boolean; resolve: (event: Event) => void; reject: (error: Error) => void; timer: NodeJS.Timeout }> = [];
 
   constructor(options: HarnessOptions = {}) {
     this.dir = options.dir ?? mkdtempSync(join(tmpdir(), 'bridge-lifecycle-'));
     this.worldPath = join(this.dir, 'world.json');
+    this.dispatchLogPath = join(this.dir, 'dispatches.jsonl');
     this.repoDir = join(this.dir, 'repo');
     mkdirSync(this.repoDir, { recursive: true });
     execFileSync('git', ['init', '-q', this.repoDir]);
@@ -50,7 +56,7 @@ class Harness {
     this.child = spawn(process.execPath, [providerBin], {
       env: {
         ...process.env,
-        ORCA_BIN: fakeOrca,
+        ORCA_BIN: options.dispatchLog ? dispatchRecorder : fakeOrca,
         ORCA_BRIDGE_STATE_DIR: join(this.dir, 'state'),
         ...(options.target === 'bot-chat' ? { ORCA_BRIDGE_TARGET: 'bot-chat', ORCA_BRIDGE_BOT: options.bot ?? 'test-bot' } : {}),
         ORCA_BRIDGE_SURFACE: options.surface ?? 'chat',
@@ -60,6 +66,7 @@ class Harness {
         ORCA_BRIDGE_DRAIN_TIMEOUT_S: '2',
         ORCA_BRIDGE_LOG_LEVEL: 'debug',
         FAKE_ORCA_WORLD: this.worldPath,
+        ...(options.dispatchLog ? { FAKE_ORCA_DISPATCH_LOG: this.dispatchLogPath, FAKE_ORCA_REAL_BIN: fakeOrca } : {}),
         ...(options.coordinator ? {
           ORCA_BRIDGE_BOT_CHAT_MODE: 'coordinator',
           ORCA_BRIDGE_COORDINATOR_CHAT: options.coordinator === 'title' ? '' : coordinatorId,
@@ -2050,37 +2057,10 @@ function agentReadCalls(h: Harness): number {
   return h.world().calls.filter((call) => call.args[0] === 'agent' && call.args[1] === 'read').length;
 }
 
-/**
- * Positive barrier for the post-final poll count. A poll tick already
- * dispatched when `stopProgress()` runs may still have its fake CLI process in
- * flight (or its call may still be persisted behind the fake's lock) after the
- * post-final transcript screen. Wait until every fake invocation for this
- * world has exited and the agent-read count has stopped changing. A poller
- * that kept scheduling reads would keep moving the count and time out here,
- * so the no-new-polling guarantee is still enforced rather than slept past.
- */
-async function waitForAgentReadQuiescence(h: Harness, timeoutMs = 8000, stableMs = 200): Promise<number> {
-  const lockPath = `${h.worldPath}.lock`;
-  const deadline = Date.now() + timeoutMs;
-  let count = agentReadCalls(h);
-  let stableSince = Date.now();
-  for (;;) {
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    const next = agentReadCalls(h);
-    if (next !== count) {
-      count = next;
-      stableSince = Date.now();
-    }
-    if (!existsSync(lockPath) && Date.now() - stableSince >= stableMs) return count;
-    if (Date.now() >= deadline) {
-      throw new Error(`agent-read polling did not quiesce after final (count=${count}, lock=${existsSync(lockPath)})`);
-    }
-  }
-}
-
 test('bot-chat emits public tool activity and cumulative tool snapshots only during the accepted turn', async () => {
   const h = new Harness({
     target: 'bot-chat',
+    dispatchLog: true,
     env: {
       FAKE_ORCA_TURN_REPLY_DELAY_MS: '2400',
       FAKE_ORCA_CHAT_GROWTH: JSON.stringify([
@@ -2116,9 +2096,12 @@ test('bot-chat emits public tool activity and cumulative tool snapshots only dur
     assert.deepEqual(first.entries, [call1]);
     const final = await h.next((event) => event.type === 'final');
     await h.next((event) => event.type === 'terminal_screen' && h.events.indexOf(event) > h.events.indexOf(final));
-    const readsAfterFinal = await waitForAgentReadQuiescence(h);
-    await new Promise((resolve) => setTimeout(resolve, 200));
-    assert.equal(agentReadCalls(h), readsAfterFinal, 'no polls after final');
+    await assertPollingStopped({
+      logPath: h.dispatchLogPath,
+      readCount: () => agentReadCalls(h),
+      events: h.events,
+      finalIndex: h.events.indexOf(final),
+    });
     const display = h.events.filter((event) => event.type === 'turn_activity' || event.type === 'turn_cot');
     assert.ok(display.every((event) => event.turnId === 'turn-1'
       && h.events.indexOf(event) > h.events.indexOf(busy) && h.events.indexOf(event) < h.events.indexOf(final)));
@@ -2151,6 +2134,7 @@ test('bot-chat streams assistant progress but filters raw prompts and tool state
   ];
   const h = new Harness({
     target: 'bot-chat',
+    dispatchLog: true,
     env: {
       FAKE_ORCA_TURN_REPLY_DELAY_MS: '1200',
       FAKE_ORCA_CHAT_GROWTH: JSON.stringify(growth),
@@ -2197,13 +2181,21 @@ test('bot-chat streams assistant progress but filters raw prompts and tool state
     }
 
     await h.next((event) => event.type === 'terminal_screen' && event.snapshot.includes('check the whitelist'));
-    // Drain any poll read already in flight at stopProgress() before taking the
-    // baseline, so a late-persisted call is not mistaken for new polling.
-    const readsAfterFinal = await waitForAgentReadQuiescence(h);
-    const progressAfterFinal = progressEvents(h).length;
-    await new Promise((resolve) => setTimeout(resolve, 250));
-    assert.equal(agentReadCalls(h), readsAfterFinal, 'no progress polling after final');
-    assert.equal(progressEvents(h).length, progressAfterFinal, 'no progress events after final');
+    // Positive dispatch barrier: drain every read dispatched before/around the
+    // final (including a child starved before the fake lock), then observe a
+    // window and assert no new read and no progress/tool/CoT output after the
+    // final. The check reads the full event list after the window, so an event
+    // emitted during the barrier cannot escape the pre-barrier snapshot.
+    await assertPollingStopped({
+      logPath: h.dispatchLogPath,
+      readCount: () => agentReadCalls(h),
+      events: h.events,
+      finalIndex,
+    });
+    assert.ok(
+      progressEvents(h).every((event) => h.events.indexOf(event) < finalIndex),
+      'all progress events are before the final',
+    );
   } finally {
     await h.close();
   }

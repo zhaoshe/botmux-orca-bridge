@@ -142,6 +142,14 @@ share a global lock, so independent sources run concurrently. The locks only
 serialize bridge traffic; they do not make the Bot's workers or shared memory
 mutually exclusive.
 
+The operation lock records its owner (`owner.json` with PID, host and a random
+token). A later provider reclaims it only on positive evidence that the same
+local owner PID is gone (`kill(pid, 0)` returns `ESRCH`), using an atomic
+rename so concurrent reclaimers converge. It never reclaims by age or timeout,
+never signals a live process, and a release removes the lock only when its
+token still matches. Missing, malformed or cross-host owner metadata fails
+conservatively instead of being adopted.
+
 ## Cross-Conversation Items
 
 The Bot keeps every semantic resume/create/clarify decision after reading
@@ -219,11 +227,21 @@ and the Bot's own handling.
   turn still yields a retryable `cancel_unsupported`.
 - A turn timeout keeps the source question (or handoff) persisted; a retry
   waits again instead of sending a second question.
-- `resume` re-verifies the source route and binding but never executes a
-  recovered re-wait for a source-scoped session: it emits `ready` with
-  `recoveredTurn` and keeps the recovery state, because resume carries no
-  host-attested actor. The host must re-submit the turn with `trustedCaller`;
-  that retry still requires a live `canTalk` check before waiting again.
+- `resume` re-verifies the source route and binding but emits a plain `ready`
+  with no `recoveredTurn` for a source-scoped session and keeps the waiting
+  `lastTurn`. The pinned botmux 3.86.0 host rejects `ready.recoveredTurn`
+  unless `turn_recovery` is advertised and implemented; this bridge does not
+  advertise it and cannot re-authorize the actor at resume. The host must
+  re-submit the same turn with `trustedCaller`; that retry requires a live
+  `canTalk` check and reuses the saved message/retry identity. Default
+  per-session/coordinator modes keep their existing `recoveredTurn` contract.
+- Any persisted source handoff is one canonical coordination entry until it is
+  positively settled. A different turn is rejected (`handoff_failed`, ambiguous,
+  non-retryable) without overwriting `lastTurn`, the retry id or the target
+  reservation; the original turn's retry reconciles the inbox or replays the
+  saved `--retry-request` exactly once. This applies equally to `sending` with a
+  retry id, `sending` without one and `unresolved`; a definitive refusal clears
+  the handoff and terminates the turn.
 - Ordinary live turns and ready-state `start` recovery re-check the verified
   source-to-chat binding. A deleted, changed or conflicting binding fails closed
   (`source_mismatch` or `state_corrupt`) before any question, handoff,
