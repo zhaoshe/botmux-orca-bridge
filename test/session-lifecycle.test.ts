@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -2050,6 +2050,34 @@ function agentReadCalls(h: Harness): number {
   return h.world().calls.filter((call) => call.args[0] === 'agent' && call.args[1] === 'read').length;
 }
 
+/**
+ * Positive barrier for the post-final poll count. A poll tick already
+ * dispatched when `stopProgress()` runs may still have its fake CLI process in
+ * flight (or its call may still be persisted behind the fake's lock) after the
+ * post-final transcript screen. Wait until every fake invocation for this
+ * world has exited and the agent-read count has stopped changing. A poller
+ * that kept scheduling reads would keep moving the count and time out here,
+ * so the no-new-polling guarantee is still enforced rather than slept past.
+ */
+async function waitForAgentReadQuiescence(h: Harness, timeoutMs = 8000, stableMs = 200): Promise<number> {
+  const lockPath = `${h.worldPath}.lock`;
+  const deadline = Date.now() + timeoutMs;
+  let count = agentReadCalls(h);
+  let stableSince = Date.now();
+  for (;;) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const next = agentReadCalls(h);
+    if (next !== count) {
+      count = next;
+      stableSince = Date.now();
+    }
+    if (!existsSync(lockPath) && Date.now() - stableSince >= stableMs) return count;
+    if (Date.now() >= deadline) {
+      throw new Error(`agent-read polling did not quiesce after final (count=${count}, lock=${existsSync(lockPath)})`);
+    }
+  }
+}
+
 test('bot-chat emits public tool activity and cumulative tool snapshots only during the accepted turn', async () => {
   const h = new Harness({
     target: 'bot-chat',
@@ -2088,8 +2116,8 @@ test('bot-chat emits public tool activity and cumulative tool snapshots only dur
     assert.deepEqual(first.entries, [call1]);
     const final = await h.next((event) => event.type === 'final');
     await h.next((event) => event.type === 'terminal_screen' && h.events.indexOf(event) > h.events.indexOf(final));
-    const readsAfterFinal = agentReadCalls(h);
-    await new Promise((resolve) => setTimeout(resolve, 350));
+    const readsAfterFinal = await waitForAgentReadQuiescence(h);
+    await new Promise((resolve) => setTimeout(resolve, 200));
     assert.equal(agentReadCalls(h), readsAfterFinal, 'no polls after final');
     const display = h.events.filter((event) => event.type === 'turn_activity' || event.type === 'turn_cot');
     assert.ok(display.every((event) => event.turnId === 'turn-1'
@@ -2169,9 +2197,11 @@ test('bot-chat streams assistant progress but filters raw prompts and tool state
     }
 
     await h.next((event) => event.type === 'terminal_screen' && event.snapshot.includes('check the whitelist'));
-    const readsAfterFinal = agentReadCalls(h);
+    // Drain any poll read already in flight at stopProgress() before taking the
+    // baseline, so a late-persisted call is not mistaken for new polling.
+    const readsAfterFinal = await waitForAgentReadQuiescence(h);
     const progressAfterFinal = progressEvents(h).length;
-    await new Promise((resolve) => setTimeout(resolve, 400));
+    await new Promise((resolve) => setTimeout(resolve, 250));
     assert.equal(agentReadCalls(h), readsAfterFinal, 'no progress polling after final');
     assert.equal(progressEvents(h).length, progressAfterFinal, 'no progress events after final');
   } finally {

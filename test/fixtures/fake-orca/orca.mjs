@@ -3,7 +3,7 @@
 // State lives in one JSON file so separate invocations share a world and every
 // call is recorded for exactly-once assertions.
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 
 const worldPath = process.env.FAKE_ORCA_WORLD;
 if (!worldPath) {
@@ -123,7 +123,10 @@ function loadWorld() {
 }
 
 function saveWorld(world) {
-  writeFileSync(worldPath, JSON.stringify(world, null, 2));
+  // Atomic replace so a concurrent test reader never observes a truncated file.
+  const tempPath = `${worldPath}.${process.pid}.tmp`;
+  writeFileSync(tempPath, JSON.stringify(world, null, 2));
+  renameSync(tempPath, worldPath);
 }
 
 function sleepSync(ms) {
