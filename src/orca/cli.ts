@@ -51,13 +51,18 @@ export class OrcaCli {
     const timeoutMs = options?.timeoutMs ?? this.options.timeoutMs;
     this.options.logger.debug('orca cli start', { args: redact(fullArgs) });
     return new Promise<OrcaJsonResult>((resolve, reject) => {
+      const env = { ...(this.options.env ?? process.env), ...(options?.env ?? {}) };
+      const dispatchLog = this.options.env?.ORCA_BRIDGE_DISPATCH_LOG ?? process.env.ORCA_BRIDGE_DISPATCH_LOG;
+      // The wrapper writes its own start/end records. Pass the test-only trace
+      // role through so a wrapper record that lands before the parent spawn
+      // record cannot be misclassified as an unlabelled agent-read poll.
+      if (dispatchLog && options?.traceRole) env.ORCA_BRIDGE_DISPATCH_ROLE = options.traceRole;
       const child = spawn(this.options.bin, fullArgs, {
         cwd: options?.cwd,
-        env: { ...(this.options.env ?? process.env), ...(options?.env ?? {}) },
+        env,
         stdio: ['ignore', 'pipe', 'pipe'],
       });
-      recordDispatchSpawn(child.pid ?? -1, fullArgs, options?.traceRole,
-        this.options.env?.ORCA_BRIDGE_DISPATCH_LOG ?? process.env.ORCA_BRIDGE_DISPATCH_LOG);
+      recordDispatchSpawn(child.pid ?? -1, fullArgs, options?.traceRole, dispatchLog);
       const onAbort = () => {
         child.kill('SIGTERM');
         setTimeout(() => child.kill('SIGKILL'), 2000).unref();
