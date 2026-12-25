@@ -267,6 +267,16 @@ and the Bot's own handling.
   turn still yields a retryable `cancel_unsupported`.
 - A turn timeout keeps the source question (or handoff) persisted; a retry
   waits again instead of sending a second question.
+- Source-scoped native silence is accepted only after a correlated
+  ended-without-answer notice triggers an exact proof: no formal reply, Item
+  binding or handoff; a complete non-legacy empty Run task list; native
+  `agent show`/`agent read` both `done` with a non-truncated transcript whose
+  last user entry is the exact original question and whose last entry is
+  assistant `NO_REPLY` with no pending work. The bridge rechecks the Run inbox
+  immediately before settlement, emits `BOTMUX_NOTHING_TO_SEND` through the
+  normal final lifecycle, and otherwise keeps waiting for a formal reply. A
+  formal reply always wins, including a literal `NO_REPLY` body; ambiguous or
+  truncated evidence never completes the turn.
 - `resume` re-verifies the source route and binding but emits a plain `ready`
   with no `recoveredTurn` for a source-scoped session and keeps the waiting
   `lastTurn`. The pinned botmux 3.86.0 host rejects `ready.recoveredTurn`

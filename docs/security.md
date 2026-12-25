@@ -61,6 +61,12 @@ Logs go to stderr as JSON lines. Prompt text passed to `--prompt`, `--text` or
 - A source-scoped Item read that is denied, unavailable, malformed or fails
   ownership/cursor verification fails the turn (`read_failed`) instead of
   accepting the source chat's own reply or dispatching a replacement worker.
+- A source-scoped native `NO_REPLY` is never inferred from text, titles or an
+  ended notice alone. The bridge requires the correlated native question,
+  done state, exact final `NO_REPLY`, zero Run tasks and no Item/handoff before
+  emitting the pinned host's silence sentinel; missing, truncated or ambiguous
+  evidence keeps the turn waiting. The shared Bot memory privacy limit remains
+  unchanged.
 - A legacy directory-style `.lock` path is never removed, renamed or adopted
   as a mutex. If present, the affected operation fails closed with
   `state_corrupt` until all old providers are idle and an explicit migration or

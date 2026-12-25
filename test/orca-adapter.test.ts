@@ -259,6 +259,34 @@ test('orchestration send replay with --retry-request does not create a second ch
   assert.equal(world().orchestrationMessages.filter((message: { type: string }) => message.type === 'question').length, 1);
 });
 
+test('orchestration task-list uses the full shape and rejects malformed or incomplete data', async () => {
+  const { adapter, world, worldPath } = harness();
+  const run = await adapter.runCreate('task list contract');
+  const empty = await adapter.orchestrationTaskList(run.runId);
+  assert.equal(empty.runId, run.runId);
+  assert.equal(empty.legacyReadOnly, false);
+  assert.deepEqual(empty.tasks, []);
+  assert.equal(empty.count, 0);
+  const call = world().calls.find((entry: { args: string[] }) =>
+    entry.args[0] === 'orchestration' && entry.args[1] === 'task-list');
+  assert.ok(call?.args.includes('--full'));
+
+  const seeded = world();
+  seeded.tasks = [{ id: 'task_one', run_id: run.runId, status: 'completed', title: 'historical' }];
+  writeFileSync(worldPath, JSON.stringify(seeded));
+  const nonempty = await adapter.orchestrationTaskList(run.runId);
+  assert.equal(nonempty.count, 1);
+  assert.equal(nonempty.tasks.length, 1);
+
+  const malformed = harness({ FAKE_ORCA_TASK_LIST_MALFORMED: '1' });
+  const malformedRun = await malformed.adapter.runCreate('task list malformed');
+  await assert.rejects(malformed.adapter.orchestrationTaskList(malformedRun.runId), /invalid, incomplete or unsupported/);
+
+  const incomplete = harness({ FAKE_ORCA_TASK_LIST_INCOMPLETE: '1' });
+  const incompleteRun = await incomplete.adapter.runCreate('task list incomplete');
+  await assert.rejects(incomplete.adapter.orchestrationTaskList(incompleteRun.runId), /invalid, incomplete or unsupported/);
+});
+
 test('bot chats lists closed chats with --all and reopens one', async () => {
   const { adapter, worldPath } = harness();
   const run = await adapter.runCreate('botmux bridge chats');

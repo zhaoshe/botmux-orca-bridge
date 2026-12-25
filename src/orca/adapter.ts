@@ -76,6 +76,14 @@ export interface OrchestrationCheckResult {
   raw: unknown;
 }
 
+export interface OrchestrationTaskListResult {
+  runId: string;
+  legacyReadOnly: boolean;
+  tasks: Array<Record<string, unknown>>;
+  count: number;
+  raw: unknown;
+}
+
 export interface BotChatRow {
   id: string;
   title?: string;
@@ -418,6 +426,34 @@ export class OrcaAdapter {
     return [];
   }
 
+  /** Read the public Run task list. Only a complete, non-legacy empty list can
+   * prove that no recorded work exists for a native no-reply settlement. */
+  async orchestrationTaskList(
+    run: string,
+    options: { timeoutMs?: number; signal?: AbortSignal } = {},
+  ): Promise<OrchestrationTaskListResult> {
+    const runId = normalizeRunId(run);
+    const result = await this.cli.run(['orchestration', 'task-list', '--run', runId, '--full'], options);
+    const body = expectOkValue(result, ErrorCodes.read_failed, 'orchestration task-list');
+    if (!isRecord(body) || body.runId !== runId || typeof body.legacyReadOnly !== 'boolean'
+        || !Array.isArray(body.tasks) || typeof body.count !== 'number'
+        || !Number.isSafeInteger(body.count) || body.count < 0 || body.count !== body.tasks.length
+        || (body.nextCursor !== undefined && body.nextCursor !== null)
+        || (body.next_cursor !== undefined && body.next_cursor !== null)
+        || body.hasMore === true || body.has_more === true
+        || body.truncated === true || body.incomplete === true) {
+      throw new BridgeError(ErrorCodes.read_failed,
+        'orchestration task-list returned an invalid, incomplete or unsupported task list');
+    }
+    return {
+      runId,
+      legacyReadOnly: body.legacyReadOnly,
+      tasks: body.tasks as Array<Record<string, unknown>>,
+      count: body.count,
+      raw: body,
+    };
+  }
+
   async botChats(bot: string, all = false): Promise<BotChatRow[]> {
     const args = ['bot', 'chats', '--bot', bot, ...(all ? ['--all'] : [])];
     const result = await this.cli.run(args);
@@ -555,8 +591,11 @@ export class OrcaAdapter {
     });
   }
 
-  async agentShow(sessionId: string): Promise<{ places: AgentRow[]; state?: string }> {
-    const result = expectOk(await this.cli.run(['agent', 'show', sessionId]), ErrorCodes.reconcile_failed, 'agent show');
+  async agentShow(
+    sessionId: string,
+    options: { timeoutMs?: number; signal?: AbortSignal } = {},
+  ): Promise<{ places: AgentRow[]; state?: string }> {
+    const result = expectOk(await this.cli.run(['agent', 'show', sessionId], options), ErrorCodes.reconcile_failed, 'agent show');
     const places = Array.isArray(result.places) ? result.places : [];
     const rows: AgentRow[] = places.flatMap((raw) => {
       if (!isRecord(raw)) return [];
@@ -694,10 +733,16 @@ export class OrcaAdapter {
     return { outcome, raw: result.result };
   }
 
-  async agentRead(sessionId: string, limit = 20, options: { traceRole?: string } = {}): Promise<ReadResult> {
+  async agentRead(
+    sessionId: string,
+    limit = 20,
+    options: { traceRole?: string; timeoutMs?: number; signal?: AbortSignal } = {},
+  ): Promise<ReadResult> {
+    const { traceRole, ...runOptions } = options;
     const result = expectOk(
       await this.cli.run(['agent', 'read', sessionId, '--limit', String(limit)], {
-        ...(options.traceRole ? { traceRole: options.traceRole } : {}),
+        ...runOptions,
+        ...(traceRole ? { traceRole } : {}),
       }),
       ErrorCodes.read_failed,
       'agent read',

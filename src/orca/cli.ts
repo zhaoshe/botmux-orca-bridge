@@ -144,6 +144,7 @@ function roleForArgs(args: string[]): string {
   if (args[0] === 'agent' && args[1] === 'read') return 'agent-read';
   if (args[0] === 'orchestration' && args[1] === 'check') return 'orch-check';
   if (args[0] === 'orchestration' && args[1] === 'inbox') return 'orch-inbox';
+  if (args[0] === 'orchestration' && args[1] === 'task-list') return 'orch-task-list';
   if (args[0] === 'bot' && args[1] === 'item' && args[2] === 'show') return 'item-show';
   return 'other';
 }
