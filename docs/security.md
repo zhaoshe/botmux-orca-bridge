@@ -14,11 +14,14 @@ gate on that side; the bridge performs no additional user authorization.
 
 State files hold Orca identifiers, a generation counter, a worktree path or
 bot-chat Run/chat identifiers, and a bounded SHA-256 prefix of the last prompt.
-They never hold replies, caller identities, tokens or cookies. In source-scoped
-mode the state also persists, per turn, a cleaned copy of the request text
-capped at 8000 characters, so a cross-conversation handoff and its retries can
-reuse the original request; that text is untrusted input, not a trusted
-instruction. Files are written with mode 0600 inside a 0700 directory.
+They never hold caller identities, tokens or cookies. In source-scoped mode
+the state also persists, per turn, a cleaned copy of the request text capped at
+8000 characters, so a cross-conversation handoff and its retries can reuse the
+original request; that text is untrusted input, not a trusted instruction.
+Source-scoped state additionally retains up to four unconfirmed final replies
+until the pinned host acknowledges durable handoff with `final_ack`; those
+entries are bounded but may contain the Bot's final content. Files are written
+with mode 0600 inside a 0700 directory.
 
 In source-scoped mode the bridge also stores, under
 `<stateDir>/source-bindings/`, one JSON file per source key hash containing the
@@ -61,6 +64,32 @@ Logs go to stderr as JSON lines. Prompt text passed to `--prompt`, `--text` or
 - A source-scoped Item read that is denied, unavailable, malformed or fails
   ownership/cursor verification fails the turn (`read_failed`) instead of
   accepting the source chat's own reply or dispatching a replacement worker.
+- A source-scoped native `NO_REPLY` is never inferred from text, titles or an
+  ended notice alone. The bridge requires the correlated native question,
+  done state, exact final `NO_REPLY`, zero Run tasks and no Item/handoff before
+  emitting the pinned host's silence sentinel; missing, truncated or ambiguous
+  evidence keeps the turn waiting. The final proof uses strict readers for the
+  full Run inbox (count/cursor/completeness), `agent show` and `agent read`;
+  malformed, shortened, truncated or unreadable evidence fails closed. The
+  exact source-to-chat binding is revalidated again before settlement and
+  before any old-reservation reconciliation clears a reservation. The shared
+  Bot memory privacy limit remains unchanged.
+- Source-scoped final outcomes are retained in bounded `pendingFinals` state
+  before the chat reservation is cleared or the final event is emitted. The
+  pinned host receives them through `ready.pendingFinals` and clears them only
+  with `final_ack`. An exact original-turn retry with fresh host-attested
+  actor/canTalk authority may replay the retained final without resending the
+  question; a different turn cannot receive it. This is a bounded replay
+  protocol, not an atomic transaction with the host: without an acknowledgement
+  the oldest retained entry can eventually be displaced after four unconfirmed
+  finals, and the host must deduplicate by turn identity.
+  Unacknowledged outcomes are never evicted: at most four are admitted, a
+  fifth turn is refused before dispatch, and `ready.pendingFinals` offers only
+  the entries that fit the host's serialized line limit (the rest stay retained
+  for the next ready). A `final_ack` clears a crash-left reservation or
+  `lastTurn` only when every persisted original-identity field matches, and a
+  lock-blocked acknowledgement keeps the outcome and reports a retryable
+  failure instead of reporting success with a lost result.
 - A legacy directory-style `.lock` path is never removed, renamed or adopted
   as a mutex. If present, the affected operation fails closed with
   `state_corrupt` until all old providers are idle and an explicit migration or

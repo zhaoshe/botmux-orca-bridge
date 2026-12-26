@@ -14,10 +14,21 @@ const args = process.argv.slice(2).filter((arg) => arg !== '--json');
 const blockRole = process.env.FAKE_ORCA_BLOCK_ROLE;
 const blockUntil = process.env.FAKE_ORCA_BLOCK_UNTIL_FILE;
 const blockAbort = process.env.FAKE_ORCA_BLOCK_ABORT_FILE;
+const blockCall = Number(process.env.FAKE_ORCA_BLOCK_CALL ?? '1');
 if (blockRole && blockUntil && matchesBlockRole(args, blockRole)) {
-  while (!existsSync(blockUntil)) {
-    if (blockAbort && existsSync(blockAbort)) process.exit(1);
-    sleepSync(10);
+  const counterPath = `${worldPath}.blockcount`;
+  let blockCount = 0;
+  try { blockCount = Number(readFileSync(counterPath, 'utf8')) || 0; } catch { /* first call */ }
+  blockCount += 1;
+  writeFileSync(counterPath, String(blockCount));
+  if (blockCount === blockCall) {
+    if (process.env.FAKE_ORCA_BLOCK_READY_FILE) {
+      writeFileSync(process.env.FAKE_ORCA_BLOCK_READY_FILE, String(process.pid));
+    }
+    while (!existsSync(blockUntil)) {
+      if (blockAbort && existsSync(blockAbort)) process.exit(1);
+      sleepSync(10);
+    }
   }
 }
 // The provider may run a turn and a cancel at the same time, so every
@@ -118,6 +129,7 @@ function loadWorld() {
     orchestrationMessages: [],
     pendingBotReplies: [],
     pendingChatEntries: [],
+    tasks: [],
     items: [],
     pendingItemEvents: [],
     nextItemEvent: 1,
@@ -173,6 +185,9 @@ function matchesBlockRole(args, role) {
   }
   if (role === 'run-create') return args[0] === 'orchestration' && args[1] === 'run-create';
   if (role === 'bot-chats') return args[0] === 'bot' && args[1] === 'chats';
+  if (role === 'agent-read') return args[0] === 'agent' && args[1] === 'read';
+  if (role === 'agent-show') return args[0] === 'agent' && args[1] === 'show';
+  if (role === 'orchestration-task-list') return args[0] === 'orchestration' && args[1] === 'task-list';
   return false;
 }
 
@@ -452,6 +467,43 @@ function recordChatAssistantEntry(chat, text) {
   chat.entries.push({ kind: 'message', role: 'assistant', text });
 }
 
+function recordSourceScopedQuestionEntry(chat, message) {
+  if (!Array.isArray(chat.entries)) chat.entries = [];
+  const payload = message.payload === null ? null : (message.payload ?? {});
+  const text = [
+    `${'\u2500'.repeat(4)} From: RUN:${String(message.run_id).toUpperCase()} (run:${message.run_id}) (question) ${'\u2500'.repeat(4)}`,
+    `Subject: ${message.subject}`,
+    message.body,
+    `[Payload: ${JSON.stringify(payload)}]`,
+    `[Reply: orca orchestration reply --id ${message.id} --from orca_session_id:${chat.id} --body '...']`,
+    '\u2500'.repeat(60),
+    '',
+    '[Agent mail. Status never wakes: put where your work stands on your item (bot) or task (worker), and read theirs there.]',
+  ].join('\n');
+  chat.entries.push({ kind: 'message', role: 'user', text });
+}
+
+function makeEndedWithoutAnswerNotice(chat, message, botName) {
+  return {
+    id: `msg_${randomUUID().replace(/-/g, '').slice(0, 12)}`,
+    type: 'status',
+    from: `orca_session_id:${chat.id}`,
+    to: `run:${message.run_id}`,
+    subject: `Re: ${message.subject}`,
+    body: `${botName} ended its turn without answering your question, so do it yourself or tell your owner that ${botName} couldn't take it.`,
+    handled: false,
+    payload: null,
+    run_id: message.run_id,
+    thread_id: message.id,
+    created_at: new Date().toISOString(),
+    sequence: 0,
+  };
+}
+
+function botChatState(chat) {
+  return process.env.FAKE_ORCA_BOT_CHAT_STATE ?? chat.state ?? 'done';
+}
+
 function parseHandoffEnvelope(body) {
   if (typeof body !== 'string') return undefined;
   const open = body.indexOf('<botmux_source_handoff');
@@ -477,15 +529,25 @@ function parseHandoffEnvelope(body) {
 
 function chatEntriesForRead(chat) {
   const configured = process.env.FAKE_ORCA_CHAT_ENTRIES;
+  let entries = Array.isArray(chat.entries) ? chat.entries : [];
   if (configured) {
     try {
       const parsed = JSON.parse(configured);
-      if (Array.isArray(parsed)) return parsed;
+      if (Array.isArray(parsed)) entries = parsed;
     } catch {
       // Fall through to the entries recorded by the fake world.
     }
   }
-  return Array.isArray(chat.entries) ? chat.entries : [];
+  const extra = process.env.FAKE_ORCA_EXTRA_CHAT_ENTRIES;
+  if (extra) {
+    try {
+      const parsed = JSON.parse(extra);
+      if (Array.isArray(parsed)) entries = [...entries, ...parsed];
+    } catch {
+      // Ignore malformed extra test entries; the normal transcript remains.
+    }
+  }
+  return entries;
 }
 
 function shouldLoseReply(world, kinds) {
@@ -536,7 +598,7 @@ function publicInboxMail(message, full) {
     type: message.type,
     priority: 'normal',
     thread_id: message.thread_id ?? null,
-    payload: JSON.stringify(message.payload ?? {}),
+    payload: message.payload === null ? null : JSON.stringify(message.payload ?? {}),
     read: message.handled === true ? 1 : 0,
     sequence: message.sequence ?? 0,
     created_at: message.created_at,
@@ -692,12 +754,19 @@ function dispatch(args, world) {
       sequence: 0,
     };
     pushOrchestrationMessage(world, question);
+    const sourceScopedQuestion = type === 'question'
+      && typeof body === 'string'
+      && body.startsWith('[bridge source-scoped coordinator;');
+    if (sourceScopedQuestion) recordSourceScopedQuestionEntry(chat, question);
+    const handoffDelay = type === 'handoff' ? process.env.FAKE_ORCA_HANDOFF_REPLY_DELAY_MS : undefined;
     const delay = Number(chatArg === 'new'
       ? (process.env.FAKE_ORCA_BOT_REPLY_DELAY_MS ?? 0)
-      : (process.env.FAKE_ORCA_TURN_REPLY_DELAY_MS ?? process.env.FAKE_ORCA_BOT_REPLY_DELAY_MS ?? 0));
+      : (handoffDelay ?? process.env.FAKE_ORCA_TURN_REPLY_DELAY_MS ?? process.env.FAKE_ORCA_BOT_REPLY_DELAY_MS ?? 0));
     const handoff = chatArg === 'new' ? undefined : parseHandoffEnvelope(body);
     const replyBody = (type === 'handoff' ? process.env.FAKE_ORCA_HANDOFF_REPLY_TEXT : undefined)
       ?? (chatArg !== 'new' ? process.env.FAKE_ORCA_TURN_REPLY_TEXT : undefined)
+      ?? (chatArg !== 'new' && process.env.FAKE_ORCA_TURN_REPLY_FILE
+        ? readFileSync(process.env.FAKE_ORCA_TURN_REPLY_FILE, 'utf8') : undefined)
       ?? process.env.FAKE_ORCA_BOT_REPLY_TEXT
       ?? (process.env.FAKE_ORCA_BOT_REPLY_ECHO === '1' ? `Echo: ${body}` : 'pong');
     const coordinator = chatArg === 'new' ? undefined : parseBotChatProtocol(body, 'botmux_coordinator_progress');
@@ -884,25 +953,37 @@ function dispatch(args, world) {
         scheduleMessage(makeProgress(text), false, sentAt + Math.round(delay * (i + 1) / (updates.length + 1)),
           undefined, undefined, undefined, true);
       }
-      if (process.env.FAKE_ORCA_EARLY_ENDED_NOTICE === '1') {
-        pushOrchestrationMessage(world, {
-          ...makeLegacyReply('ended its turn without answering your question'), payload: { requestId: messageId },
+      const nativeNoReply = process.env.FAKE_ORCA_NATIVE_NO_REPLY === '1' && sourceScopedQuestion;
+      if (nativeNoReply) {
+        const nativeText = process.env.FAKE_ORCA_NATIVE_NO_REPLY_TEXT ?? 'NO_REPLY';
+        world.pendingChatEntries.push({
+          chatId: chat.id,
+          entry: { kind: 'message', role: 'assistant', text: nativeText },
+          deliverAt: sentAt + delay,
         });
+        scheduleMessage(makeEndedWithoutAnswerNotice(chat, question, botName), false, sentAt + delay);
+        scheduleChatGrowth();
+      } else {
+        if (process.env.FAKE_ORCA_EARLY_ENDED_NOTICE === '1') {
+          pushOrchestrationMessage(world, {
+            ...makeLegacyReply('ended its turn without answering your question'), payload: { requestId: messageId },
+          });
+        }
+        scheduleMessage(makeLegacyReply(replyBody), true, sentAt + delay,
+          process.env.FAKE_ORCA_HOLD_FINAL_UNTIL_ITEM_READ === '1' && process.env.FAKE_ORCA_COORDINATOR_ITEM
+            ? process.env.FAKE_ORCA_COORDINATOR_ITEM : undefined, undefined,
+          process.env.FAKE_ORCA_HOLD_FINAL_UNTIL_ITEM_EVENTS === '1' && process.env.FAKE_ORCA_COORDINATOR_ITEM
+            ? process.env.FAKE_ORCA_COORDINATOR_ITEM : undefined, undefined,
+          process.env.FAKE_ORCA_HOLD_FINAL_UNTIL_PROGRESS_MAIL === '1' && updates.length > 0,
+          process.env.FAKE_ORCA_HOLD_FINAL_UNTIL_ITEM_READ_COUNT === '1' || process.env.FAKE_ORCA_HOLD_FINAL_UNTIL_ITEM_READ_COUNT === '2');
+        const late = process.env.FAKE_ORCA_LATE_COORDINATOR_PROGRESS;
+        if (late) {
+          const lateAt = sentAt + delay + (late === 'same-batch' ? 0 : 100);
+          scheduleMessage(makeProgress('LATE_PROGRESS'), false, lateAt);
+          scheduleMessage(makeLegacyReply(replyBody), false, lateAt);
+        }
+        scheduleChatGrowth();
       }
-      scheduleMessage(makeLegacyReply(replyBody), true, sentAt + delay,
-        process.env.FAKE_ORCA_HOLD_FINAL_UNTIL_ITEM_READ === '1' && process.env.FAKE_ORCA_COORDINATOR_ITEM
-          ? process.env.FAKE_ORCA_COORDINATOR_ITEM : undefined, undefined,
-        process.env.FAKE_ORCA_HOLD_FINAL_UNTIL_ITEM_EVENTS === '1' && process.env.FAKE_ORCA_COORDINATOR_ITEM
-          ? process.env.FAKE_ORCA_COORDINATOR_ITEM : undefined, undefined,
-        process.env.FAKE_ORCA_HOLD_FINAL_UNTIL_PROGRESS_MAIL === '1' && updates.length > 0,
-        process.env.FAKE_ORCA_HOLD_FINAL_UNTIL_ITEM_READ_COUNT === '1' || process.env.FAKE_ORCA_HOLD_FINAL_UNTIL_ITEM_READ_COUNT === '2');
-      const late = process.env.FAKE_ORCA_LATE_COORDINATOR_PROGRESS;
-      if (late) {
-        const lateAt = sentAt + delay + (late === 'same-batch' ? 0 : 100);
-        scheduleMessage(makeProgress('LATE_PROGRESS'), false, lateAt);
-        scheduleMessage(makeLegacyReply(replyBody), false, lateAt);
-      }
-      scheduleChatGrowth();
     } else if (structured) {
       const beforeFinal = [];
       const legacyProgressText = process.env.FAKE_ORCA_BOT_LEGACY_PROGRESS_TEXT;
@@ -1044,7 +1125,37 @@ function dispatch(args, world) {
       .filter((message) => message.run_id === runId)
       .reverse()
       .slice(0, limit);
-    return { messages: messages.map((message) => publicInboxMail(message, full)), count: messages.length };
+    const publicMessages = messages.map((message) => publicInboxMail(message, full));
+    if (full && process.env.FAKE_ORCA_INBOX_TRUNCATED === '1') {
+      return { messages: publicMessages, count: publicMessages.length + 1, nextCursor: 'next-page', hasMore: true };
+    }
+    if (full && process.env.FAKE_ORCA_INBOX_TRUNCATED_OMIT_FORMAL === '1') {
+      const visible = messages
+        .filter((message) => message.type !== 'handoff' && !message.payload?.botAnswer)
+        .map((message) => publicInboxMail(message, full));
+      return { messages: visible, count: messages.length, nextCursor: 'next-page', hasMore: true };
+    }
+    if (full && process.env.FAKE_ORCA_INBOX_MALFORMED === '1') {
+      return { messages: [...publicMessages, null], count: publicMessages.length + 1 };
+    }
+    return { messages: publicMessages, count: publicMessages.length };
+  }
+  if (group === 'orchestration' && action === 'task-list') {
+    const runId = normalizeRunId(flag(args, '--run') ?? '');
+    if (!world.runs.some((run) => run.id === runId)) fail('run_not_found', `no Run ${runId}`);
+    if (process.env.FAKE_ORCA_TASK_LIST_FAIL === '1') fail('orchestration_unavailable', 'Run task list is unavailable');
+    if (process.env.FAKE_ORCA_TASK_LIST_MALFORMED === '1') {
+      return { runId, legacyReadOnly: false, tasks: null, count: 0 };
+    }
+    if (process.env.FAKE_ORCA_TASK_LIST_INCOMPLETE === '1') {
+      return { runId, legacyReadOnly: false, tasks: [], count: 1, nextCursor: 'next-page' };
+    }
+    if (process.env.FAKE_ORCA_TASK_LIST_LEGACY === '1') {
+      return { runId, legacyReadOnly: true, tasks: [], count: 0 };
+    }
+    const tasks = (Array.isArray(world.tasks) ? world.tasks : [])
+      .filter((task) => task && (task.run_id === runId || task.runId === runId));
+    return { runId, legacyReadOnly: false, tasks, count: tasks.length };
   }
   if (group === 'chat' && action === 'rename') {
     if (process.env.FAKE_ORCA_CHAT_RENAME_FAIL === '1') fail('incompatible_runtime', 'Cannot rename chats');
@@ -1265,8 +1376,28 @@ function dispatch(args, world) {
   if (group === 'agent' && action === 'show') {
     const id = normalizeSession(positional(rest, [])[0]);
     const agent = world.agents.find((candidate) => candidate.orcaSessionId === id);
-    if (!agent) fail('not_found', `no agent ${id}`);
-    return { orcaSessionId: agent.orcaSessionId, places: [agent] };
+    if (agent) return { orcaSessionId: agent.orcaSessionId, places: [agent] };
+    const chat = world.botChats.find((candidate) => normalizeChatId(candidate.id) === id);
+    if (!chat) fail('not_found', `no agent ${id}`);
+    if (process.env.FAKE_ORCA_AGENT_SHOW_FAIL === '1') fail('agent_unavailable', `state unavailable for ${id}`);
+    if (process.env.FAKE_ORCA_AGENT_SHOW_NO_PLACES === '1') return { orcaSessionId: chat.id, kind: 'chat', places: [] };
+    const state = process.env.FAKE_ORCA_AGENT_SHOW_STATE ?? botChatState(chat);
+    const places = [{
+      orcaSessionId: chat.id,
+      kind: 'chat',
+      agent: process.env.FAKE_ORCA_BOT_CHAT_AGENT ?? 'codex',
+      state,
+      ...(chat.worktreeId ? { worktreeId: chat.worktreeId } : {}),
+      ...(chat.title ? { title: chat.title } : {}),
+    }];
+    if (process.env.FAKE_ORCA_AGENT_SHOW_MALFORMED === '1') {
+      places.push({ orcaSessionId: chat.id, kind: 'chat' });
+    }
+    return {
+      orcaSessionId: chat.id,
+      kind: 'chat',
+      places,
+    };
   }
   if (group === 'agent' && action === 'send') {
     const retryRequest = flag(args, '--retry-request');
@@ -1328,7 +1459,28 @@ function dispatch(args, world) {
         }
       }
     }
-    return { orcaSessionId: chat.id, entries: chatEntriesForRead(chat).slice(-limit), state: process.env.FAKE_ORCA_BOT_CHAT_STATE ?? 'done' };
+    const malformed = process.env.FAKE_ORCA_AGENT_READ_MALFORMED === '1';
+    let entries = malformed ? { malformed: true } : chatEntriesForRead(chat).slice(-limit);
+    if (!malformed && process.env.FAKE_ORCA_AGENT_READ_MALFORMED_ENTRY === '1') {
+      entries = [...entries, null];
+    }
+    if (!malformed && process.env.FAKE_ORCA_AGENT_READ_SHORTENED_TOOL === '1' && Array.isArray(entries)) {
+      const finalEntry = entries.at(-1);
+      entries = [...entries.slice(0, -1), { kind: 'tool', name: 'shell', state: 'completed', shortened: true },
+        ...(finalEntry === undefined ? [] : [finalEntry])];
+    }
+    const limited = process.env.FAKE_ORCA_AGENT_READ_LIMITED === '1';
+    const limitedMissing = process.env.FAKE_ORCA_AGENT_READ_LIMITED_MISSING === '1';
+    const state = process.env.FAKE_ORCA_AGENT_READ_STATE ?? botChatState(chat);
+    return {
+      orcaSessionId: chat.id,
+      kind: 'chat',
+      agent: process.env.FAKE_ORCA_BOT_CHAT_AGENT ?? 'codex',
+      source: 'chat',
+      entries,
+      ...(limitedMissing ? {} : { limited }),
+      state,
+    };
   }
   if (group === 'terminal' && action === 'send') {
     const retryRequest = flag(args, '--retry-request');

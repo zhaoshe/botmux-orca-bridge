@@ -30,6 +30,9 @@ export const BASE_CAPABILITIES = [
 
 export type BaseCapability = (typeof BASE_CAPABILITIES)[number];
 
+/** Optional provider capability for durable host acknowledgement of finals. */
+export const FINAL_ACK_CAPABILITY = 'final_ack' as const;
+
 export type JsonPrimitive = string | number | boolean | null;
 export type JsonValue = JsonPrimitive | JsonValue[] | { [key: string]: JsonValue };
 export type JsonObject = { [key: string]: JsonValue };
@@ -47,6 +50,12 @@ export interface BackendState {
 export interface RecoveredTurn {
   turnId: string;
   generation: number;
+}
+
+/** A final retained until the host confirms durable handoff (`final_ack`). */
+export interface PendingFinal {
+  turnId: string;
+  content: string;
 }
 
 interface CommandBase {
@@ -97,6 +106,11 @@ export interface ResumeCommand extends CommandBase {
   reasoningEffort?: string;
 }
 
+export interface FinalAckCommand extends CommandBase {
+  type: 'final_ack';
+  turnId: string;
+}
+
 export interface TurnCommand extends CommandBase {
   type: 'turn';
   turnId: string;
@@ -125,6 +139,7 @@ export type Command =
   | HelloCommand
   | StartCommand
   | ResumeCommand
+  | FinalAckCommand
   | TurnCommand
   | CancelCommand
   | DetachCommand
@@ -150,6 +165,7 @@ export interface ReadyEvent extends EventBase {
   requestId: string;
   state: BackendState;
   recoveredTurn?: RecoveredTurn;
+  pendingFinals?: PendingFinal[];
 }
 
 export interface ProgressEvent extends EventBase {
