@@ -272,11 +272,19 @@ and the Bot's own handling.
   binding or handoff; a complete non-legacy empty Run task list; native
   `agent show`/`agent read` both `done` with a non-truncated transcript whose
   last user entry is the exact original question and whose last entry is
-  assistant `NO_REPLY` with no pending work. The bridge rechecks the Run inbox
-  immediately before settlement, emits `BOTMUX_NOTHING_TO_SEND` through the
-  normal final lifecycle, and otherwise keeps waiting for a formal reply. A
-  formal reply always wins, including a literal `NO_REPLY` body; ambiguous or
-  truncated evidence never completes the turn.
+  assistant `NO_REPLY` with no pending work. The proof readers require a full
+  Run inbox with a matching `count`, no cursor/`hasMore`/truncation marker and
+  fewer rows than the requested limit, strict `agent show` places and strict
+  `agent read` entries/tools; malformed, shortened, omitted or unreadable
+  evidence fails closed. Immediately before
+  settlement the bridge re-reads the Run task list, native show/read evidence
+  and then takes one final strict full-inbox snapshot; the exact source binding
+  and all Item/handoff/work checks are revalidated synchronously after that
+  snapshot. That snapshot is the defined settlement boundary; an event arriving
+  after it is outside the boundary, not an atomic cross-API guarantee. A
+  formal reply always wins, including a literal `NO_REPLY` body. On success the
+  bridge emits `BOTMUX_NOTHING_TO_SEND` through the normal final lifecycle and
+  otherwise keeps waiting.
 - `resume` re-verifies the source route and binding but emits a plain `ready`
   with no `recoveredTurn` for a source-scoped session and keeps the waiting
   `lastTurn`. The pinned botmux 3.86.0 host rejects `ready.recoveredTurn`
@@ -292,6 +300,28 @@ and the Bot's own handling.
   saved `--retry-request` exactly once. This applies equally to `sending` with a
   retry id, `sending` without one and `unresolved`; a definitive refusal clears
   the handoff and terminates the turn.
+- Old chat reservations carry the original `generation`, `requestTag`, source
+  `topic`, source key hash and frozen source route. Reconciliation compares the
+  old question and native evidence against that persisted identity, not against
+  the new request or a newer session's identity; a generation/tag/topic
+  mismatch, another session topic or a legacy reservation missing these fields
+  fails closed and leaves the reservation in place. A fresh source session may
+  reconcile an old reservation only when the old reservation's exact topic and
+  identity match the old Run evidence and the same source binding/chat is
+  verified. A formal reply clears an old reservation only when its exact
+  persisted identity matches this source route; otherwise the exact-identity
+  reconciliation decides and fails closed.
+- In source-scoped mode the bridge advertises the pinned host's optional
+  `final_ack` capability. A terminal outcome is stored in bounded
+  `pendingFinals` state (up to four entries) before the chat reservation is
+  cleared or the final event is emitted. `ready` re-offers unconfirmed finals
+  as `{turnId, content}`, and a matching `final_ack` removes the entry. An
+  exact original-turn retry with fresh host-attested actor/canTalk authority
+  may replay the retained final without resending the question; a different
+  turn or different content cannot receive it. This is bounded replay, not an
+  atomic host transaction: if the host never acknowledges, the oldest entry can
+  be displaced after four unconfirmed finals, and the host remains responsible
+  for turn-identity deduplication.
 - Ordinary live turns and ready-state `start` recovery re-check the verified
   source-to-chat binding. A deleted, changed or conflicting binding fails closed
   (`source_mismatch` or `state_corrupt`) before any question, handoff,

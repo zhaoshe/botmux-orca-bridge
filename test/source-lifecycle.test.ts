@@ -186,6 +186,16 @@ class SourceHarness {
       ...(trustedCaller ? { trustedCaller } : {}) });
   }
 
+  hello(requestId: string, optionalCapabilities: string[] = []): void {
+    this.send({ type: 'hello', requestId, sessionId: this.sessionId,
+      requiredCapabilities: ['start', 'resume', 'turn', 'cancel', 'detach', 'reattach', 'status'],
+      ...(optionalCapabilities.length > 0 ? { optionalCapabilities } : {}) });
+  }
+
+  finalAck(turnId: string, requestId = 'final-ack'): void {
+    this.send({ type: 'final_ack', requestId, turnId });
+  }
+
   next(predicate: (event: Event) => boolean, timeoutMs = 9000): Promise<Event> {
     const existing = this.events.find(predicate);
     if (existing) return Promise.resolve(existing);
@@ -2191,6 +2201,11 @@ test('native NO_REPLY proof fails closed for working state, later work and inval
   await assertNativeNoReplyRejected('agent-read-limited', { FAKE_ORCA_AGENT_READ_LIMITED: '1' });
   await assertNativeNoReplyRejected('agent-read-limited-missing', { FAKE_ORCA_AGENT_READ_LIMITED_MISSING: '1' });
   await assertNativeNoReplyRejected('agent-read-malformed', { FAKE_ORCA_AGENT_READ_MALFORMED: '1' });
+  await assertNativeNoReplyRejected('agent-read-malformed-entry', { FAKE_ORCA_AGENT_READ_MALFORMED_ENTRY: '1' });
+  await assertNativeNoReplyRejected('agent-read-shortened-tool', { FAKE_ORCA_AGENT_READ_SHORTENED_TOOL: '1' });
+  await assertNativeNoReplyRejected('agent-show-malformed', { FAKE_ORCA_AGENT_SHOW_MALFORMED: '1' });
+  await assertNativeNoReplyRejected('inbox-truncated', { FAKE_ORCA_INBOX_TRUNCATED: '1' });
+  await assertNativeNoReplyRejected('inbox-malformed', { FAKE_ORCA_INBOX_MALFORMED: '1' });
   await assertNativeNoReplyRejected('agent-read-working', { FAKE_ORCA_AGENT_READ_STATE: 'working' });
   await assertNativeNoReplyRejected('agent-read-fail', { FAKE_ORCA_AGENT_READ_FAIL: '1' });
   await assertNativeNoReplyRejected('quoted-text', { FAKE_ORCA_NATIVE_NO_REPLY_TEXT: '"NO_REPLY"' });
@@ -2409,5 +2424,420 @@ test('late formal, progress and chat events cannot follow or overwrite silent se
       e.type === 'final' || e.type === 'progress' || e.type === 'turn_activity' || e.type === 'turn_cot'), false);
   } finally {
     await h.close();
+  }
+});
+
+test('silent proof revalidates the exact source binding before settlement', async () => {
+  for (const mode of ['deleted', 'changed', 'corrupt', 'ambiguous'] as const) {
+    const dir = mkdtempSync(join(tmpdir(), `bridge-binding-proof-${mode}-`));
+    const chatId = randomUUID();
+    const release = join(dir, 'release-task-list');
+    const blocked = join(dir, 'task-list-blocked');
+    const sessionId = `s-binding-proof-${mode}`;
+    const h = new SourceHarness({ sessionId, context: groupA, dir, env: {
+      FAKE_ORCA_NEW_CHAT_ID: chatId,
+      FAKE_ORCA_NATIVE_NO_REPLY: '1',
+      FAKE_ORCA_TURN_REPLY_DELAY_MS: '0',
+      ORCA_BRIDGE_MAX_TURN_WAIT_S: '2',
+      ORCA_BRIDGE_WAIT_TIMEOUT_S: '1',
+      ORCA_BRIDGE_SOURCE_LOCK_WAIT_S: '2',
+      FAKE_ORCA_BLOCK_ROLE: 'orchestration-task-list',
+      FAKE_ORCA_BLOCK_UNTIL_FILE: release,
+      FAKE_ORCA_BLOCK_READY_FILE: blocked,
+    } });
+    try {
+      h.start();
+      await h.next((e) => e.type === 'ready');
+      h.turn('t1', `binding-proof-${mode}`, 'do not reply', caller());
+      await waitForFile(blocked);
+      const bindings = join(dir, 'state', 'source-bindings');
+      const names = readdirSync(bindings).filter((name) => name.endsWith('.json'));
+      assert.equal(names.length, 1, mode);
+      const bindingPath = join(bindings, names[0]!);
+      if (mode === 'deleted') {
+        rmSync(bindingPath);
+      } else if (mode === 'changed') {
+        const binding = JSON.parse(readFileSync(bindingPath, 'utf8')) as Record<string, unknown>;
+        writeFileSync(bindingPath, JSON.stringify({ ...binding, chatId: randomUUID() }));
+      } else if (mode === 'corrupt') {
+        writeFileSync(bindingPath, '{not-json');
+      } else {
+        const binding = JSON.parse(readFileSync(bindingPath, 'utf8')) as Record<string, unknown>;
+        const otherKey = 'b'.repeat(64);
+        writeFileSync(join(bindings, `${otherKey}.json`), JSON.stringify({ ...binding, keyHash: otherKey }));
+      }
+      writeFileSync(release, 'release');
+      const failure = await h.next((e) => e.type === 'failure' && e.turnId === `binding-proof-${mode}`, 8000);
+      assert.equal(failure.type === 'failure' && failure.code, 'turn_timeout', mode);
+      assert.equal(h.events.some((e) => e.type === 'final'), false, mode);
+      assert.equal((readState(dir, sessionId).lastTurn as Record<string, unknown> | undefined)?.phase, 'waiting', mode);
+      const reservation = coordinatorLockPaths(join(dir, 'state'), 'chat', chatId.toLowerCase()).reservation;
+      assert.equal(existsSync(reservation), true, `${mode}: reservation retained`);
+    } finally {
+      writeFileSync(release, 'release');
+      await h.close();
+    }
+  }
+});
+
+test('handoff, Item binding, malformed claims or native/task work appearing during silent proof blocks settlement', async () => {
+  for (const mode of ['handoff', 'item', 'malformed-item', 'malformed-handoff', 'task', 'native-change'] as const) {
+    const dir = mkdtempSync(join(tmpdir(), `bridge-work-proof-${mode}-`));
+    const chatId = randomUUID();
+    const release = join(dir, 'release-proof');
+    const blocked = join(dir, 'proof-blocked');
+    const sessionId = `s-work-proof-${mode}`;
+    const turnId = `work-proof-${mode}`;
+    const h = new SourceHarness({ sessionId, context: groupA, dir, env: {
+      FAKE_ORCA_NEW_CHAT_ID: chatId,
+      FAKE_ORCA_NATIVE_NO_REPLY: '1',
+      FAKE_ORCA_TURN_REPLY_DELAY_MS: '0',
+      ORCA_BRIDGE_MAX_TURN_WAIT_S: '2',
+      ORCA_BRIDGE_WAIT_TIMEOUT_S: '1',
+      ORCA_BRIDGE_SOURCE_LOCK_WAIT_S: '2',
+      FAKE_ORCA_BLOCK_ROLE: mode === 'task' || mode === 'native-change' ? 'agent-read' : 'orchestration-task-list',
+      FAKE_ORCA_BLOCK_UNTIL_FILE: release,
+      FAKE_ORCA_BLOCK_READY_FILE: blocked,
+    } });
+    try {
+      h.start();
+      await h.next((e) => e.type === 'ready');
+      h.turn('t1', turnId, 'do not reply', caller());
+      await waitForFile(blocked);
+      const world = h.world();
+      const question = world.orchestrationMessages.find((message) =>
+        message.type === 'question' && message.subject === `botmux: turn ${turnId}`);
+      assert.ok(question, mode);
+      const runId = question.run_id;
+      assert.ok(runId, mode);
+      if (mode === 'handoff') {
+        world.orchestrationMessages.push({
+          id: 'msg_handoff_during_proof', type: 'handoff', from: `run:${runId}`,
+          to: `orca_session_id:${randomUUID()}`, subject: `botmux: source handoff ${turnId}`,
+          body: 'late handoff', run_id: runId, thread_id: null,
+          created_at: new Date().toISOString(), sequence: 0,
+        });
+      } else if (mode === 'item') {
+        world.orchestrationMessages.push({
+          id: 'msg_item_during_proof', type: 'status', from: `orca_session_id:${chatId}`,
+          to: `run:${runId}`, subject: 'botmux coordinator item', body: 'Item selected',
+          payload: {}, run_id: runId, thread_id: question.id,
+          created_at: new Date().toISOString(), sequence: 0,
+        });
+      } else if (mode === 'malformed-item') {
+        world.orchestrationMessages.push({
+          id: 'msg_malformed_item_during_proof', type: 'status', from: `orca_session_id:${chatId}`,
+          to: `run:${runId}`, subject: 'botmux coordinator item', body: 'Item selected',
+          payload: 'not-json' as unknown as Record<string, unknown>, run_id: runId, thread_id: question.id,
+          created_at: new Date().toISOString(), sequence: 0,
+        });
+      } else if (mode === 'malformed-handoff') {
+        world.orchestrationMessages.push({
+          id: 'msg_malformed_handoff_during_proof', type: 'handoff', from: `run:${runId}`,
+          to: `orca_session_id:${randomUUID()}`, subject: `botmux: source handoff ${turnId}`,
+          body: 42 as unknown as string, run_id: runId, thread_id: null,
+          created_at: new Date().toISOString(), sequence: 0,
+        });
+      } else if (mode === 'native-change') {
+        const chat = world.botChats.find((candidate) => candidate.id === chatId);
+        assert.ok(chat, mode);
+        chat.entries = [...(chat.entries ?? []), { kind: 'message', role: 'assistant', text: 'LATER_WORK' }];
+      } else {
+        world.tasks = [{ id: 'task_during_proof', run_id: runId, status: 'working', title: 'new work' }];
+      }
+      h.writeWorld(world);
+      writeFileSync(release, 'release');
+      const failure = await h.next((e) => e.type === 'failure' && e.turnId === turnId, 8000);
+      assert.ok(failure.type === 'failure' && ['turn_timeout', 'read_failed'].includes(failure.code), mode);
+      assert.equal(h.events.some((e) => e.type === 'final'), false, mode);
+      assert.equal((readState(dir, sessionId).lastTurn as Record<string, unknown> | undefined)?.phase, 'waiting', mode);
+      const reservation = coordinatorLockPaths(join(dir, 'state'), 'chat', chatId.toLowerCase()).reservation;
+      assert.equal(existsSync(reservation), true, `${mode}: reservation retained`);
+    } finally {
+      writeFileSync(release, 'release');
+      await h.close();
+    }
+  }
+});
+
+test('a truncated inbox that omits a formal reply cannot settle silently', async () => {
+  const chatId = randomUUID();
+  const dir = mkdtempSync(join(tmpdir(), 'bridge-no-reply-truncated-formal-'));
+  const release = join(dir, 'release-truncated-task-list');
+  const blocked = join(dir, 'truncated-task-list-blocked');
+  const sessionId = 's-truncated-formal';
+  const turnId = 'truncated-formal';
+  const h = new SourceHarness({ sessionId, context: groupA, dir, env: {
+    FAKE_ORCA_NEW_CHAT_ID: chatId,
+    FAKE_ORCA_NATIVE_NO_REPLY: '1',
+    FAKE_ORCA_TURN_REPLY_DELAY_MS: '0',
+    FAKE_ORCA_INBOX_TRUNCATED_OMIT_FORMAL: '1',
+    ORCA_BRIDGE_MAX_TURN_WAIT_S: '2',
+    ORCA_BRIDGE_SOURCE_LOCK_WAIT_S: '2',
+    FAKE_ORCA_BLOCK_ROLE: 'orchestration-task-list',
+    FAKE_ORCA_BLOCK_UNTIL_FILE: release,
+    FAKE_ORCA_BLOCK_READY_FILE: blocked,
+  } });
+  try {
+    h.start();
+    await h.next((e) => e.type === 'ready');
+    h.turn('t1', turnId, 'do not reply', caller());
+    await waitForFile(blocked);
+    const world = h.world();
+    const question = world.orchestrationMessages.find((message) =>
+      message.type === 'question' && message.subject === `botmux: turn ${turnId}`);
+    assert.ok(question?.run_id);
+    world.orchestrationMessages.push({
+      id: 'msg_omitted_formal_reply', type: 'status', from: `orca_session_id:${chatId}`,
+      to: `run:${question.run_id}`, subject: `Re: botmux: turn ${turnId}`, body: 'OMITTED_FORMAL',
+      handled: false,
+      payload: { requestId: question.id, botAnswer: { from: bot, answers: 'your question', next: '...' } },
+      run_id: question.run_id, thread_id: question.id, created_at: new Date().toISOString(), sequence: 0,
+    });
+    h.writeWorld(world);
+    writeFileSync(release, 'release');
+    const failure = await h.next((e) => e.type === 'failure' && e.turnId === turnId, 8000);
+    assert.ok(failure.type === 'failure' && ['turn_timeout', 'read_failed'].includes(failure.code));
+    assert.equal(h.events.some((e) => e.type === 'final'), false);
+    assert.equal((readState(dir, sessionId).lastTurn as Record<string, unknown> | undefined)?.phase, 'waiting');
+    const reservation = coordinatorLockPaths(join(dir, 'state'), 'chat', chatId.toLowerCase()).reservation;
+    assert.equal(existsSync(reservation), true, 'the truncated proof keeps the reservation');
+    assert.equal(h.world().orchestrationMessages.filter((m) => m.subject === `botmux: turn ${turnId}`).length, 1);
+  } finally {
+    writeFileSync(release, 'release');
+    await h.close();
+  }
+});
+
+test('old reservation reconciliation requires exact persisted generation, tag, topic and binding identity', async () => {
+  for (const mode of ['generation', 'topic', 'legacy'] as const) {
+    const dir = mkdtempSync(join(tmpdir(), `bridge-old-identity-${mode}-`));
+    const chatId = randomUUID();
+    const release = join(dir, 'release-old-task-list');
+    const blocked = join(dir, 'old-task-list-blocked');
+    const oldSession = `s-old-identity-${mode}`;
+    const oldTurn = `old-identity-${mode}`;
+    const old = new SourceHarness({ sessionId: oldSession, context: groupA, dir, env: {
+      FAKE_ORCA_NEW_CHAT_ID: chatId,
+      FAKE_ORCA_NATIVE_NO_REPLY: '1',
+      FAKE_ORCA_TURN_REPLY_DELAY_MS: '0',
+      ORCA_BRIDGE_MAX_TURN_WAIT_S: '1',
+      ORCA_BRIDGE_SOURCE_LOCK_WAIT_S: '2',
+      FAKE_ORCA_BLOCK_ROLE: 'orchestration-task-list',
+      FAKE_ORCA_BLOCK_UNTIL_FILE: release,
+      FAKE_ORCA_BLOCK_READY_FILE: blocked,
+    } });
+    try {
+      old.start();
+      await old.next((e) => e.type === 'ready');
+      old.turn('t1', oldTurn, 'old request', caller());
+      await waitForFile(blocked);
+      const timeout = await old.next((e) => e.type === 'failure' && e.turnId === oldTurn, 5000);
+      assert.equal(timeout.type === 'failure' && timeout.code, 'turn_timeout', mode);
+    } finally {
+      writeFileSync(release, 'release');
+      await old.close();
+    }
+    const world = old.world();
+    const question = world.orchestrationMessages.find((message) =>
+      message.type === 'question' && message.subject === `botmux: turn ${oldTurn}`);
+    assert.ok(question, mode);
+    const reservationPath = coordinatorLockPaths(join(dir, 'state'), 'chat', chatId.toLowerCase()).reservation;
+    if (mode === 'generation' || mode === 'topic') {
+      const bodyLines = question.body.split('\n');
+      const protocolIndex = bodyLines.findIndex((line) => line.startsWith('{"runId"'));
+      assert.ok(protocolIndex >= 0, mode);
+      const oldProtocol = bodyLines[protocolIndex]!;
+      let newProtocol = oldProtocol;
+      if (mode === 'generation') {
+        const protocol = JSON.parse(oldProtocol) as Record<string, unknown>;
+        protocol.generation = Number(protocol.generation) + 1;
+        protocol.requestTag = `${String(protocol.requestTag)}-mismatch`;
+        newProtocol = JSON.stringify(protocol);
+      } else {
+        newProtocol = oldProtocol;
+        question.body = question.body.replace(`"topic":"${oldSession}"`, '"topic":"different-session"');
+      }
+      if (mode === 'generation') {
+        bodyLines[protocolIndex] = newProtocol;
+        question.body = bodyLines.join('\n');
+      }
+      const chat = world.botChats.find((candidate) => candidate.id === chatId);
+      const nativeEntry = chat?.entries?.find((entry) => entry.kind === 'message' && entry.role === 'user'
+        && typeof entry.text === 'string' && entry.text.includes(`Subject: botmux: turn ${oldTurn}`));
+      assert.ok(nativeEntry && typeof nativeEntry.text === 'string', mode);
+      if (mode === 'generation') nativeEntry.text = nativeEntry.text.replace(oldProtocol, newProtocol);
+      else nativeEntry.text = nativeEntry.text.replace(`"topic":"${oldSession}"`, '"topic":"different-session"');
+    } else {
+      const reservation = JSON.parse(readFileSync(reservationPath, 'utf8')) as Record<string, unknown>;
+      delete reservation.generation;
+      delete reservation.requestTag;
+      delete reservation.topic;
+      delete reservation.sourceKeyHash;
+      writeFileSync(reservationPath, JSON.stringify(reservation));
+    }
+    old.writeWorld(world);
+
+    const fresh = new SourceHarness({ sessionId: `s-fresh-identity-${mode}`, context: groupA, dir, env: {
+      FAKE_ORCA_TURN_REPLY_DELAY_MS: '0',
+      FAKE_ORCA_TURN_REPLY_TEXT: 'NEW_OK',
+      ORCA_BRIDGE_MAX_TURN_WAIT_S: '2',
+      ORCA_BRIDGE_SOURCE_LOCK_WAIT_S: '1',
+    } });
+    try {
+      fresh.start();
+      await fresh.next((e) => e.type === 'ready');
+      fresh.turn('t2', `new-identity-${mode}`, 'new request', caller());
+      const blockedNew = await fresh.next((e) => e.type === 'failure' && e.turnId === `new-identity-${mode}`, 8000);
+      assert.equal(blockedNew.type === 'failure' && blockedNew.code, 'busy', mode);
+      assert.equal(fresh.world().orchestrationMessages.filter((m) => m.subject === `botmux: turn ${oldTurn}`).length, 1, mode);
+      assert.equal(fresh.world().orchestrationMessages.filter((m) => m.subject === `botmux: turn new-identity-${mode}`).length, 0, mode);
+      assert.equal(existsSync(reservationPath), true, `${mode}: uncertain reservation retained`);
+    } finally {
+      await fresh.close();
+    }
+  }
+});
+
+test('a formal reply cannot clear an old reservation whose source identity is inconsistent', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'bridge-formal-identity-'));
+  const chatId = randomUUID();
+  const release = join(dir, 'release-old-task-list');
+  const blocked = join(dir, 'old-task-list-blocked');
+  const oldTurn = 'formal-identity-old';
+  const old = new SourceHarness({ sessionId: 's-formal-identity-old', context: groupA, dir, env: {
+    FAKE_ORCA_NEW_CHAT_ID: chatId,
+    FAKE_ORCA_NATIVE_NO_REPLY: '1',
+    FAKE_ORCA_TURN_REPLY_DELAY_MS: '0',
+    ORCA_BRIDGE_MAX_TURN_WAIT_S: '1',
+    ORCA_BRIDGE_SOURCE_LOCK_WAIT_S: '2',
+    FAKE_ORCA_BLOCK_ROLE: 'orchestration-task-list',
+    FAKE_ORCA_BLOCK_UNTIL_FILE: release,
+    FAKE_ORCA_BLOCK_READY_FILE: blocked,
+  } });
+  try {
+    old.start();
+    await old.next((e) => e.type === 'ready');
+    old.turn('t1', oldTurn, 'old request', caller());
+    await waitForFile(blocked);
+    const timeout = await old.next((e) => e.type === 'failure' && e.turnId === oldTurn, 5000);
+    assert.equal(timeout.type === 'failure' && timeout.code, 'turn_timeout');
+  } finally {
+    writeFileSync(release, 'release');
+    await old.close();
+  }
+  const world = old.world();
+  const question = world.orchestrationMessages.find((m) => m.type === 'question' && m.subject === `botmux: turn ${oldTurn}`);
+  assert.ok(question?.run_id);
+  world.orchestrationMessages.push({
+    id: 'msg_formal_identity_reply', type: 'status', from: `orca_session_id:${chatId}`,
+    to: `run:${question.run_id}`, subject: `Re: botmux: turn ${oldTurn}`, body: 'OLD_FORMAL',
+    handled: false,
+    payload: { requestId: question.id, botAnswer: { from: bot, answers: 'your question', next: '...' } },
+    run_id: question.run_id, thread_id: question.id, created_at: new Date().toISOString(), sequence: 0,
+  });
+  old.writeWorld(world);
+  const reservationPath = coordinatorLockPaths(join(dir, 'state'), 'chat', chatId.toLowerCase()).reservation;
+  const reservation = JSON.parse(readFileSync(reservationPath, 'utf8')) as Record<string, unknown>;
+  reservation.topic = 'different-session';
+  writeFileSync(reservationPath, JSON.stringify(reservation));
+
+  const fresh = new SourceHarness({ sessionId: 's-formal-identity-fresh', context: groupA, dir, env: {
+    FAKE_ORCA_TURN_REPLY_DELAY_MS: '0',
+    FAKE_ORCA_TURN_REPLY_TEXT: 'NEW_OK',
+    ORCA_BRIDGE_MAX_TURN_WAIT_S: '2',
+    ORCA_BRIDGE_SOURCE_LOCK_WAIT_S: '2',
+  } });
+  try {
+    fresh.start();
+    await fresh.next((e) => e.type === 'ready');
+    fresh.turn('t2', 'formal-identity-new', 'new request', caller());
+    const failure = await fresh.next((e) => e.type === 'failure' && e.turnId === 'formal-identity-new', 8000);
+    assert.equal(failure.type === 'failure' && failure.code, 'busy');
+    assert.equal(existsSync(reservationPath), true, 'the inconsistent reservation is retained');
+    assert.equal(fresh.world().orchestrationMessages
+      .filter((m) => m.subject === 'botmux: turn formal-identity-new').length, 0);
+    assert.equal(fresh.events.some((e) => e.type === 'final'), false);
+  } finally {
+    await fresh.close();
+  }
+});
+
+test('source-scoped finals stay retained for final_ack and replay only to the exact original turn', async () => {
+  const chatId = randomUUID();
+  const dir = mkdtempSync(join(tmpdir(), 'bridge-final-ack-'));
+  const sessionId = 's-final-ack';
+  const baseEnv = {
+    FAKE_ORCA_NEW_CHAT_ID: chatId,
+    FAKE_ORCA_NATIVE_NO_REPLY: '1',
+    FAKE_ORCA_TURN_REPLY_DELAY_MS: '0',
+    ORCA_BRIDGE_MAX_TURN_WAIT_S: '4',
+  };
+  const h1 = new SourceHarness({ sessionId, context: groupA, dir, env: baseEnv });
+  let saved: Extract<Event, { type: 'ready' }>['state'] | undefined;
+  try {
+    h1.hello('hello');
+    const hello = await h1.next((e) => e.type === 'hello' && e.requestId === 'hello');
+    assert.ok(hello.type === 'hello' && hello.capabilities.includes('final_ack'));
+    h1.start();
+    const ready = await h1.next((e) => e.type === 'ready');
+    saved = ready.type === 'ready' ? ready.state : undefined;
+    h1.turn('t1', 'retained-final', 'do not reply', caller());
+    const final = await h1.next((e) => e.type === 'final' && e.turnId === 'retained-final');
+    assert.equal(final.type === 'final' && final.content, 'BOTMUX_NOTHING_TO_SEND');
+    const state = readState(dir, sessionId);
+    assert.equal(state.lastTurn, undefined);
+    assert.ok(Array.isArray(state.pendingFinals));
+    assert.equal(state.pendingFinals?.[0]?.turnId, 'retained-final');
+    assert.equal(state.pendingFinals?.[0]?.content, 'BOTMUX_NOTHING_TO_SEND');
+    assert.equal(existsSync(coordinatorLockPaths(join(dir, 'state'), 'chat', chatId.toLowerCase()).reservation), false);
+  } finally {
+    await h1.close();
+  }
+  const h2 = new SourceHarness({ sessionId, context: groupA, dir, env: {
+    ...baseEnv,
+    FAKE_ORCA_NATIVE_NO_REPLY: '0',
+    FAKE_ORCA_TURN_REPLY_TEXT: 'NEW_OK',
+  } });
+  try {
+    assert.ok(saved);
+    h2.resume('resume', saved);
+    const ready = await h2.next((e) => e.type === 'ready' && e.requestId === 'resume');
+    assert.deepEqual(ready.type === 'ready' ? ready.pendingFinals : undefined, [
+      { turnId: 'retained-final', content: 'BOTMUX_NOTHING_TO_SEND' },
+    ]);
+    let before = h2.events.length;
+    h2.turn('t1-retry', 'retained-final', 'do not reply', caller());
+    const replay = await h2.nextAfter(before, (e) => e.type === 'final' && e.turnId === 'retained-final');
+    assert.equal(replay.type === 'final' && replay.content, 'BOTMUX_NOTHING_TO_SEND');
+    assert.equal(h2.world().orchestrationMessages.filter((m) => m.subject === 'botmux: turn retained-final').length, 1);
+
+    before = h2.events.length;
+    h2.turn('t1-wrong', 'retained-final', 'different content', caller());
+    const wrong = await h2.nextAfter(before, (e) => e.type === 'failure' && e.turnId === 'retained-final');
+    assert.equal(wrong.type === 'failure' && wrong.code, 'state_mismatch');
+
+    before = h2.events.length;
+    h2.turn('t2', 'new-turn', 'new request', caller());
+    const freshFinal = await h2.nextAfter(before, (e) => e.type === 'final' && e.turnId === 'new-turn');
+    assert.equal(freshFinal.type === 'final' && freshFinal.content, 'NEW_OK');
+    assert.equal(h2.events.filter((e) => e.type === 'final' && e.turnId === 'new-turn').length, 1);
+
+    before = h2.events.length;
+    const beforeAck = readState(dir, sessionId);
+    const reservationPath = coordinatorLockPaths(join(dir, 'state'), 'chat', chatId.toLowerCase()).reservation;
+    const retained = (beforeAck.pendingFinals as Array<Record<string, unknown>> | undefined)
+      ?.find((entry) => entry.turnId === 'retained-final');
+    assert.ok(retained?.messageId);
+    writeFileSync(reservationPath, JSON.stringify({
+      runId: beforeAck.runId, botName: bot, subject: 'botmux: turn retained-final', messageId: retained.messageId,
+    }));
+    h2.finalAck('retained-final', 'ack-1');
+    await h2.nextAfter(before, (e) => e.type === 'status' && e.requestId === 'ack-1');
+    assert.equal(existsSync(reservationPath), false, 'final_ack clears a matching crash-left chat reservation');
+    const pendingFinals = readState(dir, sessionId).pendingFinals as Array<Record<string, unknown>> | undefined;
+    assert.equal((pendingFinals ?? []).some((f) => f.turnId === 'retained-final'), false);
+  } finally {
+    await h2.close();
   }
 });

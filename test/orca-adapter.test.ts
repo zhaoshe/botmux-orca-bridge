@@ -328,3 +328,37 @@ test('run-create lost reply replays with --retry-request and does not create a s
   assert.match(replay.runId, /^run_/);
   assert.equal(world().runs.length, 1);
 });
+
+test('strict proof readers reject truncated inboxes, malformed places and malformed transcript entries', async () => {
+  const chatId = '11111111-1111-4111-8111-111111111111';
+  const validMail = {
+    id: 'msg_one', run_id: 'run_one', from_handle: 'orca_session_id:11111111-1111-4111-8111-111111111111',
+    to_handle: 'run:run_one', subject: 'botmux: turn one', body: 'body', type: 'status', thread_id: null,
+    payload: null, read: 0, created_at: '2026-12-25T08:06:09Z', sequence: 0,
+  };
+  const adapterFor = (result: unknown) => new OrcaAdapter({
+    run: async () => ({ exitCode: 0, ok: true, result, errorText: '', stderr: '', transportFailure: false }),
+  } as unknown as OrcaCli, {
+    agent: 'codex', surface: 'chat', worktreeMode: 'per-session', waitTimeoutS: 1, pollMs: 1,
+  });
+
+  await assert.rejects(adapterFor({ messages: [validMail], count: 2, nextCursor: 'next-page', hasMore: true })
+    .orchestrationInbox('run_one', { full: true, strict: true }), /incomplete or truncated/);
+  await assert.rejects(adapterFor({ messages: [validMail], count: 1 })
+    .orchestrationInbox('run_one', { full: true, limit: 1, strict: true }), /incomplete or truncated/);
+  await assert.rejects(adapterFor({ messages: [validMail, null], count: 2 })
+    .orchestrationInbox('run_one', { full: true, strict: true }), /malformed message record/);
+  await assert.rejects(adapterFor({ places: [
+    { orcaSessionId: chatId, kind: 'chat', state: 'done' },
+    { orcaSessionId: chatId, kind: 'chat' },
+  ] }).agentShow(chatId, { strict: true }), /malformed place record/);
+  await assert.rejects(adapterFor({ state: 'done', limited: false, entries: [
+    { kind: 'message', role: 'user', text: 'question' },
+    null,
+    { kind: 'message', role: 'assistant', text: 'NO_REPLY' },
+  ] }).agentRead(chatId, 10, { strict: true }), /malformed transcript entry/);
+  await assert.rejects(adapterFor({ state: 'done', limited: false, entries: [
+    { kind: 'message', role: 'user', text: 'question' },
+    { kind: 'message', role: 'assistant', text: 'NO_REPLY', tools: [null] },
+  ] }).agentRead(chatId, 10, { strict: true }), /malformed nested tool/);
+});

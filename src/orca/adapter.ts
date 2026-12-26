@@ -113,6 +113,8 @@ export interface WaitResult {
 export interface ReadTool {
   name?: string;
   state?: string;
+  shortened?: boolean;
+  pending?: boolean;
 }
 
 export interface ReadEntry {
@@ -249,6 +251,45 @@ function parseMailArray(value: unknown): OrchestrationMail[] {
     const mail = parseMail(raw);
     return mail ? [mail] : [];
   });
+}
+
+/** Strict proof reader: a single malformed inbox record invalidates the whole
+ * snapshot instead of being silently omitted. */
+function parseMailStrict(raw: unknown): OrchestrationMail {
+  const bad = (): never => {
+    throw new BridgeError(ErrorCodes.read_failed, 'orchestration inbox contains a malformed message record');
+  };
+  if (!isRecord(raw)) return bad();
+  const id = pickString(raw, ['id', 'messageId']);
+  const type = pickString(raw, ['type']);
+  const from = pickString(raw, ['from', 'from_handle', 'fromHandle']);
+  const to = pickString(raw, ['to', 'to_handle', 'toHandle']);
+  if (!id || !type || !from || !to || typeof raw.subject !== 'string' || typeof raw.body !== 'string'
+    || typeof raw.run_id !== 'string' || raw.run_id.length === 0) bad();
+  if (raw.thread_id !== undefined && raw.thread_id !== null && typeof raw.thread_id !== 'string') bad();
+  if (raw.threadId !== undefined && raw.threadId !== null && typeof raw.threadId !== 'string') bad();
+  if (raw.payload !== undefined && raw.payload !== null) {
+    if (typeof raw.payload === 'string') {
+      if (!isRecord(parsePayload(raw.payload))) bad();
+    } else if (!isRecord(raw.payload)) {
+      bad();
+    }
+  }
+  if (raw.created_at !== undefined && typeof raw.created_at !== 'string') bad();
+  if (raw.createdAt !== undefined && typeof raw.createdAt !== 'string') bad();
+  if (raw.sequence !== undefined && (typeof raw.sequence !== 'number' || !Number.isFinite(raw.sequence))) bad();
+  if (raw.read !== undefined && (typeof raw.read !== 'number' || !Number.isFinite(raw.read))) bad();
+  if (raw.handled !== undefined && typeof raw.handled !== 'boolean') bad();
+  const mail = parseMail(raw);
+  if (!mail) bad();
+  return mail!;
+}
+
+function parseMailArrayStrict(value: unknown): OrchestrationMail[] {
+  if (!Array.isArray(value)) {
+    throw new BridgeError(ErrorCodes.read_failed, 'orchestration inbox messages is not an array');
+  }
+  return value.map(parseMailStrict);
 }
 
 function expectOkValue(result: OrcaJsonResult, code: (typeof ErrorCodes)[keyof typeof ErrorCodes], what: string): unknown {
@@ -410,7 +451,7 @@ export class OrcaAdapter {
     });
   }
 
-  async orchestrationInbox(run: string, options: { limit?: number; full?: boolean; timeoutMs?: number; signal?: AbortSignal } = {}): Promise<OrchestrationMail[]> {
+  async orchestrationInbox(run: string, options: { limit?: number; full?: boolean; timeoutMs?: number; signal?: AbortSignal; strict?: boolean } = {}): Promise<OrchestrationMail[]> {
     const args = [
       'orchestration', 'inbox',
       '--run', normalizeRunId(run),
@@ -422,8 +463,27 @@ export class OrcaAdapter {
       ...(options.signal ? { signal: options.signal } : {}),
     });
     const body = expectOkValue(result, ErrorCodes.reconcile_failed, 'orchestration inbox');
-    if (isRecord(body)) return parseMailArray(body.messages);
-    return [];
+    if (!isRecord(body)) {
+      if (options.strict) throw new BridgeError(ErrorCodes.read_failed, 'orchestration inbox returned an invalid envelope');
+      return [];
+    }
+    if (!Array.isArray(body.messages)) {
+      if (options.strict) throw new BridgeError(ErrorCodes.read_failed, 'orchestration inbox messages is not an array');
+      return [];
+    }
+    if (options.strict) {
+      if (typeof body.count !== 'number' || !Number.isSafeInteger(body.count) || body.count !== body.messages.length
+        || (options.limit !== undefined && body.count >= options.limit)
+        || (body.nextCursor !== undefined && body.nextCursor !== null)
+        || (body.next_cursor !== undefined && body.next_cursor !== null)
+        || body.hasMore === true || body.has_more === true || body.hasNextPage === true || body.has_next_page === true
+        || body.truncated === true || body.incomplete === true || body.limited === true) {
+        throw new BridgeError(ErrorCodes.read_failed,
+          'orchestration inbox returned an incomplete or truncated message snapshot');
+      }
+      return parseMailArrayStrict(body.messages);
+    }
+    return parseMailArray(body.messages);
   }
 
   /** Read the public Run task list. Only a complete, non-legacy empty list can
@@ -593,16 +653,29 @@ export class OrcaAdapter {
 
   async agentShow(
     sessionId: string,
-    options: { timeoutMs?: number; signal?: AbortSignal } = {},
+    options: { timeoutMs?: number; signal?: AbortSignal; strict?: boolean } = {},
   ): Promise<{ places: AgentRow[]; state?: string }> {
-    const result = expectOk(await this.cli.run(['agent', 'show', sessionId], options), ErrorCodes.reconcile_failed, 'agent show');
+    const { strict, ...runOptions } = options;
+    const result = expectOk(await this.cli.run(['agent', 'show', sessionId], runOptions), ErrorCodes.reconcile_failed, 'agent show');
+    if (strict && !Array.isArray(result.places)) {
+      throw new BridgeError(ErrorCodes.read_failed, 'agent show returned no places array');
+    }
     const places = Array.isArray(result.places) ? result.places : [];
     const rows: AgentRow[] = places.flatMap((raw) => {
-      if (!isRecord(raw)) return [];
+      if (!isRecord(raw)) {
+        if (strict) throw new BridgeError(ErrorCodes.read_failed, 'agent show contains a malformed place record');
+        return [];
+      }
       const orcaSessionId = pickString(raw, ['orcaSessionId']);
       const state = pickString(raw, ['state']);
       const worktreeId = pickString(raw, ['worktreeId']);
       const terminalHandle = pickString(raw, ['terminalHandle', 'handle']);
+      if (strict && (!orcaSessionId || (raw.kind !== 'chat' && raw.kind !== 'terminal') || !state
+        || (raw.worktreeId !== undefined && typeof raw.worktreeId !== 'string')
+        || (raw.terminalHandle !== undefined && typeof raw.terminalHandle !== 'string')
+        || (raw.handle !== undefined && typeof raw.handle !== 'string'))) {
+        throw new BridgeError(ErrorCodes.read_failed, 'agent show contains a malformed place record');
+      }
       return [{
         ...(orcaSessionId ? { orcaSessionId } : {}),
         ...(raw.kind === 'terminal' ? { kind: 'terminal' as const } : raw.kind === 'chat' ? { kind: 'chat' as const } : {}),
@@ -736,9 +809,9 @@ export class OrcaAdapter {
   async agentRead(
     sessionId: string,
     limit = 20,
-    options: { traceRole?: string; timeoutMs?: number; signal?: AbortSignal } = {},
+    options: { traceRole?: string; timeoutMs?: number; signal?: AbortSignal; strict?: boolean } = {},
   ): Promise<ReadResult> {
-    const { traceRole, ...runOptions } = options;
+    const { traceRole, strict, ...runOptions } = options;
     const result = expectOk(
       await this.cli.run(['agent', 'read', sessionId, '--limit', String(limit)], {
         ...runOptions,
@@ -747,26 +820,76 @@ export class OrcaAdapter {
       ErrorCodes.read_failed,
       'agent read',
     );
+    if (strict && !Array.isArray(result.entries)) {
+      throw new BridgeError(ErrorCodes.read_failed, 'agent read returned no entries array');
+    }
+    if (strict && result.state !== undefined && typeof result.state !== 'string') {
+      throw new BridgeError(ErrorCodes.read_failed, 'agent read returned an invalid state');
+    }
+    if (strict && result.limited !== undefined && typeof result.limited !== 'boolean') {
+      throw new BridgeError(ErrorCodes.read_failed, 'agent read returned an invalid limited marker');
+    }
     const entries = Array.isArray(result.entries) ? result.entries : [];
+    const malformedEntry = (): ReadEntry => ({
+      kind: 'message', role: 'user', text: '[malformed transcript entry]',
+    });
+    const malformedTool = (): ReadTool => ({ name: '', state: 'malformed' });
     const parsed: ReadEntry[] = entries.flatMap((raw) => {
-      if (!isRecord(raw)) return [];
+      if (!isRecord(raw)) {
+        if (strict) throw new BridgeError(ErrorCodes.read_failed, 'agent read contains a malformed transcript entry');
+        return [malformedEntry()];
+      }
       const kind = pickString(raw, ['kind']);
       const role = pickString(raw, ['role']);
       const name = pickString(raw, ['name']);
       const state = pickString(raw, ['state']);
       const pending = pickBoolean(raw, ['pending']);
       const shortened = pickBoolean(raw, ['shortened']);
-      const tools = Array.isArray(raw.tools)
-        ? raw.tools.flatMap((tool) => {
-            if (!isRecord(tool)) return [];
+      if (strict) {
+        if (!kind || (raw.role !== undefined && typeof raw.role !== 'string')
+          || (raw.text !== undefined && typeof raw.text !== 'string')
+          || (raw.name !== undefined && typeof raw.name !== 'string')
+          || (raw.state !== undefined && typeof raw.state !== 'string')
+          || (raw.pending !== undefined && typeof raw.pending !== 'boolean')
+          || (raw.shortened !== undefined && typeof raw.shortened !== 'boolean')) {
+          throw new BridgeError(ErrorCodes.read_failed, 'agent read contains a malformed transcript entry');
+        }
+        if (kind === 'message' && (!role || typeof raw.text !== 'string')) {
+          throw new BridgeError(ErrorCodes.read_failed, 'agent read contains a malformed message entry');
+        }
+        if (kind === 'tool' && (!name || !state)) {
+          throw new BridgeError(ErrorCodes.read_failed, 'agent read contains a malformed tool entry');
+        }
+      }
+      let tools: ReadTool[] | undefined;
+      if (raw.tools !== undefined) {
+        if (!Array.isArray(raw.tools)) {
+          if (strict) throw new BridgeError(ErrorCodes.read_failed, 'agent read contains malformed nested tools');
+          tools = [malformedTool()];
+        } else {
+          tools = raw.tools.flatMap((tool) => {
+            if (!isRecord(tool)) {
+              if (strict) throw new BridgeError(ErrorCodes.read_failed, 'agent read contains a malformed nested tool');
+              return [malformedTool()];
+            }
             const toolName = pickString(tool, ['name']);
             const toolState = pickString(tool, ['state']);
+            const toolShortened = pickBoolean(tool, ['shortened']);
+            const toolPending = pickBoolean(tool, ['pending']);
+            if (strict && (!toolName || !toolState
+              || (tool.shortened !== undefined && typeof tool.shortened !== 'boolean')
+              || (tool.pending !== undefined && typeof tool.pending !== 'boolean'))) {
+              throw new BridgeError(ErrorCodes.read_failed, 'agent read contains a malformed nested tool');
+            }
             return [{
               ...(toolName ? { name: toolName } : {}),
               ...(toolState ? { state: toolState } : {}),
+              ...(toolShortened !== undefined ? { shortened: toolShortened } : {}),
+              ...(toolPending !== undefined ? { pending: toolPending } : {}),
             }];
-          })
-        : undefined;
+          });
+        }
+      }
       return [{
         ...(kind ? { kind } : {}),
         ...(role ? { role } : {}),

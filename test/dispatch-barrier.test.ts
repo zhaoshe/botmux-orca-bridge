@@ -74,6 +74,51 @@ test('dispatch recorder keeps the parent trace role on wrapper start and end rec
   assert.deepEqual(new Set([...rolesByPid.values()].map((roles) => roles[0])), new Set(['terminal-screen', 'progress-read']));
 });
 
+test('dispatch trace env from run options reaches the parent and the wrapper', async () => {
+  const path = logPath();
+  const world = join(dirname(path), 'world.json');
+  writeFileSync(world, JSON.stringify({ calls: [], runs: [], botChats: [], orchestrationMessages: [], items: [] }));
+  const cli = new OrcaCli({ bin: dispatchRecorder, timeoutMs: 5000, logger: new Logger('error') });
+  await cli.run(['agent', 'read', 'chat-1'], {
+    traceRole: 'terminal-screen',
+    env: {
+      ...process.env,
+      ORCA_BRIDGE_DISPATCH_LOG: path,
+      FAKE_ORCA_DISPATCH_LOG: path,
+      FAKE_ORCA_REAL_BIN: fakeOrca,
+      FAKE_ORCA_WORLD: world,
+    },
+  });
+  const records = readDispatchLog(path)
+    .filter((record) => record.phase === 'spawn' || record.phase === 'start' || record.phase === 'end');
+  assert.equal(records.length, 3);
+  assert.deepEqual(new Set(records.map((record) => record.role)), new Set(['terminal-screen']));
+});
+
+test('an inherited dispatch trace role is cleared when no trace role is supplied', async () => {
+  const path = logPath();
+  const world = join(dirname(path), 'world.json');
+  writeFileSync(world, JSON.stringify({ calls: [], runs: [], botChats: [], orchestrationMessages: [], items: [] }));
+  const cli = new OrcaCli({
+    bin: dispatchRecorder,
+    timeoutMs: 5000,
+    logger: new Logger('error'),
+    env: {
+      ...process.env,
+      ORCA_BRIDGE_DISPATCH_LOG: path,
+      ORCA_BRIDGE_DISPATCH_ROLE: 'terminal-screen',
+      FAKE_ORCA_DISPATCH_LOG: path,
+      FAKE_ORCA_REAL_BIN: fakeOrca,
+      FAKE_ORCA_WORLD: world,
+    },
+  });
+  await cli.run(['agent', 'read', 'chat-1']);
+  const records = readDispatchLog(path)
+    .filter((record) => record.phase === 'spawn' || record.phase === 'start' || record.phase === 'end');
+  assert.equal(records.length, 3);
+  assert.deepEqual(new Set(records.map((record) => record.role)), new Set(['agent-read']));
+});
+
 test('barrier classifies wrapper-first post-final records by their forwarded trace role', async () => {
   const allowed = logPath();
   writeFileSync(allowed, [

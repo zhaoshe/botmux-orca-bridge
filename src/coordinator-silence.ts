@@ -87,6 +87,7 @@ export interface CoordinatorQuestionExpectation {
   sourceKind?: SourceKind;
   rulesHash?: string;
   root?: string;
+  topic?: string;
 }
 
 export function turnIdFromCoordinatorSubject(subject: string): string | undefined {
@@ -116,6 +117,7 @@ function parseSourceBlock(body: string, expected: CoordinatorQuestionExpectation
   if (expected.sourceKind && source.sourceKind !== expected.sourceKind) return undefined;
   if (expected.rulesHash && source.rulesHash !== expected.rulesHash) return undefined;
   if (expected.root && source.workingDirectory !== expected.root) return undefined;
+  if (expected.topic && source.topic !== expected.topic) return undefined;
   return {
     sourceKind: source.sourceKind,
     rulesHash: source.rulesHash,
@@ -331,6 +333,31 @@ export function hasSourceHandoffMail(inbox: readonly OrchestrationMail[], identi
  * question, with no later user/tool/event work and no substantive assistant
  * answer after that question. */
 export function hasNativeNoReplyFinal(entries: readonly ReadEntry[], identity: CoordinatorQuestionIdentity): boolean {
+  // Reject malformed or incomplete entries anywhere in the transcript. A
+  // malformed record must never be silently dropped before the proof.
+  for (const raw of entries as readonly unknown[]) {
+    if (!isRecord(raw) || typeof raw.kind !== 'string' || raw.kind.length === 0) return false;
+    if (raw.shortened === true || raw.pending === true) return false;
+    if (raw.shortened !== undefined && typeof raw.shortened !== 'boolean') return false;
+    if (raw.pending !== undefined && typeof raw.pending !== 'boolean') return false;
+    if (raw.kind === 'message') {
+      if (typeof raw.role !== 'string' || typeof raw.text !== 'string') return false;
+    }
+    if (raw.kind === 'tool') {
+      if (typeof raw.name !== 'string' || raw.name.length === 0 || typeof raw.state !== 'string'
+          || !TERMINAL_TOOL_STATES.has(raw.state)) return false;
+    }
+    if (raw.tools !== undefined) {
+      if (!Array.isArray(raw.tools)) return false;
+      for (const tool of raw.tools) {
+        if (!isRecord(tool) || typeof tool.name !== 'string' || tool.name.length === 0
+            || typeof tool.state !== 'string' || !TERMINAL_TOOL_STATES.has(tool.state)
+            || tool.shortened === true || tool.pending === true
+            || (tool.shortened !== undefined && typeof tool.shortened !== 'boolean')
+            || (tool.pending !== undefined && typeof tool.pending !== 'boolean')) return false;
+      }
+    }
+  }
   let lastUser = -1;
   for (let index = 0; index < entries.length; index += 1) {
     const entry = entries[index];
@@ -338,30 +365,24 @@ export function hasNativeNoReplyFinal(entries: readonly ReadEntry[], identity: C
   }
   if (lastUser < 0 || lastUser >= entries.length - 1) return false;
   const userEntry = entries[lastUser]!;
-  if (userEntry.shortened === true || userEntry.pending === true) return false;
   if (!isCanonicalNativeQuestionEntry(userEntry.text!, identity)) return false;
   for (let index = lastUser + 1; index < entries.length; index += 1) {
     const entry = entries[index];
     if (!entry) return false;
-    if (entry.pending === true) return false;
     if (entry.kind === 'tool') {
       if (typeof entry.state !== 'string' || !TERMINAL_TOOL_STATES.has(entry.state)) return false;
       continue;
     }
     if (entry.kind !== 'message' || entry.role !== 'assistant') return false;
-    if (entry.shortened === true) return false;
     const text = typeof entry.text === 'string' ? entry.text.trim() : '';
     if (text.length > 0 && text !== NATIVE_NO_REPLY_TEXT) return false;
-    if (entry.tools?.some((tool) => typeof tool.state !== 'string' || !TERMINAL_TOOL_STATES.has(tool.state))) return false;
   }
   const finalEntry = entries[entries.length - 1];
   return Boolean(finalEntry)
     && finalEntry!.kind === 'message'
     && finalEntry!.role === 'assistant'
     && typeof finalEntry!.text === 'string'
-    && finalEntry!.text === NATIVE_NO_REPLY_TEXT
-    && finalEntry!.pending !== true
-    && finalEntry!.shortened !== true;
+    && finalEntry!.text === NATIVE_NO_REPLY_TEXT;
 }
 
 /** Conservative zero-task proof: historical, legacy, truncated, or unreadable

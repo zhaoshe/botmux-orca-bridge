@@ -1115,7 +1115,20 @@ function dispatch(args, world) {
       .filter((message) => message.run_id === runId)
       .reverse()
       .slice(0, limit);
-    return { messages: messages.map((message) => publicInboxMail(message, full)), count: messages.length };
+    const publicMessages = messages.map((message) => publicInboxMail(message, full));
+    if (full && process.env.FAKE_ORCA_INBOX_TRUNCATED === '1') {
+      return { messages: publicMessages, count: publicMessages.length + 1, nextCursor: 'next-page', hasMore: true };
+    }
+    if (full && process.env.FAKE_ORCA_INBOX_TRUNCATED_OMIT_FORMAL === '1') {
+      const visible = messages
+        .filter((message) => message.type !== 'handoff' && !message.payload?.botAnswer)
+        .map((message) => publicInboxMail(message, full));
+      return { messages: visible, count: messages.length, nextCursor: 'next-page', hasMore: true };
+    }
+    if (full && process.env.FAKE_ORCA_INBOX_MALFORMED === '1') {
+      return { messages: [...publicMessages, null], count: publicMessages.length + 1 };
+    }
+    return { messages: publicMessages, count: publicMessages.length };
   }
   if (group === 'orchestration' && action === 'task-list') {
     const runId = normalizeRunId(flag(args, '--run') ?? '');
@@ -1359,17 +1372,21 @@ function dispatch(args, world) {
     if (process.env.FAKE_ORCA_AGENT_SHOW_FAIL === '1') fail('agent_unavailable', `state unavailable for ${id}`);
     if (process.env.FAKE_ORCA_AGENT_SHOW_NO_PLACES === '1') return { orcaSessionId: chat.id, kind: 'chat', places: [] };
     const state = process.env.FAKE_ORCA_AGENT_SHOW_STATE ?? botChatState(chat);
+    const places = [{
+      orcaSessionId: chat.id,
+      kind: 'chat',
+      agent: process.env.FAKE_ORCA_BOT_CHAT_AGENT ?? 'codex',
+      state,
+      ...(chat.worktreeId ? { worktreeId: chat.worktreeId } : {}),
+      ...(chat.title ? { title: chat.title } : {}),
+    }];
+    if (process.env.FAKE_ORCA_AGENT_SHOW_MALFORMED === '1') {
+      places.push({ orcaSessionId: chat.id, kind: 'chat' });
+    }
     return {
       orcaSessionId: chat.id,
       kind: 'chat',
-      places: [{
-        orcaSessionId: chat.id,
-        kind: 'chat',
-        agent: process.env.FAKE_ORCA_BOT_CHAT_AGENT ?? 'codex',
-        state,
-        ...(chat.worktreeId ? { worktreeId: chat.worktreeId } : {}),
-        ...(chat.title ? { title: chat.title } : {}),
-      }],
+      places,
     };
   }
   if (group === 'agent' && action === 'send') {
@@ -1433,7 +1450,15 @@ function dispatch(args, world) {
       }
     }
     const malformed = process.env.FAKE_ORCA_AGENT_READ_MALFORMED === '1';
-    const entries = malformed ? { malformed: true } : chatEntriesForRead(chat).slice(-limit);
+    let entries = malformed ? { malformed: true } : chatEntriesForRead(chat).slice(-limit);
+    if (!malformed && process.env.FAKE_ORCA_AGENT_READ_MALFORMED_ENTRY === '1') {
+      entries = [...entries, null];
+    }
+    if (!malformed && process.env.FAKE_ORCA_AGENT_READ_SHORTENED_TOOL === '1' && Array.isArray(entries)) {
+      const finalEntry = entries.at(-1);
+      entries = [...entries.slice(0, -1), { kind: 'tool', name: 'shell', state: 'completed', shortened: true },
+        ...(finalEntry === undefined ? [] : [finalEntry])];
+    }
     const limited = process.env.FAKE_ORCA_AGENT_READ_LIMITED === '1';
     const limitedMissing = process.env.FAKE_ORCA_AGENT_READ_LIMITED_MISSING === '1';
     const state = process.env.FAKE_ORCA_AGENT_READ_STATE ?? botChatState(chat);

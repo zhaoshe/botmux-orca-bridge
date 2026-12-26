@@ -64,7 +64,7 @@ function questionMail(patch: Partial<OrchestrationMail> = {}): OrchestrationMail
 function identity(): CoordinatorQuestionIdentity {
   const parsed = parseCoordinatorQuestionMail(questionMail(), {
     runId, chatId, subject, questionId, turnId, generation, requestTag,
-    sourceKind: 'group', rulesHash, root,
+    sourceKind: 'group', rulesHash, root, topic,
   });
   assert.ok(parsed);
   return parsed;
@@ -121,7 +121,7 @@ function nativeEntries(patch: Partial<ReadEntry>[] = []): ReadEntry[] {
 test('source-scoped question identity requires exact bridge metadata and protocol identity', () => {
   const parsed = parseCoordinatorQuestionMail(questionMail(), {
     runId, chatId, subject, questionId, turnId, generation, requestTag,
-    sourceKind: 'group', rulesHash, root,
+    sourceKind: 'group', rulesHash, root, topic,
   });
   assert.ok(parsed);
   assert.equal(parsed.topic, topic);
@@ -140,11 +140,12 @@ test('source-scoped question identity requires exact bridge metadata and protoco
     questionMail({ body: questionBody.replace('<botmux_coordinator_progress', '<removed_progress') }),
     questionMail({ body: questionBody.replace('"routing":"source-scoped"', '"routing":"coordinator"') }),
     questionMail({ body: questionBody.replace(requestTag, 'tag-other') }),
+    questionMail({ body: questionBody.replace(`"topic":"${topic}"`, '"topic":"different-session"') }),
     questionMail({ body: questionBody.replace(`schema="${COORDINATOR_PROGRESS_SCHEMA}"`, 'schema="other"') }),
   ]) {
     assert.equal(parseCoordinatorQuestionMail(bad, {
       runId, chatId, subject, questionId, turnId, generation, requestTag,
-      sourceKind: 'group', rulesHash, root,
+      sourceKind: 'group', rulesHash, root, topic,
     }), undefined);
   }
   assert.equal(parseCoordinatorQuestionMail(questionMail({ subject: 'botmux: source handoff om_test' }), {
@@ -194,9 +195,15 @@ test('native final proof accepts only the exact question and final NO_REPLY with
     [...nativeEntries(), { kind: 'message', role: 'user', text: 'later user message' }],
     [...nativeEntries(), { kind: 'tool', name: 'shell', state: 'completed' }],
     nativeEntries([{ kind: 'tool', name: 'shell', state: 'running' }]),
+    nativeEntries([{ kind: 'tool', name: 'shell', state: 'completed', shortened: true }]),
+    nativeEntries([{ kind: 'tool', name: 'shell', state: 'completed', pending: true }]),
+    nativeEntries([{ kind: 'tool', name: '', state: 'completed' }]),
+    nativeEntries([null as unknown as ReadEntry]),
     nativeEntries([{ kind: 'error', text: 'tool failed' }]),
     [{ kind: 'message', role: 'user', text: nativeQuestionEntry() },
       { kind: 'message', role: 'assistant', text: 'NO_REPLY', tools: [{ name: 'shell', state: 'running' }] }],
+    [{ kind: 'message', role: 'user', text: nativeQuestionEntry() },
+      { kind: 'message', role: 'assistant', text: 'NO_REPLY', tools: [{ name: 'shell', state: 'completed', shortened: true }] }],
     [{ kind: 'message', role: 'user', text: nativeQuestionEntry() }, { kind: 'message', role: 'assistant', text: '"NO_REPLY"' }],
     [{ kind: 'message', role: 'user', text: nativeQuestionEntry() }, { kind: 'message', role: 'assistant', text: ' NO_REPLY ' }],
     [{ kind: 'message', role: 'user', text: nativeQuestionEntry() }, { kind: 'message', role: 'assistant', text: 'NO_REPLY now' }],
