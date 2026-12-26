@@ -83,6 +83,13 @@ Logs go to stderr as JSON lines. Prompt text passed to `--prompt`, `--text` or
   protocol, not an atomic transaction with the host: without an acknowledgement
   the oldest retained entry can eventually be displaced after four unconfirmed
   finals, and the host must deduplicate by turn identity.
+  Unacknowledged outcomes are never evicted: at most four are admitted, a
+  fifth turn is refused before dispatch, and `ready.pendingFinals` offers only
+  the entries that fit the host's serialized line limit (the rest stay retained
+  for the next ready). A `final_ack` clears a crash-left reservation or
+  `lastTurn` only when every persisted original-identity field matches, and a
+  lock-blocked acknowledgement keeps the outcome and reports a retryable
+  failure instead of reporting success with a lost result.
 - A legacy directory-style `.lock` path is never removed, renamed or adopted
   as a mutex. If present, the affected operation fails closed with
   `state_corrupt` until all old providers are idle and an explicit migration or

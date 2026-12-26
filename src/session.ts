@@ -41,7 +41,14 @@ import {
   turnCotEvent,
   capabilitiesFor,
 } from './protocol/validate.js';
-import { FINAL_ACK_CAPABILITY, type BackendState, type Command, type Event, type TrustedCaller } from './protocol/types.js';
+import {
+  FINAL_ACK_CAPABILITY,
+  MAX_LINE_BYTES,
+  type BackendState,
+  type Command,
+  type Event,
+  type TrustedCaller,
+} from './protocol/types.js';
 import {
   BotChatProgressTracker,
   BotChatToolTracker,
@@ -102,6 +109,8 @@ type NativeSilentProof =
   | { ok: false; reason: string; formalReply?: string };
 
 interface SourceTurnIdentity {
+  runId: string;
+  botName: string;
   generation: number;
   requestTag: string;
   topic: string;
@@ -110,6 +119,13 @@ interface SourceTurnIdentity {
   rulesHash: string;
   root: string;
 }
+
+/** Pinned host bound on one `ready.pendingFinals` frame. Unacknowledged
+ * terminal outcomes are never evicted to make room: a new turn is refused
+ * until the host acknowledges one. */
+const MAX_PENDING_FINALS = 4;
+/** Reserve room for the `ready` envelope inside the host's per-line limit. */
+const READY_ENVELOPE_RESERVE_BYTES = 128 * 1024;
 // Only the shipped 52fc367 bundle is eligible for this in-place rules update.
 const PREVIOUS_COORDINATOR_RULES_HASH = 'ce5f1da7cd2fadebe4f235bccc186e80d6ff021b057e24b7ba4282d3c2b146ad';
 const DEPLOYED_COORDINATOR_RULES_HASH = '704d61c7fd54b327a5c8aa72504b07e1562e93d44fe7539c9e536547d37fd0d5';
@@ -286,10 +302,25 @@ export class SessionController {
   /** Ready carries unconfirmed finals only for source-scoped bot-chat mode,
    * where the provider advertises the pinned host's `final_ack` contract. */
   private emitReady(requestId: string, state: SessionState, recoveredTurn?: { turnId: string; generation: number }): void {
-    const pendingFinals = state.sourceScoped
-      ? (state.pendingFinals ?? []).slice(-4).map((final) => ({ turnId: final.turnId, content: final.content }))
-      : undefined;
-    this.deps.emit(readyEvent(requestId, this.toBackendState(state), recoveredTurn, pendingFinals));
+    if (!state.sourceScoped || (state.pendingFinals?.length ?? 0) === 0) {
+      this.deps.emit(readyEvent(requestId, this.toBackendState(state), recoveredTurn));
+      return;
+    }
+    // The host accepts one to four `pendingFinals` entries on one `ready`
+    // line. Offer the oldest entries whose serialized UTF-8 form (including
+    // JSON escaping and the ready envelope) stays inside the host line limit;
+    // anything left over stays retained and is offered after the next ack.
+    const base = readyEvent(requestId, this.toBackendState(state), recoveredTurn);
+    const offered: Array<{ turnId: string; content: string }> = [];
+    for (const final of (state.pendingFinals ?? []).slice(0, MAX_PENDING_FINALS)) {
+      const candidate = [...offered, { turnId: final.turnId, content: final.content }];
+      const lineBytes = Buffer.byteLength(JSON.stringify({ ...base, pendingFinals: candidate }), 'utf8') + 1;
+      if (lineBytes > MAX_LINE_BYTES) continue;
+      offered.push({ turnId: final.turnId, content: final.content });
+    }
+    this.deps.emit(offered.length > 0
+      ? readyEvent(requestId, this.toBackendState(state), recoveredTurn, offered)
+      : base);
   }
 
   private clearBotChatProgressState(turnId: string): void {
@@ -391,7 +422,25 @@ export class SessionController {
   private async onFinalAck(command: Extract<Command, { type: 'final_ack' }>): Promise<void> {
     const state = this.state;
     const acknowledged = state?.pendingFinals?.find((final) => final.turnId === command.turnId);
-    if (state?.sourceScoped && state.chatId && state.status !== 'busy' && acknowledged) {
+    if (!state || !state.sourceScoped || !acknowledged) {
+      // Unknown, stale, repeated or non-source-scoped acknowledgement: idempotent.
+      this.deps.emit(statusEvent(command.requestId, state?.status ?? 'ready',
+        state ? this.toBackendState(state) : undefined));
+      return;
+    }
+    if (!this.pendingFinalMatchesState(state, acknowledged)) {
+      // The retained outcome no longer belongs to this frozen source session;
+      // never clear anything from a stale acknowledgement.
+      this.deps.emit(statusEvent(command.requestId, state.status, this.toBackendState(state)));
+      return;
+    }
+    // Reconcile a crash-left chat reservation only when every persisted
+    // identity field matches this exact acknowledged turn. If the lock cannot
+    // be taken, keep the retained outcome and report a retryable failure so
+    // the next `ready` re-offers it instead of reporting success with a lost
+    // result.
+    let reservationSettled = true;
+    if (state.chatId) {
       const deadline = Math.min(this.turnLockDeadline(), Date.now() + 5000);
       let sourceUnlock: (() => void) | undefined;
       let chatUnlock: (() => void) | undefined;
@@ -400,12 +449,12 @@ export class SessionController {
         const chatLock = this.coordinatorChatLock(state.chatId);
         chatUnlock = await chatLock.acquire(deadline);
         const reservation = chatLock.read();
-        if (reservation?.subject === `botmux: turn ${command.turnId}`
-          && (reservation.messageId === undefined || reservation.messageId === acknowledged.messageId)) {
+        if (reservation && this.reservationMatchesPendingFinal(reservation, state, acknowledged)) {
           chatLock.clear();
         }
       } catch (error) {
-        this.deps.logger.warn('could not clear the acknowledged source reservation; next turn will reconcile it', {
+        reservationSettled = false;
+        this.deps.logger.warn('could not reconcile the acknowledged source reservation; retaining the terminal outcome', {
           turnId: command.turnId, message: errorText(error),
         });
       } finally {
@@ -413,16 +462,33 @@ export class SessionController {
         sourceUnlock?.();
       }
     }
-    if (state?.pendingFinals) {
-      const remaining = state.pendingFinals.filter((final) => final.turnId !== command.turnId);
-      if (remaining.length !== state.pendingFinals.length) {
-        if (remaining.length > 0) state.pendingFinals = remaining;
-        else delete state.pendingFinals;
-        this.save(state);
-      }
+    if (!reservationSettled) {
+      this.fail({
+        requestId: command.requestId,
+        turnId: command.turnId,
+        code: 'busy',
+        message: 'the acknowledged source reservation could not be reconciled yet; the terminal outcome is retained for the next ready',
+        status: 'ambiguous',
+        retryable: true,
+      });
+      return;
     }
-    this.deps.emit(statusEvent(command.requestId, state?.status ?? 'ready',
-      state ? this.toBackendState(state) : undefined));
+    let changed = false;
+    // Clear only the matching original turn; another active turn's state and
+    // reservation stay untouched, and an acknowledged turn can never re-emit.
+    if (state.lastTurn?.turnId === command.turnId && this.activeTurn?.turnId !== command.turnId) {
+      delete state.lastTurn;
+      if (state.status === 'busy') state.status = 'ready';
+      changed = true;
+    }
+    const remaining = (state.pendingFinals ?? []).filter((final) => final.turnId !== command.turnId);
+    if (remaining.length !== (state.pendingFinals?.length ?? 0)) {
+      if (remaining.length > 0) state.pendingFinals = remaining;
+      else delete state.pendingFinals;
+      changed = true;
+    }
+    if (changed) this.save(state);
+    this.deps.emit(statusEvent(command.requestId, state.status, this.toBackendState(state)));
   }
 
   // ---------------------------------------------------------------- start
@@ -614,8 +680,11 @@ export class SessionController {
   ): Partial<Reservation> {
     const scoped = state.sourceScoped;
     if (!scoped) return {};
+    const runId = turn?.runId ?? state.runId;
     if (turn) {
       return {
+        ...(runId ? { runId } : {}),
+        ...(state.botName ? { botName: state.botName } : {}),
         ...(turn.generation !== undefined ? { generation: turn.generation } : {}),
         ...(turn.requestTag ? { requestTag: turn.requestTag } : {}),
         ...(turn.topic ? { topic: turn.topic } : {}),
@@ -626,6 +695,8 @@ export class SessionController {
       };
     }
     return {
+      ...(runId ? { runId } : {}),
+      ...(state.botName ? { botName: state.botName } : {}),
       generation: state.generation,
       topic: state.botmuxSessionId,
       sourceKeyHash: scoped.keyHash,
@@ -636,7 +707,8 @@ export class SessionController {
   }
 
   private reservationIdentityComplete(reservation: Reservation): boolean {
-    return reservation.generation !== undefined && reservation.requestTag !== undefined
+    return reservation.runId !== undefined && reservation.botName !== undefined
+      && reservation.generation !== undefined && reservation.requestTag !== undefined
       && reservation.topic !== undefined && reservation.sourceKeyHash !== undefined
       && reservation.sourceKind !== undefined && reservation.rulesHash !== undefined
       && reservation.root !== undefined;
@@ -648,11 +720,73 @@ export class SessionController {
     requireComplete = false,
   ): boolean {
     if (requireComplete && !this.reservationIdentityComplete(reservation)) return false;
-    for (const key of ['generation', 'requestTag', 'topic', 'sourceKeyHash', 'sourceKind', 'rulesHash', 'root'] as const) {
+    for (const key of ['runId', 'botName', 'generation', 'requestTag', 'topic', 'sourceKeyHash',
+      'sourceKind', 'rulesHash', 'root'] as const) {
       const wanted = expected[key];
       if (wanted !== undefined && reservation[key] !== wanted) return false;
     }
     return true;
+  }
+
+  /** Complete persisted identity of an original source turn for this session.
+   * Returns undefined when the persisted evidence does not determine it; a
+   * newer request's fields are never used to fill gaps. */
+  private sourceTurnReservationIdentity(state: SessionState, turnId: string): Partial<Reservation> | undefined {
+    const scoped = state.sourceScoped;
+    if (!scoped || !state.runId || !state.botName) return undefined;
+    const request = state.coordinatorRequests?.find((entry) => entry.turnId === turnId);
+    const turn = state.lastTurn?.turnId === turnId ? state.lastTurn : undefined;
+    const requestTag = request?.requestTag ?? turn?.requestTag;
+    const generation = request?.generation ?? turn?.generation;
+    const topic = request?.topic ?? turn?.topic;
+    const sourceKeyHash = request?.sourceKeyHash ?? turn?.sourceKeyHash;
+    if (!requestTag || generation === undefined || !topic || !sourceKeyHash) return undefined;
+    if (generation !== state.generation || topic !== state.botmuxSessionId
+      || sourceKeyHash !== scoped.keyHash) return undefined;
+    if (request?.runId !== undefined && request.runId !== state.runId) return undefined;
+    if (turn?.runId !== undefined && turn.runId !== state.runId) return undefined;
+    return {
+      runId: state.runId,
+      botName: state.botName,
+      generation,
+      requestTag,
+      topic,
+      sourceKeyHash,
+      sourceKind: scoped.kind,
+      rulesHash: scoped.rulesHash,
+      root: scoped.root,
+    };
+  }
+
+  private reservationMatchesSourceTurn(state: SessionState, reservation: Reservation, turnId: string): boolean {
+    const expected = this.sourceTurnReservationIdentity(state, turnId);
+    return Boolean(expected) && this.reservationIdentityMatches(reservation, expected!, true);
+  }
+
+  /** A crash-left reservation may be cleared by `final_ack` only when every
+   * persisted identity field matches this exact acknowledged turn. A changed,
+   * foreign or legacy reservation is never cleared by an acknowledgement. */
+  private reservationMatchesPendingFinal(
+    reservation: Reservation,
+    state: SessionState,
+    final: PendingFinalState,
+  ): boolean {
+    if (!state.sourceScoped) return false;
+    if (reservation.subject !== `botmux: turn ${final.turnId}`) return false;
+    if (final.messageId !== undefined && reservation.messageId !== undefined
+      && reservation.messageId !== final.messageId) return false;
+    const expected: Partial<Reservation> = {
+      runId: final.runId,
+      botName: final.botName,
+      generation: final.generation,
+      ...(final.requestTag ? { requestTag: final.requestTag } : {}),
+      topic: final.topic,
+      sourceKeyHash: final.sourceKeyHash,
+      sourceKind: state.sourceScoped.kind,
+      rulesHash: state.sourceScoped.rulesHash,
+      root: state.sourceScoped.root,
+    };
+    return this.reservationIdentityMatches(reservation, expected, true);
   }
 
   private sourceReservationMatchesTurn(
@@ -683,6 +817,7 @@ export class SessionController {
       && (pending.messageId === undefined || entry.messageId === pending.messageId));
     if (request) {
       sources.push({
+        ...(request.runId ? { runId: request.runId } : {}),
         ...(request.generation !== undefined ? { generation: request.generation } : {}),
         ...(request.requestTag ? { requestTag: request.requestTag } : {}),
         ...(request.topic ? { topic: request.topic } : {}),
@@ -691,19 +826,24 @@ export class SessionController {
     }
     const merged: Partial<Reservation> = {};
     for (const source of sources) {
-      for (const key of ['generation', 'requestTag', 'topic', 'sourceKeyHash', 'sourceKind', 'rulesHash', 'root'] as const) {
+      for (const key of ['runId', 'botName', 'generation', 'requestTag', 'topic', 'sourceKeyHash',
+        'sourceKind', 'rulesHash', 'root'] as const) {
         const value = source[key];
         if (value === undefined) continue;
         if (merged[key] !== undefined && merged[key] !== value) return undefined;
         (merged as Record<string, unknown>)[key] = value;
       }
     }
-    if (merged.generation === undefined || merged.requestTag === undefined
+    if (merged.runId === undefined || merged.botName === undefined || merged.generation === undefined
+      || merged.requestTag === undefined
       || merged.topic === undefined || merged.sourceKeyHash === undefined) return undefined;
+    if (merged.botName !== state.botName) return undefined;
     if (merged.sourceKind !== undefined && merged.sourceKind !== scoped.kind) return undefined;
     if (merged.rulesHash !== undefined && merged.rulesHash !== scoped.rulesHash) return undefined;
     if (merged.root !== undefined && merged.root !== scoped.root) return undefined;
     return {
+      runId: merged.runId,
+      botName: merged.botName,
       generation: merged.generation,
       requestTag: merged.requestTag,
       topic: merged.topic,
@@ -724,10 +864,21 @@ export class SessionController {
     contentHashValue?: string,
   ): boolean {
     return Boolean(state.sourceScoped)
+      && final.runId === state.runId
+      && final.botName === state.botName
       && final.generation === state.generation
       && final.topic === state.botmuxSessionId
       && final.sourceKeyHash === state.sourceScoped!.keyHash
       && (contentHashValue === undefined || final.contentHash === contentHashValue);
+  }
+
+  /** UTF-8 serialized size of one pending-final entry plus its JSON separator. */
+  private pendingFinalWireBytes(final: { turnId: string; content: string }): number {
+    return Buffer.byteLength(JSON.stringify({ turnId: final.turnId, content: final.content }), 'utf8') + 1;
+  }
+
+  private pendingFinalFitsWire(final: { turnId: string; content: string }): boolean {
+    return this.pendingFinalWireBytes(final) <= MAX_LINE_BYTES - READY_ENVELOPE_RESERVE_BYTES;
   }
 
   private rememberPendingFinal(
@@ -735,13 +886,16 @@ export class SessionController {
     turn: NonNullable<SessionState['lastTurn']>,
     content: string,
   ): PendingFinalState {
-    if (!state.sourceScoped || turn.generation === undefined || !turn.topic || !turn.sourceKeyHash) {
+    if (!state.sourceScoped || !state.runId || !state.botName || turn.generation === undefined
+      || !turn.topic || !turn.sourceKeyHash) {
       throw new BridgeError(ErrorCodes.state_mismatch,
         'source-scoped turn has no exact persisted identity for its terminal outcome');
     }
     const final: PendingFinalState = {
       turnId: turn.turnId,
       content,
+      runId: state.runId,
+      botName: state.botName,
       generation: turn.generation,
       contentHash: turn.contentHash,
       ...(turn.requestTag ? { requestTag: turn.requestTag } : {}),
@@ -751,7 +905,19 @@ export class SessionController {
       sourceKeyHash: turn.sourceKeyHash,
     };
     const existing = state.pendingFinals?.filter((entry) => entry.turnId !== final.turnId) ?? [];
-    state.pendingFinals = [...existing, final].slice(-4);
+    if (existing.length >= MAX_PENDING_FINALS) {
+      // Never evict an unacknowledged outcome: fail closed and keep the turn
+      // waiting so the original retry can settle once the host acknowledges.
+      throw new BridgeError(ErrorCodes.busy,
+        `unacknowledged terminal outcomes are retained (${existing.length}/${MAX_PENDING_FINALS}); wait for the host final_ack before settling another turn`,
+        { status: 'ambiguous', retryable: true });
+    }
+    if (!this.pendingFinalFitsWire(final)) {
+      throw new BridgeError(ErrorCodes.busy,
+        'the terminal outcome exceeds the pinned host serialized line limit and cannot be retained',
+        { status: 'ambiguous', retryable: false });
+    }
+    state.pendingFinals = [...existing, final];
     return final;
   }
 
@@ -1996,6 +2162,7 @@ export class SessionController {
           || !request || request.contentHash !== hash
           || !pendingFinal.messageId || request.messageId !== pendingFinal.messageId
           || !pendingFinal.requestTag || request.requestTag !== pendingFinal.requestTag
+          || (request.runId !== undefined && request.runId !== pendingFinal.runId)
           || request.generation !== pendingFinal.generation
           || request.topic !== pendingFinal.topic
           || request.sourceKeyHash !== pendingFinal.sourceKeyHash) {
@@ -2026,6 +2193,19 @@ export class SessionController {
         this.deps.emit(statusEvent(requestId, 'busy', this.toBackendState(state)));
         this.deps.emit(finalEvent(turnId, pendingFinal.content, this.toBackendState(state)));
         this.deps.logger.info('replayed the retained source-scoped final for the exact original turn', { turnId });
+        return;
+      }
+      // Never start work whose terminal outcome could not be retained: the
+      // host accepts at most four unacknowledged `pendingFinals` and the
+      // bridge never evicts one to make room.
+      const retained = state.pendingFinals?.length ?? 0;
+      if (retained >= MAX_PENDING_FINALS) {
+        this.fail({
+          requestId, turnId, code: 'busy',
+          message: `unacknowledged source-scoped terminal outcomes are retained (${retained}/${MAX_PENDING_FINALS}); wait for the host final_ack before starting another turn`,
+          status: 'ambiguous',
+          retryable: true,
+        });
         return;
       }
     }
@@ -2101,6 +2281,7 @@ export class SessionController {
         requestTag: randomUUID(),
         protocolVersion: 1,
         ...(state.sourceScoped ? {
+          runId: state.runId,
           generation: state.generation,
           topic: state.botmuxSessionId,
           sourceKeyHash: state.sourceScoped.keyHash,
@@ -2311,7 +2492,9 @@ export class SessionController {
       return { ok: false, reason: 'question source lineage does not match the configured source route' };
     }
     if (expectedReservation) {
-      if (expectedReservation.generation !== identity.generation
+      if (expectedReservation.runId !== identity.runId
+        || expectedReservation.botName !== state.botName
+        || expectedReservation.generation !== identity.generation
         || expectedReservation.requestTag !== identity.requestTag
         || expectedReservation.topic !== identity.topic
         || expectedReservation.sourceKeyHash !== state.sourceScoped.keyHash
@@ -2320,7 +2503,8 @@ export class SessionController {
         || expectedReservation.root !== state.sourceScoped.root) {
         return { ok: false, reason: 'question identity does not match the persisted reservation and source binding' };
       }
-    } else if (state.generation !== identity.generation || state.botmuxSessionId !== identity.topic) {
+    } else if (state.generation !== identity.generation || state.botmuxSessionId !== identity.topic
+      || state.runId !== identity.runId) {
       return { ok: false, reason: 'question generation or topic does not match the frozen source session' };
     }
     const bindingFailure = (): string | undefined => {
@@ -2457,10 +2641,18 @@ export class SessionController {
       if (reason) return { ok: false, reason };
     }
 
-    // Final observation boundary: re-read every independent source of work,
-    // then take one full strict inbox snapshot. The decision below is
-    // synchronous after that snapshot; no claim is made about events arriving
-    // after this defined settlement boundary.
+    // Supported settlement boundary: the start of this final observation pass.
+    // The first pass above established the initial state; this pass re-reads
+    // the complete Run task list, native show/read and then takes one strict
+    // full-inbox snapshot, and the decision below is synchronous after that
+    // snapshot. Every event that existed when this pass started is observed by
+    // it. Events arriving while the pass runs are observed only if they happen
+    // before the corresponding read: the final inbox snapshot still catches a
+    // formal reply, Item binding or handoff that arrives during the task/native
+    // reads. Task or native work that appears after its final task/native read
+    // and before the inbox snapshot, and any event arriving after the inbox
+    // snapshot, is outside the supported boundary; Orca has no atomic
+    // cross-API snapshot.
     for (const step of [readTasks, readShow, readTranscript]) {
       const reason = await step();
       if (reason) return { ok: false, reason };
@@ -2542,6 +2734,8 @@ export class SessionController {
     if (pendingFinal) {
       if (!this.pendingFinalMatchesState(state, pendingFinal)
         || (pending.messageId !== undefined && pendingFinal.messageId !== pending.messageId)
+        || pendingFinal.runId !== identityExpectation.runId
+        || pendingFinal.botName !== identityExpectation.botName
         || pendingFinal.generation !== identityExpectation.generation
         || pendingFinal.topic !== identityExpectation.topic
         || pendingFinal.sourceKeyHash !== identityExpectation.sourceKeyHash
@@ -2695,6 +2889,7 @@ export class SessionController {
             const identity = this.resolveReservationIdentity(state, pending, turnId);
             if (final && identity && this.pendingFinalMatchesState(state, final)
               && (pending.messageId === undefined || final.messageId === pending.messageId)
+              && final.runId === identity.runId && final.botName === identity.botName
               && final.generation === identity.generation && final.requestTag === identity.requestTag
               && final.topic === identity.topic && final.sourceKeyHash === identity.sourceKeyHash) {
               this.assertSourceBinding(state);
@@ -2723,8 +2918,9 @@ export class SessionController {
             // foreign reservation falls through to exact identity
             // reconciliation and otherwise fails closed. A target handoff
             // reservation carries the source turn's identity, not this chat's.
-            const exactIdentity = !state.sourceScoped || !turnIdFromCoordinatorSubject(pending.subject)
-              || this.reservationIdentityMatches(pending, this.sourceReservationIdentity(state), true);
+            const pendingTurnId = turnIdFromCoordinatorSubject(pending.subject);
+            const exactIdentity = !state.sourceScoped || !pendingTurnId
+              || this.reservationMatchesSourceTurn(state, pending, pendingTurnId);
             if (exactIdentity) {
               if (state.sourceScoped) this.assertSourceBinding(state);
               lock.clear();
@@ -2885,6 +3081,7 @@ export class SessionController {
         turnId, messageId, contentHash: turn.contentHash,
         displayText: cleanQuestionBody(content).slice(0, 8000),
         ...(state.sourceScoped ? {
+          ...(state.runId ? { runId: state.runId } : {}),
           generation: state.generation,
           ...(turn.requestTag ? { requestTag: turn.requestTag } : {}),
           topic: state.botmuxSessionId,

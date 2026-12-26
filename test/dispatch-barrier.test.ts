@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { appendFileSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
@@ -117,6 +117,22 @@ test('an inherited dispatch trace role is cleared when no trace role is supplied
     .filter((record) => record.phase === 'spawn' || record.phase === 'start' || record.phase === 'end');
   assert.equal(records.length, 3);
   assert.deepEqual(new Set(records.map((record) => record.role)), new Set(['agent-read']));
+});
+
+test('an inherited dispatch trace role is cleared even when no dispatch log is configured', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'barrier-role-'));
+  const echo = join(dir, 'echo-orca.sh');
+  writeFileSync(echo, '#!/bin/sh\nprintf \'{"ok":true,"result":{"role":"%s"}}\\n\' "${ORCA_BRIDGE_DISPATCH_ROLE:-null}"\n');
+  chmodSync(echo, 0o755);
+  const cli = new OrcaCli({
+    bin: echo,
+    timeoutMs: 5000,
+    logger: new Logger('error'),
+    env: { ...process.env, ORCA_BRIDGE_DISPATCH_ROLE: 'terminal-screen' },
+  });
+  const result = await cli.run(['agent', 'read', 'chat-1']);
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.result, { role: 'null' });
 });
 
 test('barrier classifies wrapper-first post-final records by their forwarded trace role', async () => {

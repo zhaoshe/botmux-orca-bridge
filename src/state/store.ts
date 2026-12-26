@@ -38,6 +38,7 @@ export interface CoordinatorRequestEntry {
   contentHash: string;
   displayText: string;
   /** Exact source-turn identity captured when the question was submitted. */
+  runId?: string;
   generation?: number;
   requestTag?: string;
   topic?: string;
@@ -62,6 +63,7 @@ export interface LastTurn {
   coordinatorDispatchAttempt?: number;
   sourceHandoff?: SourceHandoffState;
   /** Exact source-turn identity captured at turn creation. */
+  runId?: string;
   generation?: number;
   topic?: string;
   sourceKeyHash?: string;
@@ -76,6 +78,9 @@ export interface LastTurn {
 export interface PendingFinalState {
   turnId: string;
   content: string;
+  /** Exact original source-turn identity retained with the outcome. */
+  runId: string;
+  botName: string;
   generation: number;
   contentHash: string;
   requestTag?: string;
@@ -272,6 +277,11 @@ function validateState(value: unknown): SessionState {
       && (!Number.isSafeInteger(turnGeneration) || Number(turnGeneration) < 1)) {
       throw new BridgeError(ErrorCodes.state_corrupt, 'lastTurn has invalid source generation');
     }
+    const turnRunId = typeof turn.runId === 'string' && turn.runId.length > 0 && turn.runId.length <= 256
+      ? turn.runId : undefined;
+    if (turn.runId !== undefined && !turnRunId) {
+      throw new BridgeError(ErrorCodes.state_corrupt, 'lastTurn has invalid source run id');
+    }
     const turnTopic = typeof turn.topic === 'string' && turn.topic.length > 0 ? turn.topic : undefined;
     if (turn.topic !== undefined && !turnTopic) {
       throw new BridgeError(ErrorCodes.state_corrupt, 'lastTurn has invalid source topic');
@@ -298,6 +308,7 @@ function validateState(value: unknown): SessionState {
       ...(turn.coordinatorDisplay !== undefined ? { coordinatorDisplay: turn.coordinatorDisplay as CoordinatorDisplayEntry[] } : {}),
       ...(turn.coordinatorDispatchAttempt !== undefined ? { coordinatorDispatchAttempt: Number(turn.coordinatorDispatchAttempt) } : {}),
       ...(sourceHandoff ? { sourceHandoff } : {}),
+      ...(turnRunId ? { runId: turnRunId } : {}),
       ...(turnGeneration !== undefined ? { generation: Number(turnGeneration) } : {}),
       ...(turnTopic ? { topic: turnTopic } : {}),
       ...(turnSourceKeyHash ? { sourceKeyHash: turnSourceKeyHash } : {}),
@@ -316,6 +327,8 @@ function validateState(value: unknown): SessionState {
       const final = value as Record<string, unknown>;
       if (typeof final.turnId !== 'string' || final.turnId.length === 0 || final.turnId.length > 256
         || typeof final.content !== 'string' || Buffer.byteLength(final.content, 'utf8') > 4 * 1024 * 1024
+        || typeof final.runId !== 'string' || final.runId.length === 0 || final.runId.length > 256
+        || typeof final.botName !== 'string' || final.botName.length === 0 || final.botName.length > 256
         || !Number.isSafeInteger(final.generation) || Number(final.generation) < 1
         || typeof final.contentHash !== 'string' || !/^[a-f0-9]{32}$/.test(final.contentHash)
         || typeof final.topic !== 'string' || final.topic.length === 0 || final.topic.length > 256
@@ -333,6 +346,8 @@ function validateState(value: unknown): SessionState {
       return {
         turnId: final.turnId,
         content: final.content,
+        runId: final.runId,
+        botName: final.botName,
         generation: Number(final.generation),
         contentHash: final.contentHash,
         topic: final.topic,
@@ -425,6 +440,11 @@ function validateState(value: unknown): SessionState {
       throw new BridgeError(ErrorCodes.state_corrupt, 'invalid coordinator request inventory');
     }
     state.coordinatorRequests = raw.coordinatorRequests.map((entry: Record<string, unknown>) => {
+      const identityRunId = entry.runId;
+      if (identityRunId !== undefined
+        && (typeof identityRunId !== 'string' || identityRunId.length === 0 || identityRunId.length > 256)) {
+        throw new BridgeError(ErrorCodes.state_corrupt, 'invalid coordinator request run id');
+      }
       const identityGeneration = entry.generation;
       if (identityGeneration !== undefined
         && (!Number.isSafeInteger(identityGeneration) || Number(identityGeneration) < 1)) {
@@ -445,6 +465,7 @@ function validateState(value: unknown): SessionState {
         throw new BridgeError(ErrorCodes.state_corrupt, 'invalid coordinator request source key hash');
       }
       const identity = {
+        ...(typeof identityRunId === 'string' ? { runId: identityRunId } : {}),
         ...(identityGeneration !== undefined ? { generation: Number(identityGeneration) } : {}),
         ...(typeof identityTopic === 'string' ? { topic: identityTopic } : {}),
         ...(typeof identityRequestTag === 'string' ? { requestTag: identityRequestTag } : {}),

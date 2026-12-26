@@ -57,10 +57,8 @@ export class OrcaCli {
       // The wrapper writes its own start/end records. Pass the test-only trace
       // role through so a wrapper record that lands before the parent spawn
       // record cannot be misclassified as an unlabelled agent-read poll.
-      if (dispatchLog) {
-        if (options?.traceRole) env.ORCA_BRIDGE_DISPATCH_ROLE = options.traceRole;
-        else delete env.ORCA_BRIDGE_DISPATCH_ROLE;
-      }
+      if (dispatchLog && options?.traceRole) env.ORCA_BRIDGE_DISPATCH_ROLE = options.traceRole;
+      else delete env.ORCA_BRIDGE_DISPATCH_ROLE;
       const child = spawn(this.options.bin, fullArgs, {
         cwd: options?.cwd,
         env,

@@ -14,13 +14,21 @@ const args = process.argv.slice(2).filter((arg) => arg !== '--json');
 const blockRole = process.env.FAKE_ORCA_BLOCK_ROLE;
 const blockUntil = process.env.FAKE_ORCA_BLOCK_UNTIL_FILE;
 const blockAbort = process.env.FAKE_ORCA_BLOCK_ABORT_FILE;
+const blockCall = Number(process.env.FAKE_ORCA_BLOCK_CALL ?? '1');
 if (blockRole && blockUntil && matchesBlockRole(args, blockRole)) {
-  if (process.env.FAKE_ORCA_BLOCK_READY_FILE) {
-    writeFileSync(process.env.FAKE_ORCA_BLOCK_READY_FILE, String(process.pid));
-  }
-  while (!existsSync(blockUntil)) {
-    if (blockAbort && existsSync(blockAbort)) process.exit(1);
-    sleepSync(10);
+  const counterPath = `${worldPath}.blockcount`;
+  let blockCount = 0;
+  try { blockCount = Number(readFileSync(counterPath, 'utf8')) || 0; } catch { /* first call */ }
+  blockCount += 1;
+  writeFileSync(counterPath, String(blockCount));
+  if (blockCount === blockCall) {
+    if (process.env.FAKE_ORCA_BLOCK_READY_FILE) {
+      writeFileSync(process.env.FAKE_ORCA_BLOCK_READY_FILE, String(process.pid));
+    }
+    while (!existsSync(blockUntil)) {
+      if (blockAbort && existsSync(blockAbort)) process.exit(1);
+      sleepSync(10);
+    }
   }
 }
 // The provider may run a turn and a cancel at the same time, so every
@@ -757,6 +765,8 @@ function dispatch(args, world) {
     const handoff = chatArg === 'new' ? undefined : parseHandoffEnvelope(body);
     const replyBody = (type === 'handoff' ? process.env.FAKE_ORCA_HANDOFF_REPLY_TEXT : undefined)
       ?? (chatArg !== 'new' ? process.env.FAKE_ORCA_TURN_REPLY_TEXT : undefined)
+      ?? (chatArg !== 'new' && process.env.FAKE_ORCA_TURN_REPLY_FILE
+        ? readFileSync(process.env.FAKE_ORCA_TURN_REPLY_FILE, 'utf8') : undefined)
       ?? process.env.FAKE_ORCA_BOT_REPLY_TEXT
       ?? (process.env.FAKE_ORCA_BOT_REPLY_ECHO === '1' ? `Echo: ${body}` : 'pong');
     const coordinator = chatArg === 'new' ? undefined : parseBotChatProtocol(body, 'botmux_coordinator_progress');
