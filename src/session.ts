@@ -41,7 +41,14 @@ import {
   turnCotEvent,
   capabilitiesFor,
 } from './protocol/validate.js';
-import type { BackendState, Command, Event, TrustedCaller } from './protocol/types.js';
+import {
+  FINAL_ACK_CAPABILITY,
+  MAX_LINE_BYTES,
+  type BackendState,
+  type Command,
+  type Event,
+  type TrustedCaller,
+} from './protocol/types.js';
 import {
   BotChatProgressTracker,
   BotChatToolTracker,
@@ -57,7 +64,14 @@ import {
   type BotChatProgressState,
   type BotChatTurnProtocol,
 } from './bot-chat-protocol.js';
-import { contentHash, type CoordinatorRequestEntry, type SessionState, type SourceHandoffState, type SourceScopedState } from './state/store.js';
+import {
+  contentHash,
+  type CoordinatorRequestEntry,
+  type PendingFinalState,
+  type SessionState,
+  type SourceHandoffState,
+  type SourceScopedState,
+} from './state/store.js';
 import { SourceBindingStore, type SourceBinding } from './state/source-bindings.js';
 import { CoordinatorLock, type Reservation } from './state/coordinator-lock.js';
 import { OperationLock } from './state/operation-lock.js';
@@ -65,6 +79,17 @@ import { classifyHandoff, handoffDeliveryLabel } from './state/handoff-recovery.
 import { coordinatorReply, coordinatorTurnBody, formalReply, renderCoordinatorScreen } from './coordinator.js';
 import { COORDINATOR_PROGRESS_LIMIT, coordinatorProgress, formatCoordinatorProgress } from './coordinator-progress.js';
 import { bindingMatches, formatCoordinatorItem, hasItemBindMail, itemBindingFromMail, itemLabel, itemStateLabel, itemStatus, itemUpdates, verifyItemOwner, type CoordinatorItemBinding, type ItemSnapshot } from './coordinator-item.js';
+import {
+  BOTMUX_NOTHING_TO_SEND_SENTINEL,
+  findCoordinatorQuestionIdentity,
+  hasSourceHandoffMail,
+  hasNativeNoReplyFinal,
+  isCorrelatedEndedWithoutAnswer,
+  isEmptyRunTaskList,
+  turnIdFromCoordinatorSubject,
+  type CoordinatorQuestionExpectation,
+  type CoordinatorQuestionIdentity,
+} from './coordinator-silence.js';
 import { publicCoordinatorSummary } from './coordinator-display.js';
 import {
   cleanQuestionBody,
@@ -77,6 +102,30 @@ import {
 } from './transcript.js';
 
 const execFileAsync = promisify(execFile);
+const SILENT_COMPLETION = Symbol('silent-completion');
+type BotChatReply = string | typeof SILENT_COMPLETION;
+type NativeSilentProof =
+  | { ok: true; finalInbox: OrchestrationMail[] }
+  | { ok: false; reason: string; formalReply?: string };
+
+interface SourceTurnIdentity {
+  runId: string;
+  botName: string;
+  generation: number;
+  requestTag: string;
+  topic: string;
+  sourceKeyHash: string;
+  sourceKind: SourceKind;
+  rulesHash: string;
+  root: string;
+}
+
+/** Pinned host bound on one `ready.pendingFinals` frame. Unacknowledged
+ * terminal outcomes are never evicted to make room: a new turn is refused
+ * until the host acknowledges one. */
+const MAX_PENDING_FINALS = 4;
+/** Reserve room for the `ready` envelope inside the host's per-line limit. */
+const READY_ENVELOPE_RESERVE_BYTES = 128 * 1024;
 // Only the shipped 52fc367 bundle is eligible for this in-place rules update.
 const PREVIOUS_COORDINATOR_RULES_HASH = 'ce5f1da7cd2fadebe4f235bccc186e80d6ff021b057e24b7ba4282d3c2b146ad';
 const DEPLOYED_COORDINATOR_RULES_HASH = '704d61c7fd54b327a5c8aa72504b07e1562e93d44fe7539c9e536547d37fd0d5';
@@ -118,6 +167,10 @@ export interface SessionControllerDeps {
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 function slugFor(sessionId: string, generation = 1): string {
@@ -233,6 +286,7 @@ export class SessionController {
       case 'hello': return this.onHello(command);
       case 'start': return this.onStart(command.requestId, command.sessionId, command.cwd);
       case 'resume': return this.onResume(command);
+      case 'final_ack': return this.onFinalAck(command);
       case 'turn': return this.onTurn(command.requestId, command.turnId, command.content, command.trustedCaller, command.dispatchAttempt);
       case 'cancel': return this.onCancel(command.requestId);
       case 'detach': return this.onDetach(command.requestId);
@@ -243,6 +297,30 @@ export class SessionController {
 
   private save(state: SessionState): void {
     this.deps.store.save(state);
+  }
+
+  /** Ready carries unconfirmed finals only for source-scoped bot-chat mode,
+   * where the provider advertises the pinned host's `final_ack` contract. */
+  private emitReady(requestId: string, state: SessionState, recoveredTurn?: { turnId: string; generation: number }): void {
+    if (!state.sourceScoped || (state.pendingFinals?.length ?? 0) === 0) {
+      this.deps.emit(readyEvent(requestId, this.toBackendState(state), recoveredTurn));
+      return;
+    }
+    // The host accepts one to four `pendingFinals` entries on one `ready`
+    // line. Offer the oldest entries whose serialized UTF-8 form (including
+    // JSON escaping and the ready envelope) stays inside the host line limit;
+    // anything left over stays retained and is offered after the next ack.
+    const base = readyEvent(requestId, this.toBackendState(state), recoveredTurn);
+    const offered: Array<{ turnId: string; content: string }> = [];
+    for (const final of (state.pendingFinals ?? []).slice(0, MAX_PENDING_FINALS)) {
+      const candidate = [...offered, { turnId: final.turnId, content: final.content }];
+      const lineBytes = Buffer.byteLength(JSON.stringify({ ...base, pendingFinals: candidate }), 'utf8') + 1;
+      if (lineBytes > MAX_LINE_BYTES) continue;
+      offered.push({ turnId: final.turnId, content: final.content });
+    }
+    this.deps.emit(offered.length > 0
+      ? readyEvent(requestId, this.toBackendState(state), recoveredTurn, offered)
+      : base);
   }
 
   private clearBotChatProgressState(turnId: string): void {
@@ -330,11 +408,87 @@ export class SessionController {
 
   private onHello(command: Extract<Command, { type: 'hello' }>): void {
     const capabilities = capabilitiesFor(this.deps.config.surface, this.deps.config.target);
+    if (this.deps.config.target === 'bot-chat' && this.deps.config.sourceScoped
+      && !capabilities.includes(FINAL_ACK_CAPABILITY)) {
+      capabilities.push(FINAL_ACK_CAPABILITY);
+    }
     const missing = command.requiredCapabilities.filter((capability) => !capabilities.includes(capability));
     if (missing.length > 0) {
       this.deps.logger.warn('host requires capabilities this provider does not advertise', { missing });
     }
     this.deps.emit(helloEvent(command.requestId, capabilities));
+  }
+
+  private async onFinalAck(command: Extract<Command, { type: 'final_ack' }>): Promise<void> {
+    const state = this.state;
+    const acknowledged = state?.pendingFinals?.find((final) => final.turnId === command.turnId);
+    if (!state || !state.sourceScoped || !acknowledged) {
+      // Unknown, stale, repeated or non-source-scoped acknowledgement: idempotent.
+      this.deps.emit(statusEvent(command.requestId, state?.status ?? 'ready',
+        state ? this.toBackendState(state) : undefined));
+      return;
+    }
+    if (!this.pendingFinalMatchesState(state, acknowledged)) {
+      // The retained outcome no longer belongs to this frozen source session;
+      // never clear anything from a stale acknowledgement.
+      this.deps.emit(statusEvent(command.requestId, state.status, this.toBackendState(state)));
+      return;
+    }
+    // Reconcile a crash-left chat reservation only when every persisted
+    // identity field matches this exact acknowledged turn. If the lock cannot
+    // be taken, keep the retained outcome and report a retryable failure so
+    // the next `ready` re-offers it instead of reporting success with a lost
+    // result.
+    let reservationSettled = true;
+    if (state.chatId) {
+      const deadline = Math.min(this.turnLockDeadline(), Date.now() + 5000);
+      let sourceUnlock: (() => void) | undefined;
+      let chatUnlock: (() => void) | undefined;
+      try {
+        sourceUnlock = await this.sourceOperationLock(state.sourceScoped.keyHash).acquire(deadline);
+        const chatLock = this.coordinatorChatLock(state.chatId);
+        chatUnlock = await chatLock.acquire(deadline);
+        const reservation = chatLock.read();
+        if (reservation && this.reservationMatchesPendingFinal(reservation, state, acknowledged)) {
+          chatLock.clear();
+        }
+      } catch (error) {
+        reservationSettled = false;
+        this.deps.logger.warn('could not reconcile the acknowledged source reservation; retaining the terminal outcome', {
+          turnId: command.turnId, message: errorText(error),
+        });
+      } finally {
+        chatUnlock?.();
+        sourceUnlock?.();
+      }
+    }
+    if (!reservationSettled) {
+      this.fail({
+        requestId: command.requestId,
+        turnId: command.turnId,
+        code: 'busy',
+        message: 'the acknowledged source reservation could not be reconciled yet; the terminal outcome is retained for the next ready',
+        status: 'ambiguous',
+        retryable: true,
+      });
+      return;
+    }
+    let changed = false;
+    // Clear only the matching original turn; another active turn's state and
+    // reservation stay untouched, and an acknowledged turn can never re-emit.
+    if (state.lastTurn?.turnId === command.turnId && this.activeTurn?.turnId !== command.turnId) {
+      delete state.lastTurn;
+      if (state.status === 'busy') state.status = 'ready';
+      changed = true;
+    }
+    const remaining = (state.pendingFinals ?? []).filter((final) => final.turnId !== command.turnId);
+    if (remaining.length !== (state.pendingFinals?.length ?? 0)) {
+      if (remaining.length > 0) state.pendingFinals = remaining;
+      else delete state.pendingFinals;
+      changed = true;
+    }
+    if (changed) this.save(state);
+    this.deps.emit(statusEvent(command.requestId, state.status, this.toBackendState(state)));
   }
 
   // ---------------------------------------------------------------- start
@@ -518,6 +672,253 @@ export class SessionController {
       throw new BridgeError(ErrorCodes.source_mismatch, 'another source binding claims this conversation');
     }
     return own;
+  }
+
+  private sourceReservationIdentity(
+    state: SessionState,
+    turn?: SessionState['lastTurn'],
+  ): Partial<Reservation> {
+    const scoped = state.sourceScoped;
+    if (!scoped) return {};
+    const runId = turn?.runId ?? state.runId;
+    if (turn) {
+      return {
+        ...(runId ? { runId } : {}),
+        ...(state.botName ? { botName: state.botName } : {}),
+        ...(turn.generation !== undefined ? { generation: turn.generation } : {}),
+        ...(turn.requestTag ? { requestTag: turn.requestTag } : {}),
+        ...(turn.topic ? { topic: turn.topic } : {}),
+        ...(turn.sourceKeyHash ? { sourceKeyHash: turn.sourceKeyHash } : {}),
+        sourceKind: scoped.kind,
+        rulesHash: scoped.rulesHash,
+        root: scoped.root,
+      };
+    }
+    return {
+      ...(runId ? { runId } : {}),
+      ...(state.botName ? { botName: state.botName } : {}),
+      generation: state.generation,
+      topic: state.botmuxSessionId,
+      sourceKeyHash: scoped.keyHash,
+      sourceKind: scoped.kind,
+      rulesHash: scoped.rulesHash,
+      root: scoped.root,
+    };
+  }
+
+  private reservationIdentityComplete(reservation: Reservation): boolean {
+    return reservation.runId !== undefined && reservation.botName !== undefined
+      && reservation.generation !== undefined && reservation.requestTag !== undefined
+      && reservation.topic !== undefined && reservation.sourceKeyHash !== undefined
+      && reservation.sourceKind !== undefined && reservation.rulesHash !== undefined
+      && reservation.root !== undefined;
+  }
+
+  private reservationIdentityMatches(
+    reservation: Reservation,
+    expected: Partial<Reservation>,
+    requireComplete = false,
+  ): boolean {
+    if (requireComplete && !this.reservationIdentityComplete(reservation)) return false;
+    for (const key of ['runId', 'botName', 'generation', 'requestTag', 'topic', 'sourceKeyHash',
+      'sourceKind', 'rulesHash', 'root'] as const) {
+      const wanted = expected[key];
+      if (wanted !== undefined && reservation[key] !== wanted) return false;
+    }
+    return true;
+  }
+
+  /** Complete persisted identity of an original source turn for this session.
+   * Returns undefined when the persisted evidence does not determine it; a
+   * newer request's fields are never used to fill gaps. */
+  private sourceTurnReservationIdentity(state: SessionState, turnId: string): Partial<Reservation> | undefined {
+    const scoped = state.sourceScoped;
+    if (!scoped || !state.runId || !state.botName) return undefined;
+    const request = state.coordinatorRequests?.find((entry) => entry.turnId === turnId);
+    const turn = state.lastTurn?.turnId === turnId ? state.lastTurn : undefined;
+    const requestTag = request?.requestTag ?? turn?.requestTag;
+    const generation = request?.generation ?? turn?.generation;
+    const topic = request?.topic ?? turn?.topic;
+    const sourceKeyHash = request?.sourceKeyHash ?? turn?.sourceKeyHash;
+    if (!requestTag || generation === undefined || !topic || !sourceKeyHash) return undefined;
+    if (generation !== state.generation || topic !== state.botmuxSessionId
+      || sourceKeyHash !== scoped.keyHash) return undefined;
+    if (request?.runId !== undefined && request.runId !== state.runId) return undefined;
+    if (turn?.runId !== undefined && turn.runId !== state.runId) return undefined;
+    return {
+      runId: state.runId,
+      botName: state.botName,
+      generation,
+      requestTag,
+      topic,
+      sourceKeyHash,
+      sourceKind: scoped.kind,
+      rulesHash: scoped.rulesHash,
+      root: scoped.root,
+    };
+  }
+
+  private reservationMatchesSourceTurn(state: SessionState, reservation: Reservation, turnId: string): boolean {
+    const expected = this.sourceTurnReservationIdentity(state, turnId);
+    return Boolean(expected) && this.reservationIdentityMatches(reservation, expected!, true);
+  }
+
+  /** A crash-left reservation may be cleared by `final_ack` only when every
+   * persisted identity field matches this exact acknowledged turn. A changed,
+   * foreign or legacy reservation is never cleared by an acknowledgement. */
+  private reservationMatchesPendingFinal(
+    reservation: Reservation,
+    state: SessionState,
+    final: PendingFinalState,
+  ): boolean {
+    if (!state.sourceScoped) return false;
+    if (reservation.subject !== `botmux: turn ${final.turnId}`) return false;
+    if (final.messageId !== undefined && reservation.messageId !== undefined
+      && reservation.messageId !== final.messageId) return false;
+    const expected: Partial<Reservation> = {
+      runId: final.runId,
+      botName: final.botName,
+      generation: final.generation,
+      ...(final.requestTag ? { requestTag: final.requestTag } : {}),
+      topic: final.topic,
+      sourceKeyHash: final.sourceKeyHash,
+      sourceKind: state.sourceScoped.kind,
+      rulesHash: state.sourceScoped.rulesHash,
+      root: state.sourceScoped.root,
+    };
+    return this.reservationIdentityMatches(reservation, expected, true);
+  }
+
+  private sourceReservationMatchesTurn(
+    reservation: Reservation,
+    state: SessionState,
+    turn: NonNullable<SessionState['lastTurn']>,
+  ): boolean {
+    return this.reservationIdentityMatches(reservation, this.sourceReservationIdentity(state, turn), true);
+  }
+
+  /** Recover the exact source-turn identity for an old reservation only from
+   * persisted bridge evidence; never infer it from a newer request. */
+  private resolveReservationIdentity(
+    state: SessionState,
+    pending: Reservation,
+    turnId: string,
+    prior?: NonNullable<SessionState['lastTurn']>,
+  ): SourceTurnIdentity | undefined {
+    const scoped = state.sourceScoped;
+    if (!scoped) return undefined;
+    const sources: Array<Partial<Reservation>> = [];
+    sources.push(pending);
+    if (prior && prior.turnId === turnId
+      && (pending.messageId === undefined || prior.messageId === undefined || prior.messageId === pending.messageId)) {
+      sources.push(this.sourceReservationIdentity(state, prior));
+    }
+    const request = state.coordinatorRequests?.find((entry) => entry.turnId === turnId
+      && (pending.messageId === undefined || entry.messageId === pending.messageId));
+    if (request) {
+      sources.push({
+        ...(request.runId ? { runId: request.runId } : {}),
+        ...(request.generation !== undefined ? { generation: request.generation } : {}),
+        ...(request.requestTag ? { requestTag: request.requestTag } : {}),
+        ...(request.topic ? { topic: request.topic } : {}),
+        ...(request.sourceKeyHash ? { sourceKeyHash: request.sourceKeyHash } : {}),
+      });
+    }
+    const merged: Partial<Reservation> = {};
+    for (const source of sources) {
+      for (const key of ['runId', 'botName', 'generation', 'requestTag', 'topic', 'sourceKeyHash',
+        'sourceKind', 'rulesHash', 'root'] as const) {
+        const value = source[key];
+        if (value === undefined) continue;
+        if (merged[key] !== undefined && merged[key] !== value) return undefined;
+        (merged as Record<string, unknown>)[key] = value;
+      }
+    }
+    if (merged.runId === undefined || merged.botName === undefined || merged.generation === undefined
+      || merged.requestTag === undefined
+      || merged.topic === undefined || merged.sourceKeyHash === undefined) return undefined;
+    if (merged.botName !== state.botName) return undefined;
+    if (merged.sourceKind !== undefined && merged.sourceKind !== scoped.kind) return undefined;
+    if (merged.rulesHash !== undefined && merged.rulesHash !== scoped.rulesHash) return undefined;
+    if (merged.root !== undefined && merged.root !== scoped.root) return undefined;
+    return {
+      runId: merged.runId,
+      botName: merged.botName,
+      generation: merged.generation,
+      requestTag: merged.requestTag,
+      topic: merged.topic,
+      sourceKeyHash: merged.sourceKeyHash,
+      sourceKind: scoped.kind,
+      rulesHash: scoped.rulesHash,
+      root: scoped.root,
+    };
+  }
+
+  private pendingFinalForTurn(state: SessionState, turnId: string): PendingFinalState | undefined {
+    return state.pendingFinals?.find((final) => final.turnId === turnId);
+  }
+
+  private pendingFinalMatchesState(
+    state: SessionState,
+    final: PendingFinalState,
+    contentHashValue?: string,
+  ): boolean {
+    return Boolean(state.sourceScoped)
+      && final.runId === state.runId
+      && final.botName === state.botName
+      && final.generation === state.generation
+      && final.topic === state.botmuxSessionId
+      && final.sourceKeyHash === state.sourceScoped!.keyHash
+      && (contentHashValue === undefined || final.contentHash === contentHashValue);
+  }
+
+  /** UTF-8 serialized size of one pending-final entry plus its JSON separator. */
+  private pendingFinalWireBytes(final: { turnId: string; content: string }): number {
+    return Buffer.byteLength(JSON.stringify({ turnId: final.turnId, content: final.content }), 'utf8') + 1;
+  }
+
+  private pendingFinalFitsWire(final: { turnId: string; content: string }): boolean {
+    return this.pendingFinalWireBytes(final) <= MAX_LINE_BYTES - READY_ENVELOPE_RESERVE_BYTES;
+  }
+
+  private rememberPendingFinal(
+    state: SessionState,
+    turn: NonNullable<SessionState['lastTurn']>,
+    content: string,
+  ): PendingFinalState {
+    if (!state.sourceScoped || !state.runId || !state.botName || turn.generation === undefined
+      || !turn.topic || !turn.sourceKeyHash) {
+      throw new BridgeError(ErrorCodes.state_mismatch,
+        'source-scoped turn has no exact persisted identity for its terminal outcome');
+    }
+    const final: PendingFinalState = {
+      turnId: turn.turnId,
+      content,
+      runId: state.runId,
+      botName: state.botName,
+      generation: turn.generation,
+      contentHash: turn.contentHash,
+      ...(turn.requestTag ? { requestTag: turn.requestTag } : {}),
+      ...(turn.messageId ? { messageId: turn.messageId } : {}),
+      ...(turn.coordinatorDispatchAttempt !== undefined ? { dispatchAttempt: turn.coordinatorDispatchAttempt } : {}),
+      topic: turn.topic,
+      sourceKeyHash: turn.sourceKeyHash,
+    };
+    const existing = state.pendingFinals?.filter((entry) => entry.turnId !== final.turnId) ?? [];
+    if (existing.length >= MAX_PENDING_FINALS) {
+      // Never evict an unacknowledged outcome: fail closed and keep the turn
+      // waiting so the original retry can settle once the host acknowledges.
+      throw new BridgeError(ErrorCodes.busy,
+        `unacknowledged terminal outcomes are retained (${existing.length}/${MAX_PENDING_FINALS}); wait for the host final_ack before settling another turn`,
+        { status: 'ambiguous', retryable: true });
+    }
+    if (!this.pendingFinalFitsWire(final)) {
+      throw new BridgeError(ErrorCodes.busy,
+        'the terminal outcome exceeds the pinned host serialized line limit and cannot be retained',
+        { status: 'ambiguous', retryable: false });
+    }
+    state.pendingFinals = [...existing, final];
+    return final;
   }
 
   /** Verify the audience of a cross-conversation Item before exposing any of
@@ -889,7 +1290,7 @@ export class SessionController {
     state.status = 'ready';
     state.remoteGone = false;
     this.save(state);
-    this.deps.emit(readyEvent(requestId, this.toBackendState(state)));
+    this.emitReady(requestId, state);
     await this.queueBotChatScreen(state);
   }
 
@@ -904,7 +1305,7 @@ export class SessionController {
       state.status = 'ready';
       state.remoteGone = false;
       this.save(state);
-      this.deps.emit(readyEvent(requestId, this.toBackendState(state)));
+      this.emitReady(requestId, state);
       await this.queueBotChatScreen(state);
       return;
     }
@@ -925,7 +1326,7 @@ export class SessionController {
       state.status = 'ready';
       state.remoteGone = false;
       this.save(state);
-      this.deps.emit(readyEvent(requestId, this.toBackendState(state)));
+      this.emitReady(requestId, state);
       await this.queueBotChatScreen(state);
       return;
     }
@@ -939,7 +1340,7 @@ export class SessionController {
       state.status = 'ready';
       state.remoteGone = false;
       this.save(state);
-      this.deps.emit(readyEvent(requestId, this.toBackendState(state)));
+      this.emitReady(requestId, state);
       await this.queueBotChatScreen(state);
       return;
     }
@@ -983,7 +1384,7 @@ export class SessionController {
     state.status = 'ready';
     state.remoteGone = false;
     this.save(state);
-    this.deps.emit(readyEvent(requestId, this.toBackendState(state)));
+    this.emitReady(requestId, state);
     await this.queueBotChatScreen(state);
   }
 
@@ -1328,7 +1729,7 @@ export class SessionController {
       // A previous start already reached ready; re-announce it instead of creating anything.
       const verified = await this.verifyRemote(state);
       if (!verified.ok) throw new BridgeError(ErrorCodes.remote_gone, verified.detail);
-      this.deps.emit(readyEvent(requestId, this.toBackendState(state)));
+      this.emitReady(requestId, state);
       return;
     }
     if (state.worktreeId || state.orcaSessionId || state.orcaTerminalHandle) {
@@ -1336,14 +1737,14 @@ export class SessionController {
       if (!verified.ok) throw new BridgeError(ErrorCodes.remote_gone, verified.detail);
       state.status = 'ready';
       this.save(state);
-      this.deps.emit(readyEvent(requestId, this.toBackendState(state)));
+      this.emitReady(requestId, state);
       return;
     }
     // The previous launch reply was lost. Adopt by name before creating anything.
     if (state.repoKind === 'git' && (state.worktreeMode === 'per-session' || state.worktreeMode === 'child')) {
       const adopted = await this.adoptWorktreeByName(state);
       if (adopted) {
-        this.deps.emit(readyEvent(requestId, this.toBackendState(state)));
+        this.emitReady(requestId, state);
         return;
       }
     }
@@ -1416,7 +1817,7 @@ export class SessionController {
     await this.recordLaunch(state, result);
     state.status = 'ready';
     this.save(state);
-    this.deps.emit(readyEvent(requestId, this.toBackendState(state)));
+    this.emitReady(requestId, state);
   }
 
   private async recordLaunch(state: SessionState, result: LaunchResult): Promise<void> {
@@ -1525,7 +1926,7 @@ export class SessionController {
         state.remoteGone = !verified.ok;
         state.status = 'ready';
         this.save(state);
-        this.deps.emit(readyEvent(requestId, this.toBackendState(state)));
+        this.emitReady(requestId, state);
         return;
       }
       if (!verified.ok) throw new BridgeError(ErrorCodes.remote_gone, verified.detail);
@@ -1535,7 +1936,7 @@ export class SessionController {
       const recovered = state.lastTurn && state.lastTurn.requestId && state.lastTurn.phase === 'waiting'
         ? { turnId: state.lastTurn.turnId, generation: state.generation }
         : undefined;
-      this.deps.emit(readyEvent(requestId, this.toBackendState(state), recovered));
+      this.emitReady(requestId, state, recovered);
       if (recovered) void this.resumeRecoveredTurn(state);
     } catch (error) {
       this.failFrom(error, requestId);
@@ -1549,7 +1950,7 @@ export class SessionController {
     }
     if (mode === 'close-control' && state.status === 'closed') {
       this.state = state;
-      this.deps.emit(readyEvent(requestId, this.toBackendState(state)));
+      this.emitReady(requestId, state);
       return;
     }
     if (state.sourceScoped && mode !== 'close-control') {
@@ -1564,7 +1965,7 @@ export class SessionController {
       state.remoteGone = !verified.ok;
       state.status = 'ready';
       this.save(state);
-      this.deps.emit(readyEvent(requestId, this.toBackendState(state)));
+      this.emitReady(requestId, state);
       if (!this.isScopedRouting(state)) await this.queueBotChatScreen(state);
       return;
     }
@@ -1583,7 +1984,7 @@ export class SessionController {
     // plain ready and keep the waiting lastTurn; only an attested host `turn`
     // retry of the same turn may re-enter the wait. Default modes retain the
     // existing recoveredTurn + automatic re-wait contract.
-    this.deps.emit(readyEvent(requestId, this.toBackendState(state), state.sourceScoped ? undefined : recovered));
+    this.emitReady(requestId, state, state.sourceScoped ? undefined : recovered);
     await this.queueBotChatScreen(state);
     // Source-scoped turns need a host-attested actor and a live canTalk check.
     // Resume cannot supply either, so it keeps the recovery state and lets the
@@ -1744,6 +2145,70 @@ export class SessionController {
       this.fail({ requestId, turnId, code: 'not_ready', message: 'bot-chat session has no Run, bot or chat' });
       return;
     }
+    if (state.sourceScoped) {
+      const pendingFinal = this.pendingFinalForTurn(state, turnId);
+      if (pendingFinal) {
+        try {
+          // A replay is still a live turn command: require fresh host-attested
+          // actor/canTalk authority and the exact frozen source binding.
+          await this.verifyTurnSource(state, trustedCaller);
+        } catch (error) {
+          this.failFrom(error, requestId, turnId);
+          return;
+        }
+        const hash = contentHash(content);
+        const request = state.coordinatorRequests?.find((entry) => entry.turnId === turnId);
+        if (pendingFinal.contentHash !== hash || !this.pendingFinalMatchesState(state, pendingFinal)
+          || !request || request.contentHash !== hash
+          || !pendingFinal.messageId || request.messageId !== pendingFinal.messageId
+          || !pendingFinal.requestTag || request.requestTag !== pendingFinal.requestTag
+          || (request.runId !== undefined && request.runId !== pendingFinal.runId)
+          || request.generation !== pendingFinal.generation
+          || request.topic !== pendingFinal.topic
+          || request.sourceKeyHash !== pendingFinal.sourceKeyHash) {
+          this.fail({
+            requestId, turnId, code: 'state_mismatch',
+            message: 'the original-turn retry does not match the retained source final identity',
+            status: 'ambiguous',
+          });
+          return;
+        }
+        if (pendingFinal.dispatchAttempt !== undefined && dispatchAttempt !== undefined
+          && dispatchAttempt < pendingFinal.dispatchAttempt) {
+          this.fail({
+            requestId, turnId, code: 'state_mismatch',
+            message: 'a stale dispatch attempt cannot receive a newer source final',
+            status: 'ambiguous',
+          });
+          return;
+        }
+        if (state.lastTurn?.turnId === turnId) {
+          delete state.lastTurn;
+          state.status = 'ready';
+          this.save(state);
+        }
+        this.clearBotChatProgressState(turnId);
+        // A retried host turn needs its busy acknowledgement before the final
+        // event, even though the original question is never sent again.
+        this.deps.emit(statusEvent(requestId, 'busy', this.toBackendState(state)));
+        this.deps.emit(finalEvent(turnId, pendingFinal.content, this.toBackendState(state)));
+        this.deps.logger.info('replayed the retained source-scoped final for the exact original turn', { turnId });
+        return;
+      }
+      // Never start work whose terminal outcome could not be retained: the
+      // host accepts at most four unacknowledged `pendingFinals` and the
+      // bridge never evicts one to make room.
+      const retained = state.pendingFinals?.length ?? 0;
+      if (retained >= MAX_PENDING_FINALS) {
+        this.fail({
+          requestId, turnId, code: 'busy',
+          message: `unacknowledged source-scoped terminal outcomes are retained (${retained}/${MAX_PENDING_FINALS}); wait for the host final_ack before starting another turn`,
+          status: 'ambiguous',
+          retryable: true,
+        });
+        return;
+      }
+    }
     const pending = state.lastTurn;
     if (pending?.turnId !== turnId && state.coordinatorRequests?.some((entry) => entry.turnId === turnId)) {
       this.fail({ requestId, turnId, code: 'turn_refused', message: 'this coordinator turn already sent its question; refusing to send it again' });
@@ -1772,6 +2237,14 @@ export class SessionController {
           retryable: false,
         });
         return;
+      }
+      if (pending && pending.turnId !== turnId) {
+        try {
+          await this.reconcilePriorSourceTurn(state, pending);
+        } catch (error) {
+          this.failFrom(error, requestId, turnId);
+          return;
+        }
       }
     }
     const hash = contentHash(content);
@@ -1807,6 +2280,12 @@ export class SessionController {
         startedAt: new Date().toISOString(),
         requestTag: randomUUID(),
         protocolVersion: 1,
+        ...(state.sourceScoped ? {
+          runId: state.runId,
+          generation: state.generation,
+          topic: state.botmuxSessionId,
+          sourceKeyHash: state.sourceScoped.keyHash,
+        } : {}),
       };
     }
     state.status = 'busy';
@@ -1853,10 +2332,11 @@ export class SessionController {
       const reservation: Reservation | undefined = this.isScopedRouting(state) ? {
         runId: state.runId!, botName: state.botName!, subject: botChatTurnSubject(turnId),
         ...(knownMessageId ? { messageId: knownMessageId } : {}),
+        ...(state.sourceScoped ? this.sourceReservationIdentity(state, state.lastTurn) : {}),
       } : undefined;
       if (reservation) {
         coordinatorLock = this.coordinatorChatLock(state.chatId!);
-        unlock = await this.acquireCoordinatorTurn(coordinatorLock, state.chatId!, reservation, active.abort.signal);
+        unlock = await this.acquireCoordinatorTurn(state, coordinatorLock, state.chatId!, reservation, active.abort.signal);
         const verified = await this.verifyBotChatRemote(state);
         if (!verified.ok) throw new BridgeError(ErrorCodes.remote_gone, verified.detail);
         active.abort.signal.throwIfAborted();
@@ -1885,12 +2365,26 @@ export class SessionController {
         if (reservation) coordinatorLock!.write({ ...reservation, messageId });
       }
       const reply = await this.awaitBotChatReply(state, turnId, messageId, active.abort.signal);
-      coordinatorLock?.clear();
-      active.handoff?.lock.clear();
+      const silent = reply === SILENT_COMPLETION;
+      if (state.sourceScoped) this.assertSourceBinding(state);
       // No progress or tool activity may follow the turn's terminal event.
       stopProgress();
       this.clearBotChatProgressState(turnId);
       if (active.cancelled || active.abandoned) return;
+      const finalContent = silent ? BOTMUX_NOTHING_TO_SEND_SENTINEL : reply;
+      if (state.sourceScoped) {
+        const turn = state.lastTurn;
+        if (!turn || turn.turnId !== turnId) {
+          throw new BridgeError(ErrorCodes.internal_error, 'source-scoped turn identity is missing at final settlement');
+        }
+        // Persist the terminal outcome before releasing its reservation or
+        // emitting the final. A crash after this point is replayed through the
+        // pinned host's final_ack/pendingFinals contract.
+        this.rememberPendingFinal(state, turn, finalContent);
+        this.save(state);
+      }
+      coordinatorLock?.clear();
+      active.handoff?.lock.clear();
       delete state.lastTurn;
       state.status = 'ready';
       this.save(state);
@@ -1901,7 +2395,10 @@ export class SessionController {
       // Release the turn before the transcript refresh so an immediate next
       // turn is not refused as busy while the inbox is read.
       if (this.activeTurn === active) this.activeTurn = undefined;
-      this.deps.emit(finalEvent(turnId, reply, this.toBackendState(state)));
+      this.deps.emit(finalEvent(turnId, finalContent, this.toBackendState(state)));
+      if (silent) {
+        this.deps.logger.info('source-scoped native NO_REPLY settled without visible output', { turnId });
+      }
       await this.queueBotChatScreen(state);
     } catch (error) {
       stopProgress?.();
@@ -1975,33 +2472,478 @@ export class SessionController {
     }
   }
 
-  private async acquireCoordinatorTurn(lock: CoordinatorLock, chatId: string, request: Reservation, signal: AbortSignal): Promise<() => void> {
+  private async proveNativeSilentCompletion(
+    state: SessionState,
+    identity: CoordinatorQuestionIdentity,
+    inbox: readonly OrchestrationMail[],
+    signal: AbortSignal | undefined,
+    deadline: number,
+    prior?: NonNullable<SessionState['lastTurn']>,
+    expectedReservation?: SourceTurnIdentity,
+  ): Promise<NativeSilentProof> {
+    if (!state.sourceScoped) return { ok: false, reason: 'source-scoped routing is not active' };
+    if (!state.botName) return { ok: false, reason: 'configured Bot name is unavailable' };
+    if (!state.chatId || normalizeChatId(state.chatId).toLowerCase() !== identity.chatId.toLowerCase()) {
+      return { ok: false, reason: 'question source chat does not match the configured route' };
+    }
+    if (state.sourceScoped.kind !== identity.sourceKind
+        || state.sourceScoped.rulesHash !== identity.rulesHash
+        || state.sourceScoped.root !== identity.root) {
+      return { ok: false, reason: 'question source lineage does not match the configured source route' };
+    }
+    if (expectedReservation) {
+      if (expectedReservation.runId !== identity.runId
+        || expectedReservation.botName !== state.botName
+        || expectedReservation.generation !== identity.generation
+        || expectedReservation.requestTag !== identity.requestTag
+        || expectedReservation.topic !== identity.topic
+        || expectedReservation.sourceKeyHash !== state.sourceScoped.keyHash
+        || expectedReservation.sourceKind !== state.sourceScoped.kind
+        || expectedReservation.rulesHash !== state.sourceScoped.rulesHash
+        || expectedReservation.root !== state.sourceScoped.root) {
+        return { ok: false, reason: 'question identity does not match the persisted reservation and source binding' };
+      }
+    } else if (state.generation !== identity.generation || state.botmuxSessionId !== identity.topic
+      || state.runId !== identity.runId) {
+      return { ok: false, reason: 'question generation or topic does not match the frozen source session' };
+    }
+    const bindingFailure = (): string | undefined => {
+      try {
+        this.assertSourceBinding(state);
+        return undefined;
+      } catch (error) {
+        return `source binding is no longer valid (${errorText(error)})`;
+      }
+    };
+    const initialBindingFailure = bindingFailure();
+    if (initialBindingFailure) return { ok: false, reason: initialBindingFailure };
+    signal?.throwIfAborted();
+    const expectation: CoordinatorQuestionExpectation = {
+      runId: identity.runId,
+      chatId: identity.chatId,
+      subject: identity.subject,
+      questionId: identity.questionId,
+      turnId: identity.turnId,
+      generation: identity.generation,
+      requestTag: identity.requestTag,
+      sourceKind: identity.sourceKind,
+      rulesHash: identity.rulesHash,
+      root: identity.root,
+      topic: identity.topic,
+    };
+    const protocol: BotChatTurnProtocol = {
+      runId: identity.runId,
+      chatId: identity.chatId,
+      turnId: identity.turnId,
+      generation: identity.generation,
+      requestTag: identity.requestTag,
+    };
+    const request = state.coordinatorRequests?.find((entry) =>
+      entry.turnId === identity.turnId && entry.messageId === identity.questionId);
+    if (request) {
+      if (request.handoff) return { ok: false, reason: 'a source handoff was already issued for this source request' };
+      if ((request.generation !== undefined && request.generation !== identity.generation)
+        || (request.requestTag !== undefined && request.requestTag !== identity.requestTag)
+        || (request.topic !== undefined && request.topic !== identity.topic)
+        || (request.sourceKeyHash !== undefined && request.sourceKeyHash !== state.sourceScoped.keyHash)) {
+        return { ok: false, reason: 'persisted source request identity does not match the question' };
+      }
+    }
+    const activeTurn = state.lastTurn?.turnId === identity.turnId ? state.lastTurn : undefined;
+    if (activeTurn) {
+      if ((activeTurn.messageId && activeTurn.messageId !== identity.questionId)
+        || (activeTurn.requestTag && activeTurn.requestTag !== identity.requestTag)
+        || (activeTurn.generation !== undefined && activeTurn.generation !== identity.generation)
+        || (activeTurn.topic !== undefined && activeTurn.topic !== identity.topic)
+        || (activeTurn.sourceKeyHash !== undefined && activeTurn.sourceKeyHash !== state.sourceScoped.keyHash)
+        || activeTurn.coordinatorItem || activeTurn.sourceHandoff) {
+        return { ok: false, reason: 'the active source turn has a binding, handoff or different identity' };
+      }
+    }
+    if (prior) {
+      if (prior.turnId !== identity.turnId
+        || (prior.messageId && prior.messageId !== identity.questionId)
+        || (prior.requestTag && prior.requestTag !== identity.requestTag)
+        || (prior.generation !== undefined && prior.generation !== identity.generation)
+        || (prior.topic !== undefined && prior.topic !== identity.topic)
+        || (prior.sourceKeyHash !== undefined && prior.sourceKeyHash !== state.sourceScoped.keyHash)
+        || prior.coordinatorItem || prior.sourceHandoff) {
+        return { ok: false, reason: 'the prior source turn identity does not match the reservation' };
+      }
+    }
+    const formal = formalReply(inbox, identity.chatId, identity.runId, state.botName, identity.subject, identity.questionId);
+    if (formal) return { ok: false, reason: 'a formal reply is present', formalReply: formal.body! };
+    if (hasItemBindMail(inbox, protocol, identity.questionId)) {
+      return { ok: false, reason: 'an Item binding claim exists for this source request' };
+    }
+    if (hasSourceHandoffMail(inbox, identity)) {
+      return { ok: false, reason: 'a source handoff exists for this source request' };
+    }
+    if (!inbox.some((mail) => isCorrelatedEndedWithoutAnswer(mail, identity, state.botName!))) {
+      return { ok: false, reason: 'no correlated ended-without-answer notice' };
+    }
+    const budget = (): number => Math.max(250, Math.min(5000, deadline - Date.now()));
+    const readTasks = async (): Promise<string | undefined> => {
+      if (Date.now() >= deadline) return 'wait budget expired';
+      try {
+        const tasks = await this.deps.adapter.orchestrationTaskList(identity.runId, {
+          timeoutMs: budget(), ...(signal ? { signal } : {}),
+        });
+        signal?.throwIfAborted();
+        if (tasks.legacyReadOnly) return 'Run task list is legacy or incomplete';
+        if (!isEmptyRunTaskList(tasks, identity.runId)) return 'Run task list is not empty';
+        return undefined;
+      } catch (error) {
+        signal?.throwIfAborted();
+        return `Run task list is unavailable (${errorText(error)})`;
+      }
+    };
+    const readShow = async (): Promise<string | undefined> => {
+      if (Date.now() >= deadline) return 'wait budget expired';
+      try {
+        const shown = await this.deps.adapter.agentShow(identity.chatId, {
+          strict: true, timeoutMs: budget(), ...(signal ? { signal } : {}),
+        });
+        signal?.throwIfAborted();
+        const places = shown.places.filter((place) => place.orcaSessionId
+          && normalizeChatId(place.orcaSessionId).toLowerCase() === identity.chatId.toLowerCase());
+        if (shown.state !== 'done' || places.length === 0
+            || places.some((place) => place.kind !== 'chat' || place.state !== 'done')) {
+          return 'native chat state is not done';
+        }
+        return undefined;
+      } catch (error) {
+        signal?.throwIfAborted();
+        return `native chat state is unavailable (${errorText(error)})`;
+      }
+    };
+    const readTranscript = async (): Promise<string | undefined> => {
+      if (Date.now() >= deadline) return 'wait budget expired';
+      try {
+        const read = await this.deps.adapter.agentRead(identity.chatId, TRANSCRIPT_AGENT_LIMIT, {
+          strict: true, traceRole: 'no-reply-proof', timeoutMs: budget(), ...(signal ? { signal } : {}),
+        });
+        signal?.throwIfAborted();
+        if (read.state !== 'done') return 'native chat transcript state is not done';
+        if (read.limited !== false) return 'native chat transcript is truncated or has unknown coverage';
+        if (!hasNativeNoReplyFinal(read.entries, identity)) {
+          return 'native chat transcript does not end with exact NO_REPLY for this question';
+        }
+        return undefined;
+      } catch (error) {
+        signal?.throwIfAborted();
+        return `native chat transcript is unavailable (${errorText(error)})`;
+      }
+    };
+
+    for (const step of [readTasks, readShow, readTranscript]) {
+      const reason = await step();
+      if (reason) return { ok: false, reason };
+    }
+
+    // Supported settlement boundary: the start of this final observation pass.
+    // The first pass above established the initial state; this pass re-reads
+    // the complete Run task list, native show/read and then takes one strict
+    // full-inbox snapshot, and the decision below is synchronous after that
+    // snapshot. Every event that existed when this pass started is observed by
+    // it. Events arriving while the pass runs are observed only if they happen
+    // before the corresponding read: the final inbox snapshot still catches a
+    // formal reply, Item binding or handoff that arrives during the task/native
+    // reads. Task or native work that appears after its final task/native read
+    // and before the inbox snapshot, and any event arriving after the inbox
+    // snapshot, is outside the supported boundary; Orca has no atomic
+    // cross-API snapshot.
+    for (const step of [readTasks, readShow, readTranscript]) {
+      const reason = await step();
+      if (reason) return { ok: false, reason };
+    }
+    if (Date.now() >= deadline) return { ok: false, reason: 'wait budget expired' };
+    let finalInbox: OrchestrationMail[];
+    try {
+      finalInbox = await this.deps.adapter.orchestrationInbox(identity.runId, {
+        full: true, limit: 1000, strict: true, timeoutMs: budget(), ...(signal ? { signal } : {}),
+      });
+    } catch (error) {
+      signal?.throwIfAborted();
+      return { ok: false, reason: `Run inbox final snapshot is unavailable (${errorText(error)})` };
+    }
+    signal?.throwIfAborted();
+    const finalIdentity = findCoordinatorQuestionIdentity(finalInbox, expectation);
+    if (!finalIdentity || finalIdentity.questionId !== identity.questionId
+      || finalIdentity.generation !== identity.generation || finalIdentity.requestTag !== identity.requestTag
+      || finalIdentity.topic !== identity.topic) {
+      return { ok: false, reason: 'exact source question identity changed before settlement' };
+    }
+    const finalBindingFailure = bindingFailure();
+    if (finalBindingFailure) return { ok: false, reason: finalBindingFailure };
+    const finalFormal = formalReply(finalInbox, identity.chatId, identity.runId, state.botName, identity.subject, identity.questionId);
+    if (finalFormal) return { ok: false, reason: 'a formal reply appeared before settlement', formalReply: finalFormal.body! };
+    if (hasItemBindMail(finalInbox, protocol, identity.questionId)) {
+      return { ok: false, reason: 'an Item binding claim appeared before settlement' };
+    }
+    if (hasSourceHandoffMail(finalInbox, identity)) {
+      return { ok: false, reason: 'a source handoff appeared before settlement' };
+    }
+    if (request?.handoff || state.coordinatorRequests?.some((entry) =>
+      entry.turnId === identity.turnId && entry.messageId === identity.questionId && entry.handoff)) {
+      return { ok: false, reason: 'a source handoff was recorded before settlement' };
+    }
+    if (activeTurn?.coordinatorItem || activeTurn?.sourceHandoff
+      || prior?.coordinatorItem || prior?.sourceHandoff
+      || state.lastTurn?.coordinatorItem || state.lastTurn?.sourceHandoff) {
+      return { ok: false, reason: 'an Item binding or source handoff was recorded before settlement' };
+    }
+    if (!finalInbox.some((mail) => isCorrelatedEndedWithoutAnswer(mail, identity, state.botName!))) {
+      return { ok: false, reason: 'the correlated ended-without-answer notice disappeared before settlement' };
+    }
+    return { ok: true, finalInbox };
+  }
+
+  private async reconcileReservationSilent(
+    state: SessionState,
+    chatId: string,
+    pending: Reservation,
+    signal?: AbortSignal,
+    prior?: NonNullable<SessionState['lastTurn']>,
+  ): Promise<{ settled: boolean; reason?: string }> {
+    if (!state.sourceScoped || !state.botName || !state.chatId) {
+      return { settled: false, reason: 'source-scoped routing is not active' };
+    }
+    if (normalizeChatId(state.chatId).toLowerCase() !== normalizeChatId(chatId).toLowerCase()) {
+      return { settled: false, reason: 'reservation belongs to another source conversation' };
+    }
+    if (pending.botName !== state.botName) return { settled: false, reason: 'reservation belongs to a different Bot' };
+    const turnId = turnIdFromCoordinatorSubject(pending.subject);
+    if (!turnId) {
+      return { settled: false, reason: 'reservation is not a source turn question' };
+    }
+    try {
+      this.assertSourceBinding(state);
+    } catch (error) {
+      return { settled: false, reason: `source binding is no longer valid (${errorText(error)})` };
+    }
+    const identityExpectation = this.resolveReservationIdentity(state, pending, turnId, prior);
+    if (!identityExpectation
+      || identityExpectation.sourceKeyHash !== state.sourceScoped.keyHash
+      || identityExpectation.sourceKind !== state.sourceScoped.kind
+      || identityExpectation.rulesHash !== state.sourceScoped.rulesHash
+      || identityExpectation.root !== state.sourceScoped.root) {
+      return { settled: false, reason: 'reservation lacks the exact persisted source-turn identity' };
+    }
+    const pendingFinal = this.pendingFinalForTurn(state, turnId);
+    if (pendingFinal) {
+      if (!this.pendingFinalMatchesState(state, pendingFinal)
+        || (pending.messageId !== undefined && pendingFinal.messageId !== pending.messageId)
+        || pendingFinal.runId !== identityExpectation.runId
+        || pendingFinal.botName !== identityExpectation.botName
+        || pendingFinal.generation !== identityExpectation.generation
+        || pendingFinal.topic !== identityExpectation.topic
+        || pendingFinal.sourceKeyHash !== identityExpectation.sourceKeyHash
+        || (pendingFinal.requestTag !== undefined && pendingFinal.requestTag !== identityExpectation.requestTag)) {
+        return { settled: false, reason: 'retained terminal outcome does not match the reservation identity' };
+      }
+      return { settled: true };
+    }
+    const deadline = this.turnLockDeadline();
+    const budget = (): number => Math.max(250, Math.min(5000, deadline - Date.now()));
+    let inbox: OrchestrationMail[];
+    try {
+      inbox = await this.deps.adapter.orchestrationInbox(pending.runId, {
+        full: true, limit: 1000, strict: true, timeoutMs: budget(), ...(signal ? { signal } : {}),
+      });
+    } catch (error) {
+      signal?.throwIfAborted();
+      return { settled: false, reason: `Run inbox is unavailable (${errorText(error)})` };
+    }
+    const identity = findCoordinatorQuestionIdentity(inbox, {
+      runId: pending.runId,
+      chatId,
+      subject: pending.subject,
+      ...(pending.messageId ? { questionId: pending.messageId } : {}),
+      turnId,
+      generation: identityExpectation.generation,
+      requestTag: identityExpectation.requestTag,
+      sourceKind: identityExpectation.sourceKind,
+      rulesHash: identityExpectation.rulesHash,
+      root: identityExpectation.root,
+      topic: identityExpectation.topic,
+    });
+    if (!identity) {
+      return { settled: false, reason: 'exact source question identity is unavailable or ambiguous' };
+    }
+    if (formalReply(inbox, chatId, pending.runId, pending.botName, pending.subject, identity.questionId)) {
+      return { settled: true };
+    }
+    if (prior?.coordinatorItem || prior?.sourceHandoff) {
+      return { settled: false, reason: 'the prior source turn has an Item binding or source handoff' };
+    }
+    if (hasSourceHandoffMail(inbox, identity)) {
+      return { settled: false, reason: 'a source handoff exists for this source request' };
+    }
+    const request = state.coordinatorRequests?.find((entry) =>
+      entry.turnId === identity.turnId && entry.messageId === identity.questionId);
+    if (request?.handoff) return { settled: false, reason: 'a source handoff was already issued for this source request' };
+    if (!inbox.some((mail) => isCorrelatedEndedWithoutAnswer(mail, identity, state.botName!))) {
+      return { settled: false, reason: 'no correlated ended-without-answer notice' };
+    }
+    const proof = await this.proveNativeSilentCompletion(state, identity, inbox, signal, deadline, prior, identityExpectation);
+    if (!proof.ok) {
+      if (proof.formalReply !== undefined) return { settled: true };
+      return { settled: false, reason: proof.reason };
+    }
+    const finalFormal = formalReply(proof.finalInbox, chatId, pending.runId, pending.botName,
+      pending.subject, identity.questionId);
+    if (finalFormal) return { settled: true };
+    if (hasItemBindMail(proof.finalInbox, {
+      runId: identity.runId,
+      chatId: identity.chatId,
+      turnId: identity.turnId,
+      generation: identity.generation,
+      requestTag: identity.requestTag,
+    }, identity.questionId)) {
+      return { settled: false, reason: 'an Item binding claim appeared before settlement' };
+    }
+    if (hasSourceHandoffMail(proof.finalInbox, identity)) {
+      return { settled: false, reason: 'a source handoff appeared before settlement' };
+    }
+    if (request?.handoff || state.coordinatorRequests?.some((entry) =>
+      entry.turnId === identity.turnId && entry.messageId === identity.questionId && entry.handoff)) {
+      return { settled: false, reason: 'a source handoff was recorded before settlement' };
+    }
+    try {
+      this.assertSourceBinding(state);
+    } catch (error) {
+      return { settled: false, reason: `source binding is no longer valid (${errorText(error)})` };
+    }
+    return { settled: true };
+  }
+
+  private async reconcilePriorSourceTurn(
+    state: SessionState,
+    pending: NonNullable<SessionState['lastTurn']>,
+  ): Promise<void> {
+    if (!state.sourceScoped || !state.chatId || !state.runId) return;
+    const deadline = this.turnLockDeadline();
+    const sourceOpUnlock = await this.sourceOperationLock(state.sourceScoped.keyHash).acquire(deadline);
+    let chatUnlock: (() => void) | undefined;
+    try {
+      const lock = this.coordinatorChatLock(state.chatId);
+      chatUnlock = await lock.acquire(deadline);
+      const reservation = lock.read();
+      const subject = botChatTurnSubject(pending.turnId);
+      if (!reservation && pending.phase === 'ack' && !pending.coordinatorItem && !pending.sourceHandoff) return;
+      if (reservation && (reservation.runId !== state.runId || reservation.subject !== subject
+          || (reservation.messageId && pending.messageId && reservation.messageId !== pending.messageId)
+          || !this.sourceReservationMatchesTurn(reservation, state, pending))) {
+        throw new BridgeError(ErrorCodes.busy,
+          'another source turn reservation is outstanding; retry the original turn first',
+          { status: 'ambiguous' });
+      }
+      const target: Reservation = reservation ?? {
+        runId: state.runId,
+        botName: state.botName!,
+        subject,
+        ...(pending.messageId ? { messageId: pending.messageId } : {}),
+        ...this.sourceReservationIdentity(state, pending),
+      };
+      const reconciled = await this.reconcileReservationSilent(state, state.chatId, target, undefined, pending);
+      if (reconciled.settled) {
+        if (reservation) lock.clear();
+        this.deps.logger.info('reconciled prior source turn before replacing it', { turnId: pending.turnId });
+        return;
+      }
+      throw new BridgeError(ErrorCodes.busy,
+        `the previous source turn ${pending.turnId} is not positively settled; retry that original turn first`
+          + (reconciled.reason ? ` (${reconciled.reason})` : ''),
+        { status: 'ambiguous' });
+    } finally {
+      chatUnlock?.();
+      sourceOpUnlock();
+    }
+  }
+
+  private async acquireCoordinatorTurn(
+    state: SessionState,
+    lock: CoordinatorLock,
+    chatId: string,
+    request: Reservation,
+    signal: AbortSignal,
+  ): Promise<() => void> {
     const deadline = this.turnLockDeadline();
     for (;;) {
       const unlock = await lock.acquire(deadline, signal);
       let acquired = false;
       try {
         const pending = lock.read();
+        const sourceTurnRequest = Boolean(state.sourceScoped && turnIdFromCoordinatorSubject(request.subject));
         if (!pending || (pending.runId === request.runId && pending.subject === request.subject
-          && (!pending.messageId || pending.messageId === request.messageId))) {
+          && (!pending.messageId || pending.messageId === request.messageId)
+          && (!sourceTurnRequest || this.reservationIdentityMatches(pending, request, true)))) {
           acquired = true;
           return unlock;
         }
+        if (pending && state.sourceScoped) {
+          const turnId = turnIdFromCoordinatorSubject(pending.subject);
+          if (turnId) {
+            const final = this.pendingFinalForTurn(state, turnId);
+            const identity = this.resolveReservationIdentity(state, pending, turnId);
+            if (final && identity && this.pendingFinalMatchesState(state, final)
+              && (pending.messageId === undefined || final.messageId === pending.messageId)
+              && final.runId === identity.runId && final.botName === identity.botName
+              && final.generation === identity.generation && final.requestTag === identity.requestTag
+              && final.topic === identity.topic && final.sourceKeyHash === identity.sourceKeyHash) {
+              this.assertSourceBinding(state);
+              lock.clear();
+              acquired = true;
+              return unlock;
+            }
+          }
+        }
         const inbox = await this.deps.adapter.orchestrationInbox(pending.runId, {
-          full: true, limit: 1000, timeoutMs: Math.max(1, deadline - Date.now()), signal,
+          full: true, limit: 1000, strict: Boolean(state.sourceScoped),
+          timeoutMs: Math.max(1, deadline - Date.now()), signal,
         }).catch((error: unknown) => {
           this.deps.logger.warn('could not check outstanding coordinator request', { message: String(error) });
-          return [];
+          return undefined;
         });
-        const outgoing = pending.messageId ? [] : inbox.filter((mail) =>
-          (mail.type === 'question' || mail.type === 'handoff') && mail.subject === pending.subject
-          && mail.raw.run_id === pending.runId
-          && mail.from === `run:${pending.runId}` && mail.to && normalizeChatId(mail.to) === chatId);
-        const messageId = pending.messageId ?? (outgoing.length === 1 ? outgoing[0]!.id : undefined);
-        if (messageId && formalReply(inbox, chatId, pending.runId, pending.botName, pending.subject, messageId)) {
-          lock.clear();
-          acquired = true;
-          return unlock;
+        if (inbox) {
+          const outgoing = pending.messageId ? [] : inbox.filter((mail) =>
+            (mail.type === 'question' || mail.type === 'handoff') && mail.subject === pending.subject
+            && mail.raw.run_id === pending.runId
+            && mail.from === `run:${pending.runId}` && mail.to && normalizeChatId(mail.to) === chatId);
+          const messageId = pending.messageId ?? (outgoing.length === 1 ? outgoing[0]!.id : undefined);
+          if (messageId && formalReply(inbox, chatId, pending.runId, pending.botName, pending.subject, messageId)) {
+            // Source-scoped turn reservations: only the exact frozen identity
+            // may clear an old reservation on a formal reply. A legacy or
+            // foreign reservation falls through to exact identity
+            // reconciliation and otherwise fails closed. A target handoff
+            // reservation carries the source turn's identity, not this chat's.
+            const pendingTurnId = turnIdFromCoordinatorSubject(pending.subject);
+            const exactIdentity = !state.sourceScoped || !pendingTurnId
+              || this.reservationMatchesSourceTurn(state, pending, pendingTurnId);
+            if (exactIdentity) {
+              if (state.sourceScoped) this.assertSourceBinding(state);
+              lock.clear();
+              acquired = true;
+              return unlock;
+            }
+          }
+          if (state.sourceScoped) {
+            const reconciled = await this.reconcileReservationSilent(state, chatId, pending, signal);
+            if (reconciled.settled) {
+              lock.clear();
+              acquired = true;
+              this.deps.logger.info('reconciled prior source reservation without visible output', {
+                subject: pending.subject,
+              });
+              return unlock;
+            }
+            if (reconciled.reason) {
+              this.deps.logger.debug('prior source reservation not silently settled', {
+                subject: pending.subject, reason: reconciled.reason,
+              });
+            }
+          }
         }
       } finally {
         if (!acquired) unlock();
@@ -2138,6 +3080,13 @@ export class SessionController {
       state.coordinatorRequests = [...(state.coordinatorRequests ?? []), {
         turnId, messageId, contentHash: turn.contentHash,
         displayText: cleanQuestionBody(content).slice(0, 8000),
+        ...(state.sourceScoped ? {
+          ...(state.runId ? { runId: state.runId } : {}),
+          generation: state.generation,
+          ...(turn.requestTag ? { requestTag: turn.requestTag } : {}),
+          topic: state.botmuxSessionId,
+          sourceKeyHash: state.sourceScoped.keyHash,
+        } : {}),
       }].slice(-200);
     }
     delete turn.retryRequestId;
@@ -2146,7 +3095,7 @@ export class SessionController {
     return messageId;
   }
 
-  private async awaitBotChatReply(state: SessionState, turnId: string, messageId: string, signal: AbortSignal): Promise<string> {
+  private async awaitBotChatReply(state: SessionState, turnId: string, messageId: string, signal: AbortSignal): Promise<BotChatReply> {
     const runId = state.runId;
     const chatId = state.chatId;
     if (!runId || !chatId) throw new BridgeError(ErrorCodes.not_ready, 'bot-chat session has no Run or chat');
@@ -2207,17 +3156,22 @@ export class SessionController {
     }
   }
 
-  private async awaitCoordinatorReply(state: SessionState, turnId: string, messageId: string, signal: AbortSignal): Promise<string> {
+  private async awaitCoordinatorReply(state: SessionState, turnId: string, messageId: string, signal: AbortSignal): Promise<BotChatReply> {
     const deadline = Date.now() + this.deps.config.maxTurnWaitS * 1000;
     const inboxTimeout = (): number => Math.max(1000, Math.min(5000, deadline - Date.now()));
+    let silentLimit: string | undefined;
+    const timeoutMessage = (): string => silentLimit
+      ? `no source-correlated formal coordinator answer within wait budget; native NO_REPLY proof unavailable: ${silentLimit}`
+      : 'no source-correlated formal coordinator answer within wait budget';
     const timedOut = (): BridgeError => new BridgeError(ErrorCodes.turn_timeout,
-      'no source-correlated formal coordinator answer within wait budget', { status: 'ambiguous', retryable: true });
+      timeoutMessage(), { status: 'ambiguous', retryable: true });
     const turn = state.lastTurn;
     const expected = turn?.turnId === turnId && turn.messageId === messageId && turn.requestTag
       ? { runId: state.runId!, chatId: state.chatId!, turnId, generation: state.generation, requestTag: turn.requestTag }
       : undefined;
     let followingItem = Boolean(turn?.coordinatorItem);
     let displayRestored = false;
+    let silentCheckPending = false;
     for (;;) {
       signal.throwIfAborted();
       if (Date.now() >= deadline) throw timedOut();
@@ -2268,6 +3222,48 @@ export class SessionController {
       }
       const reply = coordinatorReply(inbox, state, turnId, messageId);
       if (reply?.body !== undefined) return reply.body;
+      const scoped = state.sourceScoped;
+      if (scoped && expected && turn && !signal.aborted && active
+          && !item?.binding && !turn.coordinatorItem && !turn.sourceHandoff) {
+        const identity = findCoordinatorQuestionIdentity(inbox, {
+          runId: state.runId!, chatId: state.chatId!, subject: botChatTurnSubject(turnId),
+          questionId: messageId, turnId, generation: state.generation, requestTag: expected.requestTag,
+          sourceKind: scoped.kind, rulesHash: scoped.rulesHash, root: scoped.root,
+          topic: state.botmuxSessionId,
+        });
+        if (identity && state.botName
+            && inbox.some((mail) => isCorrelatedEndedWithoutAnswer(mail, identity, state.botName!))) {
+          silentCheckPending = true;
+          const proof = await this.proveNativeSilentCompletion(state, identity, inbox, signal, deadline);
+          if (!proof.ok && proof.formalReply !== undefined) return proof.formalReply;
+          if (proof.ok) {
+            let settlementLimit: string | undefined;
+            try {
+              this.assertSourceBinding(state);
+            } catch (error) {
+              settlementLimit = `source binding changed before settlement (${errorText(error)})`;
+            }
+            if (!settlementLimit) {
+              const formal = coordinatorReply(proof.finalInbox, state, turnId, messageId);
+              if (formal?.body !== undefined) return formal.body;
+              if (hasItemBindMail(proof.finalInbox, expected, messageId)) {
+                settlementLimit = 'an Item binding claim appeared before settlement';
+              } else if (hasSourceHandoffMail(proof.finalInbox, identity)) {
+                settlementLimit = 'a source handoff appeared before settlement';
+              } else if (turn.sourceHandoff || state.coordinatorRequests?.find((entry) =>
+                entry.turnId === turnId && entry.messageId === messageId)?.handoff) {
+                settlementLimit = 'a source handoff was recorded before settlement';
+              } else {
+                return SILENT_COMPLETION;
+              }
+            }
+            silentLimit = settlementLimit;
+          } else {
+            silentLimit = proof.reason;
+            this.deps.logger.debug('native NO_REPLY proof not satisfied', { turnId, reason: proof.reason });
+          }
+        }
+      }
       // Full inbox records carry routing fields that compact check omits.
       // A final in the same snapshot fences all as-yet undisplayed updates.
       if (expected && turn && !signal.aborted && active) {
@@ -2291,7 +3287,7 @@ export class SessionController {
         }
         this.emitSourceProgress(state, inbox, expected, messageId, turn);
       }
-      await this.waitForScopedReply(state, signal, deadline, followingItem);
+      await this.waitForScopedReply(state, signal, deadline, followingItem || silentCheckPending, silentLimit);
     }
   }
 
@@ -2316,17 +3312,26 @@ export class SessionController {
     }
   }
 
-  private async waitForScopedReply(state: SessionState, signal: AbortSignal, deadline: number, followingItem: boolean): Promise<void> {
+  private async waitForScopedReply(
+    state: SessionState,
+    signal: AbortSignal,
+    deadline: number,
+    followUp: boolean,
+    silentLimit?: string,
+  ): Promise<void> {
     const remaining = deadline - Date.now();
     if (remaining <= 0) {
-      throw new BridgeError(ErrorCodes.turn_timeout, 'no source-correlated formal coordinator answer within wait budget', {
+      const message = silentLimit
+        ? `no source-correlated formal coordinator answer within wait budget; native NO_REPLY proof unavailable: ${silentLimit}`
+        : 'no source-correlated formal coordinator answer within wait budget';
+      throw new BridgeError(ErrorCodes.turn_timeout, message, {
         status: 'ambiguous', retryable: true,
       });
     }
     // Compact check records are wake signals, not reply evidence.
     const check = await this.deps.adapter.orchestrationCheck(state.runId!, true,
       Math.min(this.deps.config.waitTimeoutS * 1000, remaining,
-        followingItem ? Math.max(250, Math.min(1000, this.deps.config.pollMs)) : Infinity), signal);
+        followUp ? Math.max(250, Math.min(1000, this.deps.config.pollMs)) : Infinity), signal);
     if (!check.timedOut && !check.messages.length) await sleep(Math.min(this.deps.config.pollMs, remaining));
   }
 
@@ -2371,7 +3376,7 @@ export class SessionController {
         runId: state.runId!, botName: state.botName!, subject: handoff.subject,
         ...(handoff.messageId ? { messageId: handoff.messageId } : {}),
       };
-      const unlock = await this.acquireCoordinatorTurn(chatLock, handoff.targetChatId, reservation, signal);
+      const unlock = await this.acquireCoordinatorTurn(state, chatLock, handoff.targetChatId, reservation, signal);
       active.handoff = { lock: chatLock, unlock };
       const verified = await this.verifySourceChat(state.botName!, handoff.targetChatId, false);
       if (!verified.ok) {

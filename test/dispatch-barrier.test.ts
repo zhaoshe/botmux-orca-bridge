@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { appendFileSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { OrcaCli } from '../src/orca/cli.js';
 import { Logger } from '../src/log.js';
-import { assertPollingStopped, postFinalOutput } from './helpers/dispatch-barrier.js';
+import { assertPollingStopped, postFinalOutput, readDispatchLog } from './helpers/dispatch-barrier.js';
 
 const dispatchRecorder = fileURLToPath(new URL('../../test/fixtures/fake-orca/dispatch-recorder.sh', import.meta.url));
 const fakeOrca = fileURLToPath(new URL('../../test/fixtures/fake-orca/orca.mjs', import.meta.url));
@@ -38,6 +38,138 @@ test('barrier passes when reads settled and no output follows final', async () =
   await assertPollingStopped({
     logPath: path, readCount: () => 1, events, finalIndex: 1, observeMs: 60, drainTimeoutMs: 1000,
   });
+});
+
+test('dispatch recorder keeps the parent trace role on wrapper start and end records', async () => {
+  const path = logPath();
+  const world = join(dirname(path), 'world.json');
+  writeFileSync(world, JSON.stringify({ calls: [], runs: [], botChats: [], orchestrationMessages: [], items: [] }));
+  const cli = new OrcaCli({
+    bin: dispatchRecorder,
+    timeoutMs: 5000,
+    logger: new Logger('error'),
+    env: {
+      ...process.env,
+      ORCA_BRIDGE_DISPATCH_LOG: path,
+      FAKE_ORCA_DISPATCH_LOG: path,
+      FAKE_ORCA_REAL_BIN: fakeOrca,
+      FAKE_ORCA_WORLD: world,
+    },
+  });
+  await cli.run(['agent', 'read', 'chat-1'], { traceRole: 'terminal-screen' });
+  await cli.run(['agent', 'read', 'chat-2'], { traceRole: 'progress-read' });
+  const records = readDispatchLog(path);
+  const rolesByPid = new Map<number, string[]>();
+  for (const record of records) {
+    if (typeof record.pid !== 'number' || (record.phase !== 'spawn' && record.phase !== 'start' && record.phase !== 'end')) continue;
+    const roles = rolesByPid.get(record.pid) ?? [];
+    roles.push(record.role ?? 'missing');
+    rolesByPid.set(record.pid, roles);
+  }
+  assert.equal(rolesByPid.size, 2);
+  for (const roles of rolesByPid.values()) {
+    assert.equal(roles.length, 3);
+    assert.equal(new Set(roles).size, 1, `trace role drifted across spawn/start/end: ${roles.join(',')}`);
+  }
+  assert.deepEqual(new Set([...rolesByPid.values()].map((roles) => roles[0])), new Set(['terminal-screen', 'progress-read']));
+});
+
+test('dispatch trace env from run options reaches the parent and the wrapper', async () => {
+  const path = logPath();
+  const world = join(dirname(path), 'world.json');
+  writeFileSync(world, JSON.stringify({ calls: [], runs: [], botChats: [], orchestrationMessages: [], items: [] }));
+  const cli = new OrcaCli({ bin: dispatchRecorder, timeoutMs: 5000, logger: new Logger('error') });
+  await cli.run(['agent', 'read', 'chat-1'], {
+    traceRole: 'terminal-screen',
+    env: {
+      ...process.env,
+      ORCA_BRIDGE_DISPATCH_LOG: path,
+      FAKE_ORCA_DISPATCH_LOG: path,
+      FAKE_ORCA_REAL_BIN: fakeOrca,
+      FAKE_ORCA_WORLD: world,
+    },
+  });
+  const records = readDispatchLog(path)
+    .filter((record) => record.phase === 'spawn' || record.phase === 'start' || record.phase === 'end');
+  assert.equal(records.length, 3);
+  assert.deepEqual(new Set(records.map((record) => record.role)), new Set(['terminal-screen']));
+});
+
+test('an inherited dispatch trace role is cleared when no trace role is supplied', async () => {
+  const path = logPath();
+  const world = join(dirname(path), 'world.json');
+  writeFileSync(world, JSON.stringify({ calls: [], runs: [], botChats: [], orchestrationMessages: [], items: [] }));
+  const cli = new OrcaCli({
+    bin: dispatchRecorder,
+    timeoutMs: 5000,
+    logger: new Logger('error'),
+    env: {
+      ...process.env,
+      ORCA_BRIDGE_DISPATCH_LOG: path,
+      ORCA_BRIDGE_DISPATCH_ROLE: 'terminal-screen',
+      FAKE_ORCA_DISPATCH_LOG: path,
+      FAKE_ORCA_REAL_BIN: fakeOrca,
+      FAKE_ORCA_WORLD: world,
+    },
+  });
+  await cli.run(['agent', 'read', 'chat-1']);
+  const records = readDispatchLog(path)
+    .filter((record) => record.phase === 'spawn' || record.phase === 'start' || record.phase === 'end');
+  assert.equal(records.length, 3);
+  assert.deepEqual(new Set(records.map((record) => record.role)), new Set(['agent-read']));
+});
+
+test('an inherited dispatch trace role is cleared even when no dispatch log is configured', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'barrier-role-'));
+  const echo = join(dir, 'echo-orca.sh');
+  writeFileSync(echo, '#!/bin/sh\nprintf \'{"ok":true,"result":{"role":"%s"}}\\n\' "${ORCA_BRIDGE_DISPATCH_ROLE:-null}"\n');
+  chmodSync(echo, 0o755);
+  const cli = new OrcaCli({
+    bin: echo,
+    timeoutMs: 5000,
+    logger: new Logger('error'),
+    env: { ...process.env, ORCA_BRIDGE_DISPATCH_ROLE: 'terminal-screen' },
+  });
+  const result = await cli.run(['agent', 'read', 'chat-1']);
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.result, { role: 'null' });
+});
+
+test('barrier classifies wrapper-first post-final records by their forwarded trace role', async () => {
+  const allowed = logPath();
+  writeFileSync(allowed, [
+    JSON.stringify({ phase: 'final-boundary' }),
+    rec(2, 'start', 'terminal-screen'),
+    rec(2, 'spawn', 'terminal-screen'),
+    rec(2, 'end', 'terminal-screen'),
+  ].join('\n') + '\n');
+  await assertPollingStopped({
+    logPath: allowed,
+    readCount: () => 1,
+    events: [{ type: 'final' }],
+    finalIndex: 0,
+    observeMs: 20,
+    drainTimeoutMs: 1000,
+  });
+
+  const rejected = logPath();
+  writeFileSync(rejected, [
+    JSON.stringify({ phase: 'final-boundary' }),
+    rec(2, 'start', 'progress-read'),
+    rec(2, 'spawn', 'progress-read'),
+    rec(2, 'end', 'progress-read'),
+  ].join('\n') + '\n');
+  await assert.rejects(
+    assertPollingStopped({
+      logPath: rejected,
+      readCount: () => 1,
+      events: [{ type: 'final' }],
+      finalIndex: 0,
+      observeMs: 20,
+      drainTimeoutMs: 1000,
+    }),
+    /new agent-read dispatch after final boundary/,
+  );
 });
 
 test('barrier FAILS on a deliberate late progress event after final', async () => {

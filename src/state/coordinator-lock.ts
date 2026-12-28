@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { BridgeError, ErrorCodes } from '../errors.js';
+import { validSourceKind, type SourceKind } from '../source-routing.js';
 import { FileLock } from './file-lock.js';
 
 export interface Reservation {
@@ -11,6 +12,14 @@ export interface Reservation {
   messageId?: string;
   /** Source-creation reservations distinguish intent from an actual send. */
   phase?: 'prepared' | 'sending';
+  /** Exact source-turn identity; absent on legacy and non-source reservations. */
+  generation?: number;
+  requestTag?: string;
+  topic?: string;
+  sourceKeyHash?: string;
+  sourceKind?: SourceKind;
+  rulesHash?: string;
+  root?: string;
 }
 
 /**
@@ -51,8 +60,33 @@ export class CoordinatorLock {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
       throw error;
     }
-    const value = JSON.parse(text) as Reservation;
-    if (!value || !value.runId || !value.botName || !value.subject) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch (error) {
+      throw new BridgeError(ErrorCodes.state_corrupt,
+        `invalid coordinator reservation for ${this.label}: ${(error as Error).message}`);
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new BridgeError(ErrorCodes.state_corrupt, `invalid coordinator reservation for ${this.label}`);
+    }
+    const value = parsed as Reservation;
+    if (typeof value.runId !== 'string' || !value.runId || typeof value.botName !== 'string' || !value.botName
+      || typeof value.subject !== 'string' || !value.subject
+      || (value.messageId !== undefined && (typeof value.messageId !== 'string' || !value.messageId))
+      || (value.phase !== undefined && value.phase !== 'prepared' && value.phase !== 'sending')
+      || (value.generation !== undefined
+        && (!Number.isSafeInteger(value.generation) || value.generation < 1))
+      || (value.requestTag !== undefined
+        && (typeof value.requestTag !== 'string' || !value.requestTag || value.requestTag.length > 256))
+      || (value.topic !== undefined
+        && (typeof value.topic !== 'string' || !value.topic || value.topic.length > 256))
+      || (value.sourceKeyHash !== undefined
+        && (typeof value.sourceKeyHash !== 'string' || !/^[a-f0-9]{64}$/.test(value.sourceKeyHash)))
+      || (value.sourceKind !== undefined && !validSourceKind(value.sourceKind))
+      || (value.rulesHash !== undefined
+        && (typeof value.rulesHash !== 'string' || !/^[a-f0-9]{64}$/.test(value.rulesHash)))
+      || (value.root !== undefined && (typeof value.root !== 'string' || !value.root || value.root.length > 4096))) {
       throw new BridgeError(ErrorCodes.state_corrupt, `invalid coordinator reservation for ${this.label}`);
     }
     return value;

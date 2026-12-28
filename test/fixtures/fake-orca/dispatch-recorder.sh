@@ -6,11 +6,14 @@
 log_file="${FAKE_ORCA_DISPATCH_LOG:-}"
 real_bin="${FAKE_ORCA_REAL_BIN:-}"
 gate_file="${FAKE_ORCA_GATE_FILE:-}"
-role="other"
-if [ "$1" = "agent" ] && [ "$2" = "read" ]; then role="agent-read"; fi
-if [ "$1" = "orchestration" ] && [ "$2" = "check" ]; then role="orch-check"; fi
-if [ "$1" = "orchestration" ] && [ "$2" = "inbox" ]; then role="orch-inbox"; fi
-if [ "$1" = "bot" ] && [ "$2" = "item" ]; then role="item-show"; fi
+role="${ORCA_BRIDGE_DISPATCH_ROLE:-}"
+if [ -z "$role" ]; then
+  role="other"
+  if [ "$1" = "agent" ] && [ "$2" = "read" ]; then role="agent-read"; fi
+  if [ "$1" = "orchestration" ] && [ "$2" = "check" ]; then role="orch-check"; fi
+  if [ "$1" = "orchestration" ] && [ "$2" = "inbox" ]; then role="orch-inbox"; fi
+  if [ "$1" = "bot" ] && [ "$2" = "item" ]; then role="item-show"; fi
+fi
 if [ -n "$gate_file" ]; then
   while [ ! -e "$gate_file" ]; do sleep 0.01; done
 fi

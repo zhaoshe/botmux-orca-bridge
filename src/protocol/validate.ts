@@ -12,6 +12,7 @@ import {
   type FailureStatus,
   type FinalEvent,
   type HelloEvent,
+  type PendingFinal,
   type ProgressEvent,
   type ReadyEvent,
   type StatusEvent,
@@ -278,6 +279,16 @@ export function parseCommandLine(line: string): ParseResult {
         },
       };
     }
+    case 'final_ack': {
+      const turnId = nonEmptyString(raw.turnId, 256);
+      if (!turnId || !ID_RE.test(turnId)) {
+        return { ok: false, code: 'invalid_command', message: 'final_ack needs a valid turnId', requestId: head.requestId };
+      }
+      return {
+        ok: true,
+        command: { protocol: PROTOCOL, version: PROTOCOL_VERSION, type: 'final_ack', requestId: head.requestId, turnId },
+      };
+    }
     case 'cancel':
     case 'detach':
     case 'reattach':
@@ -308,7 +319,12 @@ export function helloEvent(requestId: string, capabilities: readonly string[]): 
   };
 }
 
-export function readyEvent(requestId: string, state: BackendState, recoveredTurn?: { turnId: string; generation: number }): ReadyEvent {
+export function readyEvent(
+  requestId: string,
+  state: BackendState,
+  recoveredTurn?: { turnId: string; generation: number },
+  pendingFinals?: readonly PendingFinal[],
+): ReadyEvent {
   return {
     protocol: PROTOCOL,
     version: PROTOCOL_VERSION,
@@ -316,6 +332,9 @@ export function readyEvent(requestId: string, state: BackendState, recoveredTurn
     requestId,
     state,
     ...(recoveredTurn ? { recoveredTurn } : {}),
+    ...(pendingFinals && pendingFinals.length > 0
+      ? { pendingFinals: pendingFinals.map((final) => ({ turnId: final.turnId, content: final.content })) }
+      : {}),
   };
 }
 

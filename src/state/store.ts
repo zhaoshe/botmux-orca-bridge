@@ -37,6 +37,12 @@ export interface CoordinatorRequestEntry {
   messageId: string;
   contentHash: string;
   displayText: string;
+  /** Exact source-turn identity captured when the question was submitted. */
+  runId?: string;
+  generation?: number;
+  requestTag?: string;
+  topic?: string;
+  sourceKeyHash?: string;
   /** Present when the bridge handed this source request to another conversation. */
   handoff?: { chatId: string; subject: string; messageId: string };
 }
@@ -56,10 +62,32 @@ export interface LastTurn {
   coordinatorDisplay?: CoordinatorDisplayEntry[];
   coordinatorDispatchAttempt?: number;
   sourceHandoff?: SourceHandoffState;
+  /** Exact source-turn identity captured at turn creation. */
+  runId?: string;
+  generation?: number;
+  topic?: string;
+  sourceKeyHash?: string;
   phase: TurnPhase;
   contentHash: string;
   attempts: number;
   startedAt: string;
+}
+
+/** A source-scoped final retained until the pinned host confirms durable
+ * handoff with `final_ack`, or replays it on an exact original-turn retry. */
+export interface PendingFinalState {
+  turnId: string;
+  content: string;
+  /** Exact original source-turn identity retained with the outcome. */
+  runId: string;
+  botName: string;
+  generation: number;
+  contentHash: string;
+  requestTag?: string;
+  messageId?: string;
+  dispatchAttempt?: number;
+  topic: string;
+  sourceKeyHash: string;
 }
 
 export type SessionStatus = 'starting' | 'ready' | 'busy' | 'closed' | 'detached';
@@ -105,6 +133,7 @@ export interface SessionState {
   controlOnly?: boolean;
   remoteGone?: boolean;
   lastTurn?: LastTurn;
+  pendingFinals?: PendingFinalState[];
   updatedAt: string;
 }
 
@@ -243,6 +272,26 @@ function validateState(value: unknown): SessionState {
         ...(typeof rawHandoff.retryRequestId === 'string' ? { retryRequestId: rawHandoff.retryRequestId } : {}),
       };
     }
+    const turnGeneration = turn.generation;
+    if (turnGeneration !== undefined
+      && (!Number.isSafeInteger(turnGeneration) || Number(turnGeneration) < 1)) {
+      throw new BridgeError(ErrorCodes.state_corrupt, 'lastTurn has invalid source generation');
+    }
+    const turnRunId = typeof turn.runId === 'string' && turn.runId.length > 0 && turn.runId.length <= 256
+      ? turn.runId : undefined;
+    if (turn.runId !== undefined && !turnRunId) {
+      throw new BridgeError(ErrorCodes.state_corrupt, 'lastTurn has invalid source run id');
+    }
+    const turnTopic = typeof turn.topic === 'string' && turn.topic.length > 0 ? turn.topic : undefined;
+    if (turn.topic !== undefined && !turnTopic) {
+      throw new BridgeError(ErrorCodes.state_corrupt, 'lastTurn has invalid source topic');
+    }
+    const turnSourceKeyHash = typeof turn.sourceKeyHash === 'string' && turn.sourceKeyHash.length > 0
+      ? turn.sourceKeyHash : undefined;
+    if (turn.sourceKeyHash !== undefined
+      && (!turnSourceKeyHash || !/^[a-f0-9]{64}$/.test(turnSourceKeyHash))) {
+      throw new BridgeError(ErrorCodes.state_corrupt, 'lastTurn has invalid source key hash');
+    }
     lastTurn = {
       turnId: turn.turnId,
       phase,
@@ -259,7 +308,55 @@ function validateState(value: unknown): SessionState {
       ...(turn.coordinatorDisplay !== undefined ? { coordinatorDisplay: turn.coordinatorDisplay as CoordinatorDisplayEntry[] } : {}),
       ...(turn.coordinatorDispatchAttempt !== undefined ? { coordinatorDispatchAttempt: Number(turn.coordinatorDispatchAttempt) } : {}),
       ...(sourceHandoff ? { sourceHandoff } : {}),
+      ...(turnRunId ? { runId: turnRunId } : {}),
+      ...(turnGeneration !== undefined ? { generation: Number(turnGeneration) } : {}),
+      ...(turnTopic ? { topic: turnTopic } : {}),
+      ...(turnSourceKeyHash ? { sourceKeyHash: turnSourceKeyHash } : {}),
     };
+  }
+  let pendingFinals: PendingFinalState[] | undefined;
+  if (raw.pendingFinals !== undefined) {
+    if (!Array.isArray(raw.pendingFinals) || raw.pendingFinals.length > 4) {
+      throw new BridgeError(ErrorCodes.state_corrupt, 'pendingFinals is invalid');
+    }
+    const seen = new Set<string>();
+    pendingFinals = raw.pendingFinals.map((value) => {
+      if (!value || typeof value !== 'object' || Array.isArray(value)) {
+        throw new BridgeError(ErrorCodes.state_corrupt, 'pendingFinals entry is invalid');
+      }
+      const final = value as Record<string, unknown>;
+      if (typeof final.turnId !== 'string' || final.turnId.length === 0 || final.turnId.length > 256
+        || typeof final.content !== 'string' || Buffer.byteLength(final.content, 'utf8') > 4 * 1024 * 1024
+        || typeof final.runId !== 'string' || final.runId.length === 0 || final.runId.length > 256
+        || typeof final.botName !== 'string' || final.botName.length === 0 || final.botName.length > 256
+        || !Number.isSafeInteger(final.generation) || Number(final.generation) < 1
+        || typeof final.contentHash !== 'string' || !/^[a-f0-9]{32}$/.test(final.contentHash)
+        || typeof final.topic !== 'string' || final.topic.length === 0 || final.topic.length > 256
+        || typeof final.sourceKeyHash !== 'string' || !/^[a-f0-9]{64}$/.test(final.sourceKeyHash)
+        || (final.requestTag !== undefined
+          && (typeof final.requestTag !== 'string' || final.requestTag.length === 0 || final.requestTag.length > 256))
+        || (final.messageId !== undefined
+          && (typeof final.messageId !== 'string' || final.messageId.length === 0 || final.messageId.length > 256))
+        || (final.dispatchAttempt !== undefined
+          && (!Number.isSafeInteger(final.dispatchAttempt) || Number(final.dispatchAttempt) < 0))
+        || seen.has(final.turnId)) {
+        throw new BridgeError(ErrorCodes.state_corrupt, 'pendingFinals entry is invalid');
+      }
+      seen.add(final.turnId);
+      return {
+        turnId: final.turnId,
+        content: final.content,
+        runId: final.runId,
+        botName: final.botName,
+        generation: Number(final.generation),
+        contentHash: final.contentHash,
+        topic: final.topic,
+        sourceKeyHash: final.sourceKeyHash,
+        ...(typeof final.requestTag === 'string' ? { requestTag: final.requestTag } : {}),
+        ...(typeof final.messageId === 'string' ? { messageId: final.messageId } : {}),
+        ...(final.dispatchAttempt !== undefined ? { dispatchAttempt: Number(final.dispatchAttempt) } : {}),
+      };
+    });
   }
   let openingAttempts: number | undefined;
   if (raw.openingAttempts !== undefined) {
@@ -343,10 +440,41 @@ function validateState(value: unknown): SessionState {
       throw new BridgeError(ErrorCodes.state_corrupt, 'invalid coordinator request inventory');
     }
     state.coordinatorRequests = raw.coordinatorRequests.map((entry: Record<string, unknown>) => {
+      const identityRunId = entry.runId;
+      if (identityRunId !== undefined
+        && (typeof identityRunId !== 'string' || identityRunId.length === 0 || identityRunId.length > 256)) {
+        throw new BridgeError(ErrorCodes.state_corrupt, 'invalid coordinator request run id');
+      }
+      const identityGeneration = entry.generation;
+      if (identityGeneration !== undefined
+        && (!Number.isSafeInteger(identityGeneration) || Number(identityGeneration) < 1)) {
+        throw new BridgeError(ErrorCodes.state_corrupt, 'invalid coordinator request generation');
+      }
+      const identityTopic = entry.topic;
+      if (identityTopic !== undefined && (typeof identityTopic !== 'string' || identityTopic.length === 0 || identityTopic.length > 256)) {
+        throw new BridgeError(ErrorCodes.state_corrupt, 'invalid coordinator request topic');
+      }
+      const identityRequestTag = entry.requestTag;
+      if (identityRequestTag !== undefined
+        && (typeof identityRequestTag !== 'string' || identityRequestTag.length === 0 || identityRequestTag.length > 256)) {
+        throw new BridgeError(ErrorCodes.state_corrupt, 'invalid coordinator request tag');
+      }
+      const identitySourceKeyHash = entry.sourceKeyHash;
+      if (identitySourceKeyHash !== undefined
+        && (typeof identitySourceKeyHash !== 'string' || !/^[a-f0-9]{64}$/.test(identitySourceKeyHash))) {
+        throw new BridgeError(ErrorCodes.state_corrupt, 'invalid coordinator request source key hash');
+      }
+      const identity = {
+        ...(typeof identityRunId === 'string' ? { runId: identityRunId } : {}),
+        ...(identityGeneration !== undefined ? { generation: Number(identityGeneration) } : {}),
+        ...(typeof identityTopic === 'string' ? { topic: identityTopic } : {}),
+        ...(typeof identityRequestTag === 'string' ? { requestTag: identityRequestTag } : {}),
+        ...(typeof identitySourceKeyHash === 'string' ? { sourceKeyHash: identitySourceKeyHash } : {}),
+      };
       const handoff = entry.handoff as Record<string, unknown> | undefined;
       if (handoff === undefined) {
         return { turnId: entry.turnId as string, messageId: entry.messageId as string,
-          contentHash: entry.contentHash as string, displayText: entry.displayText as string };
+          contentHash: entry.contentHash as string, displayText: entry.displayText as string, ...identity };
       }
       if (!handoff || typeof handoff.chatId !== 'string' || !CHAT_UUID.test(handoff.chatId)
         || typeof handoff.subject !== 'string' || handoff.subject.length === 0
@@ -355,7 +483,7 @@ function validateState(value: unknown): SessionState {
       }
       return { turnId: entry.turnId as string, messageId: entry.messageId as string,
         contentHash: entry.contentHash as string, displayText: entry.displayText as string,
-        handoff: { chatId: handoff.chatId, subject: handoff.subject, messageId: handoff.messageId } };
+        ...identity, handoff: { chatId: handoff.chatId, subject: handoff.subject, messageId: handoff.messageId } };
     });
   }
   if (lastScreenSequence !== undefined) state.lastScreenSequence = lastScreenSequence;
@@ -364,5 +492,6 @@ function validateState(value: unknown): SessionState {
   if (raw.controlOnly === true) state.controlOnly = true;
   if (raw.remoteGone === true) state.remoteGone = true;
   if (lastTurn) state.lastTurn = lastTurn;
+  if (pendingFinals) state.pendingFinals = pendingFinals;
   return state;
 }

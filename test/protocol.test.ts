@@ -7,6 +7,7 @@ import {
   normalizeBackendState,
   normalizeTerminalScreenEvent,
   parseCommandLine,
+  readyEvent,
   terminalScreenEvent,
 } from '../src/protocol/validate.js';
 
@@ -123,6 +124,24 @@ test('turn accepts optional trustedCaller and rejects a malformed one', () => {
     trustedCaller: { senderType: 'robot' },
   }));
   assert.equal(bad.ok, false);
+});
+
+test('final_ack and ready.pendingFinals match the pinned host contract', () => {
+  const parsed = parseCommandLine(JSON.stringify({
+    ...base, type: 'final_ack', requestId: 'ack-1', turnId: 'turn-1',
+  }));
+  assert.equal(parsed.ok, true);
+  if (parsed.ok) {
+    assert.equal(parsed.command.type, 'final_ack');
+    if (parsed.command.type === 'final_ack') assert.equal(parsed.command.turnId, 'turn-1');
+  }
+  assert.equal(parseCommandLine(JSON.stringify({
+    ...base, type: 'final_ack', requestId: 'ack-2', turnId: 'bad id!',
+  })).ok, false);
+  const ready = readyEvent('ready-1', { version: 1, provider: 'orca', generation: 1 }, undefined, [
+    { turnId: 'turn-1', content: 'BOTMUX_NOTHING_TO_SEND' },
+  ]);
+  assert.deepEqual(ready.pendingFinals, [{ turnId: 'turn-1', content: 'BOTMUX_NOTHING_TO_SEND' }]);
 });
 
 test('bot-chat config requires ORCA_BRIDGE_BOT and keeps agent as the default target', () => {
