@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -759,6 +759,7 @@ test('a native-first pre-bind milestone refuses a second structured handoff with
     FAKE_ORCA_COORDINATOR_ITEM: sharedItem, FAKE_ORCA_COORDINATOR_ITEM_CHAT: chatB,
     FAKE_ORCA_TURN_REPLY_DELAY_MS: '300',
     FAKE_ORCA_ITEM_PREBIND_MILESTONES: JSON.stringify(['NATIVE_PREBIND_PASS']),
+    FAKE_ORCA_ITEM_PREBIND_ONCE: '1',
     FAKE_ORCA_BOT_REPLY_TEXT: 'SOURCE_CHAT_ANSWER',
     FAKE_ORCA_HANDOFF_REPLY_TEXT: 'OWNER_HANDOFF_RESULT',
   } });
@@ -780,11 +781,29 @@ test('a native-first pre-bind milestone refuses a second structured handoff with
     const targetReservation = coordinatorLockPaths(join(hA.dir, 'state'), 'chat', chatB.toLowerCase()).reservation;
     assert.equal(existsSync(targetReservation), false, 'no target handoff reservation is leaked');
     const sourceReservation = coordinatorLockPaths(join(hA.dir, 'state'), 'chat', chatA.toLowerCase()).reservation;
-    assert.equal(existsSync(sourceReservation), true,
-      'the source turn reservation follows the existing definitive-failure lifecycle and is not blindly cleared');
+    assert.equal(existsSync(sourceReservation), false,
+      'the exact pre-send refusal clears only its own source reservation so the source is not permanently busy');
     const persisted = readState(hA.dir, 's-prebind-source');
     const requests = persisted.coordinatorRequests as Array<{ handoff?: unknown }>;
     assert.equal(requests[0]!.handoff, undefined);
+    // The original turn is refused: no resend of the old question and no
+    // re-execution of its work.
+    const questionsBefore = world.orchestrationMessages
+      .filter((m) => m.subject === 'botmux: turn prebind-follow-up').length;
+    const retryIndex = hA.events.length;
+    hA.turn('t1-retry', 'prebind-follow-up', '<user_message>please continue that work</user_message>', caller());
+    const refused = await hA.nextAfter(retryIndex, (e) => e.type === 'failure' && e.turnId === 'prebind-follow-up');
+    assert.equal(refused.type === 'failure' && refused.code, 'turn_refused');
+    assert.equal(hA.world().orchestrationMessages
+      .filter((m) => m.subject === 'botmux: turn prebind-follow-up').length, questionsBefore,
+    'the refused original turn never resends its question');
+    // A distinct following source turn is not blocked by the refusal.
+    const nextIndex = hA.events.length;
+    hA.turn('t2', 'prebind-next', '<user_message>a new request</user_message>', caller());
+    const nextFinal = await hA.nextAfter(nextIndex, (e) => e.type === 'final' && e.turnId === 'prebind-next');
+    assert.equal(nextFinal.type === 'final' && nextFinal.content, 'OWNER_HANDOFF_RESULT');
+    assert.equal(hA.world().orchestrationMessages.filter((m) => m.type === 'handoff').length, 1,
+      'the distinct new request proceeds with one normal handoff');
   } finally { await Promise.all([hA.close(), hB.close()]); }
 });
 
@@ -948,9 +967,9 @@ test('a waiting handoff with a matching milestone reconciles after reattach with
     FAKE_ORCA_COORDINATOR_ITEM: sharedItem, FAKE_ORCA_COORDINATOR_ITEM_CHAT: chatB,
     FAKE_ORCA_TURN_REPLY_DELAY_MS: '200',
     FAKE_ORCA_HANDOFF_MILESTONES: JSON.stringify(['OWNER_PASS_WHILE_WAITING']),
-    FAKE_ORCA_HANDOFF_REPLY_DELAY_MS: '8000',
+    FAKE_ORCA_HANDOFF_REPLY_DELAY_MS: '20000',
     FAKE_ORCA_HANDOFF_REPLY_TEXT: 'OWNER_RESULT_LATE',
-    ORCA_BRIDGE_SOURCE_LOCK_WAIT_S: '1', ORCA_BRIDGE_MAX_TURN_WAIT_S: '2',
+    ORCA_BRIDGE_SOURCE_LOCK_WAIT_S: '1', ORCA_BRIDGE_MAX_TURN_WAIT_S: '5',
   };
   const hA = new SourceHarness({ sessionId: 's-waiting-source', context: groupA, dir: hB.dir, env });
   try {
@@ -987,6 +1006,458 @@ test('a waiting handoff with a matching milestone reconciles after reattach with
     assert.equal(final.type === 'final' && final.content, 'OWNER_RESULT_LATE');
     assert.equal(hA.world().orchestrationMessages.filter((m) => m.type === 'handoff').length, beforeRetry,
       'reattach reconciliation reuses the saved handoff instead of sending a second one');
+  } finally { await Promise.all([hA.close(), hB.close()]); }
+});
+
+/** Seed a long-lived Item with `count` public events (creation event first). */
+function seedLongItem(h: SourceHarness, chatId: string, itemUid: string, count: number): void {
+  const world = h.world();
+  const ownerBotId = '44444444-4444-4444-8444-444444444444';
+  const events: Array<Record<string, unknown>> = [{ id: 'e1', kind: 'made', data: {} }];
+  for (let index = 2; index <= count; index += 1) {
+    events.push({ id: `e${index}`, kind: 'commented', actor: { kind: 'bot', botId: ownerBotId, chatId },
+      data: { text: `old comment ${index}` } });
+  }
+  world.items.push({
+    uid: itemUid, number: world.items.length + 1, owner: { botId: ownerBotId, name: 'test-bot' },
+    title: 'Long lived item', status: 'in_progress', chat: { id: chatId }, links: [], events,
+  } as unknown as FakeOrcaWorld['items'][number]);
+  (world as unknown as { nextItemEvent: number }).nextItemEvent = count + 1;
+  h.writeWorld(world);
+}
+
+test('cross-topic handoffs read the full paginated public Item history', async () => {
+  for (const count of [1, 49, 50, 51, 60, 120]) {
+    const hB = new SourceHarness({ sessionId: `s-page-owner-${count}`, context: groupB });
+    hB.start();
+    const readyB = await hB.next((e) => e.type === 'ready');
+    const chatB = readyB.type === 'ready' ? readyB.state.remoteSessionId! : '';
+    seedLongItem(hB, chatB, sharedItem, count);
+    const hA = new SourceHarness({ sessionId: `s-page-source-${count}`, context: groupA, dir: hB.dir, env: {
+      FAKE_ORCA_COORDINATOR_ITEM: sharedItem, FAKE_ORCA_COORDINATOR_ITEM_CHAT: chatB,
+      FAKE_ORCA_TURN_REPLY_DELAY_MS: '100', FAKE_ORCA_HANDOFF_REPLY_TEXT: 'OWNER_HANDOFF_RESULT',
+      ORCA_BRIDGE_MAX_TURN_WAIT_S: '5',
+    } });
+    try {
+      hA.start();
+      await hA.next((e) => e.type === 'ready');
+      hA.turn('t1', `page-${count}`, 'continue that Item', caller());
+      const final = await hA.next((e) => e.type === 'final' && e.turnId === `page-${count}`, 15000);
+      assert.equal(final.type === 'final' && final.content, 'OWNER_HANDOFF_RESULT', `count ${count}`);
+      assert.equal(hA.world().orchestrationMessages.filter((m) => m.type === 'handoff').length, 1, `count ${count}`);
+      const shows = hA.world().calls.filter((c) => c.args.slice(0, 3).join(' ') === 'bot item show');
+      assert.ok(shows.length >= Math.ceil(count / 50), `count ${count}: paginated reads`);
+    } finally { await Promise.all([hA.close(), hB.close()]); }
+  }
+});
+
+test('a same-request milestone on a later Item page blocks the handoff', async () => {
+  for (const count of [60, 120]) {
+    const hB = new SourceHarness({ sessionId: `s-page2-owner-${count}`, context: groupB });
+    hB.start();
+    const readyB = await hB.next((e) => e.type === 'ready');
+    const chatB = readyB.type === 'ready' ? readyB.state.remoteSessionId! : '';
+    seedLongItem(hB, chatB, sharedItem, count);
+    const hA = new SourceHarness({ sessionId: `s-page2-source-${count}`, context: groupA, dir: hB.dir, env: {
+      FAKE_ORCA_COORDINATOR_ITEM: sharedItem, FAKE_ORCA_COORDINATOR_ITEM_CHAT: chatB,
+      FAKE_ORCA_TURN_REPLY_DELAY_MS: '100', FAKE_ORCA_HANDOFF_REPLY_TEXT: 'OWNER_HANDOFF_RESULT',
+      FAKE_ORCA_ITEM_PREBIND_MILESTONES: JSON.stringify(['PAGE_TWO_PLUS_PASS']),
+      ORCA_BRIDGE_MAX_TURN_WAIT_S: '5',
+    } });
+    try {
+      hA.start();
+      await hA.next((e) => e.type === 'ready');
+      hA.turn('t1', `page2-${count}`, 'continue that Item', caller());
+      const failed = await hA.next((e) => e.type === 'failure' && e.turnId === `page2-${count}`, 15000);
+      assert.equal(failed.type === 'failure' && failed.code, 'handoff_blocked', `count ${count}`);
+      assert.equal(hA.world().orchestrationMessages.filter((m) => m.type === 'handoff').length, 0, `count ${count}`);
+      assert.equal(hA.events.some((e) => e.type === 'final'), false, `count ${count}`);
+    } finally { await Promise.all([hA.close(), hB.close()]); }
+  }
+});
+
+test('a non-advancing paginated cursor fails closed without dispatching a handoff', async () => {
+  const hB = new SourceHarness({ sessionId: 's-cursor-owner', context: groupB });
+  hB.start();
+  const readyB = await hB.next((e) => e.type === 'ready');
+  const chatB = readyB.type === 'ready' ? readyB.state.remoteSessionId! : '';
+  seedLongItem(hB, chatB, sharedItem, 60);
+  const hA = new SourceHarness({ sessionId: 's-cursor-source', context: groupA, dir: hB.dir, env: {
+    FAKE_ORCA_COORDINATOR_ITEM: sharedItem, FAKE_ORCA_COORDINATOR_ITEM_CHAT: chatB,
+    FAKE_ORCA_TURN_REPLY_DELAY_MS: '100', FAKE_ORCA_HANDOFF_REPLY_TEXT: 'OWNER_HANDOFF_RESULT',
+    FAKE_ORCA_ITEM_CURSOR_STUCK: 'e50',
+    ORCA_BRIDGE_MAX_TURN_WAIT_S: '5',
+  } });
+  try {
+    hA.start();
+    await hA.next((e) => e.type === 'ready');
+    hA.turn('t1', 'cursor-stuck', 'continue that Item', caller());
+    const failed = await hA.next((e) => e.type === 'failure' && e.turnId === 'cursor-stuck', 15000);
+    assert.equal(failed.type === 'failure' && failed.code, 'read_failed');
+    assert.equal(failed.type === 'failure' && failed.retryable, true);
+    assert.equal(hA.world().orchestrationMessages.filter((m) => m.type === 'handoff').length, 0);
+    assert.equal(hA.events.some((e) => e.type === 'final'), false);
+  } finally { await Promise.all([hA.close(), hB.close()]); }
+});
+
+test('a pre-bind refusal clears only its exact source reservation across restart and reattach', async () => {
+  const hB = new SourceHarness({ sessionId: 's-refusal-owner', context: groupB });
+  hB.start();
+  const readyB = await hB.next((e) => e.type === 'ready');
+  const chatB = readyB.type === 'ready' ? readyB.state.remoteSessionId! : '';
+  const env = {
+    FAKE_ORCA_COORDINATOR_ITEM: sharedItem, FAKE_ORCA_COORDINATOR_ITEM_CHAT: chatB,
+    FAKE_ORCA_TURN_REPLY_DELAY_MS: '0', FAKE_ORCA_BOT_REPLY_TEXT: 'SOURCE_CHAT_ANSWER',
+    FAKE_ORCA_HANDOFF_REPLY_TEXT: 'OWNER_HANDOFF_RESULT',
+    FAKE_ORCA_ITEM_PREBIND_MILESTONES: JSON.stringify(['NATIVE_PREBIND_PASS']),
+    FAKE_ORCA_ITEM_PREBIND_ONCE: '1',
+  };
+  const hA = new SourceHarness({ sessionId: 's-refusal-source', context: groupA, dir: hB.dir, env });
+  let restarted: SourceHarness | undefined;
+  try {
+    hA.start();
+    const readyA = await hA.next((e) => e.type === 'ready');
+    const chatA = readyA.type === 'ready' ? readyA.state.remoteSessionId! : '';
+    hA.turn('t1', 'refusal-turn', 'continue that Item', caller());
+    const failed = await hA.next((e) => e.type === 'failure' && e.turnId === 'refusal-turn');
+    assert.equal(failed.type === 'failure' && failed.code, 'handoff_blocked');
+    // A source formal reply is present (delay 0) but the competing reply is
+    // never emitted as the bridge final.
+    assert.equal(hA.events.some((e) => e.type === 'final'), false);
+    assert.equal(hA.world().orchestrationMessages.filter((m) => m.type === 'handoff').length, 0);
+    assert.equal(existsSync(coordinatorLockPaths(join(hA.dir, 'state'), 'chat', chatA.toLowerCase()).reservation), false,
+      'the exact source reservation is cleared');
+    await hA.close();
+    restarted = new SourceHarness({ sessionId: 's-refusal-source', context: groupA, dir: hB.dir, env });
+    restarted.start('restart');
+    await restarted.next((e) => e.type === 'ready' && e.requestId === 'restart');
+    // Original-turn retry is refused without resending the old question.
+    const beforeRetry = restarted.world().orchestrationMessages
+      .filter((m) => m.subject === 'botmux: turn refusal-turn').length;
+    restarted.turn('t1-retry', 'refusal-turn', 'continue that Item', caller());
+    const refused = await restarted.next((e) => e.type === 'failure' && e.turnId === 'refusal-turn');
+    assert.equal(refused.type === 'failure' && refused.code, 'turn_refused');
+    assert.equal(restarted.world().orchestrationMessages
+      .filter((m) => m.subject === 'botmux: turn refusal-turn').length, beforeRetry);
+    // A distinct following request proceeds with one normal handoff.
+    restarted.turn('t2', 'after-refusal', 'a new request', caller());
+    const final = await restarted.next((e) => e.type === 'final' && e.turnId === 'after-refusal');
+    assert.equal(final.type === 'final' && final.content, 'OWNER_HANDOFF_RESULT');
+    assert.equal(restarted.world().orchestrationMessages.filter((m) => m.type === 'handoff').length, 1);
+  } finally { await Promise.all([hA.close(), hB.close(), restarted?.close()]); }
+});
+
+test('a pre-bind refusal reports a recoverable failure when the exact reservation cannot be cleared', async () => {
+  const hB = new SourceHarness({ sessionId: 's-refusal-clear-owner', context: groupB });
+  hB.start();
+  const readyB = await hB.next((e) => e.type === 'ready');
+  const chatB = readyB.type === 'ready' ? readyB.state.remoteSessionId! : '';
+  const dir = hB.dir;
+  const releaseRead = join(dir, 'release-item-read');
+  const readBlocked = join(dir, 'item-read-blocked');
+  const env = {
+    FAKE_ORCA_COORDINATOR_ITEM: sharedItem, FAKE_ORCA_COORDINATOR_ITEM_CHAT: chatB,
+    FAKE_ORCA_TURN_REPLY_DELAY_MS: '0', FAKE_ORCA_HANDOFF_REPLY_TEXT: 'OWNER_HANDOFF_RESULT',
+    FAKE_ORCA_ITEM_PREBIND_MILESTONES: JSON.stringify(['NATIVE_PREBIND_PASS']),
+    FAKE_ORCA_ITEM_PREBIND_ONCE: '1',
+    FAKE_ORCA_BLOCK_ROLE: 'bot-item-show', FAKE_ORCA_BLOCK_UNTIL_FILE: releaseRead,
+    FAKE_ORCA_BLOCK_READY_FILE: readBlocked,
+    ORCA_BRIDGE_SOURCE_LOCK_WAIT_S: '5', ORCA_BRIDGE_MAX_TURN_WAIT_S: '5',
+  };
+  const hA = new SourceHarness({ sessionId: 's-refusal-clear-source', context: groupA, dir, env });
+  try {
+    hA.start();
+    const readyA = await hA.next((e) => e.type === 'ready');
+    const chatA = readyA.type === 'ready' ? readyA.state.remoteSessionId! : '';
+    const reservationPath = coordinatorLockPaths(join(dir, 'state'), 'chat', chatA.toLowerCase()).reservation;
+    hA.turn('t1', 'clear-fail', 'continue that Item', caller());
+    await waitForFile(readBlocked);
+    // Another active turn cannot overlap the pending refusal.
+    const overlapIndex = hA.events.length;
+    hA.turn('t-overlap', 'overlap-turn', 'another request', caller());
+    const overlap = await hA.nextAfter(overlapIndex, (e) => e.type === 'failure' && e.turnId === 'overlap-turn');
+    assert.equal(overlap.type === 'failure' && overlap.code, 'busy');
+    // While the refusal is pending, the exact reservation becomes foreign:
+    // clearing it must fail closed rather than touch another request's state.
+    const original = readFileSync(reservationPath, 'utf8');
+    const mutated = JSON.parse(original) as Record<string, unknown>;
+    mutated.requestTag = 'another-request-tag';
+    writeFileSync(reservationPath, JSON.stringify(mutated));
+    writeFileSync(releaseRead, 'release');
+    const failed = await hA.next((e) => e.type === 'failure' && e.turnId === 'clear-fail', 15000);
+    assert.equal(failed.type === 'failure' && failed.code, 'handoff_blocked');
+    assert.equal(failed.type === 'failure' && failed.status, 'ambiguous');
+    assert.equal(failed.type === 'failure' && failed.retryable, true);
+    assert.match(failed.type === 'failure' ? failed.message : '', /could not be safely cleared/);
+    assert.equal(readFileSync(reservationPath, 'utf8'), JSON.stringify(mutated),
+      'a mismatched reservation is never cleared');
+    assert.equal(hA.world().orchestrationMessages.filter((m) => m.type === 'handoff').length, 0);
+    // Restoring the exact reservation lets the original-turn retry finish the
+    // refusal cleanup cleanly.
+    writeFileSync(reservationPath, original);
+    const retryIndex = hA.events.length;
+    hA.turn('t1-retry', 'clear-fail', 'continue that Item', caller());
+    const clean = await hA.nextAfter(retryIndex, (e) => e.type === 'failure' && e.turnId === 'clear-fail', 15000);
+    assert.equal(clean.type === 'failure' && clean.code, 'handoff_blocked');
+    assert.equal(clean.type === 'failure' && clean.status, 'failed');
+    assert.equal(clean.type === 'failure' && clean.retryable, false);
+    assert.equal(existsSync(reservationPath), false, 'the exact reservation is cleared on the clean retry');
+    // A following distinct turn proceeds.
+    const nextIndex = hA.events.length;
+    hA.turn('t2', 'after-clean-refusal', 'a new request', caller());
+    const final = await hA.nextAfter(nextIndex, (e) => e.type === 'final' && e.turnId === 'after-clean-refusal', 15000);
+    assert.equal(final.type === 'final' && final.content, 'OWNER_HANDOFF_RESULT');
+  } finally { await Promise.all([hA.close(), hB.close()]); }
+});
+
+test('a pre-bind refusal stays recoverable when clearing the exact reservation fails', async () => {
+  const hB = new SourceHarness({ sessionId: 's-clear-eacces-owner', context: groupB });
+  hB.start();
+  const readyB = await hB.next((e) => e.type === 'ready');
+  const chatB = readyB.type === 'ready' ? readyB.state.remoteSessionId! : '';
+  const dir = hB.dir;
+  const releaseRead = join(dir, 'release-clear-eacces');
+  const readBlocked = join(dir, 'clear-eacces-blocked');
+  const lockDir = join(dir, 'state', 'coordinator-locks');
+  const env = {
+    FAKE_ORCA_COORDINATOR_ITEM: sharedItem, FAKE_ORCA_COORDINATOR_ITEM_CHAT: chatB,
+    FAKE_ORCA_TURN_REPLY_DELAY_MS: '0', FAKE_ORCA_HANDOFF_REPLY_TEXT: 'OWNER_HANDOFF_RESULT',
+    FAKE_ORCA_ITEM_PREBIND_MILESTONES: JSON.stringify(['NATIVE_PREBIND_PASS']),
+    FAKE_ORCA_ITEM_PREBIND_ONCE: '1',
+    FAKE_ORCA_BLOCK_ROLE: 'bot-item-show', FAKE_ORCA_BLOCK_UNTIL_FILE: releaseRead,
+    FAKE_ORCA_BLOCK_READY_FILE: readBlocked,
+    ORCA_BRIDGE_SOURCE_LOCK_WAIT_S: '5', ORCA_BRIDGE_MAX_TURN_WAIT_S: '5',
+  };
+  const hA = new SourceHarness({ sessionId: 's-clear-eacces-source', context: groupA, dir, env });
+  try {
+    hA.start();
+    const readyA = await hA.next((e) => e.type === 'ready');
+    const chatA = readyA.type === 'ready' ? readyA.state.remoteSessionId! : '';
+    const reservationPath = coordinatorLockPaths(join(dir, 'state'), 'chat', chatA.toLowerCase()).reservation;
+    hA.turn('t1', 'clear-eacces', 'continue that Item', caller());
+    await waitForFile(readBlocked);
+    // Make the exact reservation impossible to remove while the fence runs.
+    chmodSync(lockDir, 0o500);
+    writeFileSync(releaseRead, 'release');
+    const failed = await hA.next((e) => e.type === 'failure' && e.turnId === 'clear-eacces', 15000);
+    assert.equal(failed.type === 'failure' && failed.code, 'handoff_blocked');
+    assert.equal(failed.type === 'failure' && failed.status, 'ambiguous');
+    assert.equal(failed.type === 'failure' && failed.retryable, true);
+    assert.match(failed.type === 'failure' ? failed.message : '', /could not be safely cleared/);
+    assert.equal(existsSync(reservationPath), true, 'a reservation that could not be cleared is retained');
+    assert.equal(hA.world().orchestrationMessages.filter((m) => m.type === 'handoff').length, 0);
+    // Once the filesystem allows the cleanup, the original-turn retry finishes
+    // the refusal cleanly and a following request proceeds.
+    chmodSync(lockDir, 0o700);
+    const retryIndex = hA.events.length;
+    hA.turn('t1-retry', 'clear-eacces', 'continue that Item', caller());
+    const clean = await hA.nextAfter(retryIndex, (e) => e.type === 'failure' && e.turnId === 'clear-eacces', 15000);
+    assert.equal(clean.type === 'failure' && clean.code, 'handoff_blocked');
+    assert.equal(clean.type === 'failure' && clean.status, 'failed');
+    assert.equal(clean.type === 'failure' && clean.retryable, false);
+    assert.equal(existsSync(reservationPath), false, 'the exact reservation is cleared once cleanup succeeds');
+    const nextIndex = hA.events.length;
+    hA.turn('t2', 'after-clear-eacces', 'a new request', caller());
+    const final = await hA.nextAfter(nextIndex, (e) => e.type === 'final' && e.turnId === 'after-clear-eacces', 15000);
+    assert.equal(final.type === 'final' && final.content, 'OWNER_HANDOFF_RESULT');
+  } finally {
+    try { chmodSync(lockDir, 0o700); } catch { /* directory may not exist */ }
+    await Promise.all([hA.close(), hB.close()]);
+  }
+});
+
+test('a same-request milestone written while waiting for the target chat lock blocks the handoff', async () => {
+  const hB = new SourceHarness({ sessionId: 's-lockrace-owner', context: groupB });
+  hB.start();
+  const readyB = await hB.next((e) => e.type === 'ready');
+  const chatB = readyB.type === 'ready' ? readyB.state.remoteSessionId! : '';
+  const dir = hB.dir;
+  const hA = new SourceHarness({ sessionId: 's-lockrace-source', context: groupA, dir, env: {
+    FAKE_ORCA_COORDINATOR_ITEM: sharedItem, FAKE_ORCA_COORDINATOR_ITEM_CHAT: chatB,
+    FAKE_ORCA_TURN_REPLY_DELAY_MS: '0', FAKE_ORCA_HANDOFF_REPLY_TEXT: 'OWNER_HANDOFF_RESULT',
+    ORCA_BRIDGE_MAX_TURN_WAIT_S: '15', ORCA_BRIDGE_SOURCE_LOCK_WAIT_S: '15',
+  } });
+  const targetLock = new CoordinatorLock(join(dir, 'state'), 'chat', chatB.toLowerCase(), 'test target lock');
+  let unlockTarget: (() => void) | undefined;
+  try {
+    unlockTarget = await targetLock.acquire(Date.now() + 15000);
+    hA.start();
+    const readyA = await hA.next((e) => e.type === 'ready');
+    const chatA = readyA.type === 'ready' ? readyA.state.remoteSessionId! : '';
+    hA.turn('t1', 'lock-race', 'continue that Item', caller());
+    // Wait until the bridge has read the Item, evaluated the first fence and
+    // released its source lock to wait on the target chat lock.
+    const deadline = Date.now() + 10000;
+    let bind: FakeOrcaWorld['orchestrationMessages'][number] | undefined;
+    for (;;) {
+      const world = hA.world();
+      bind = world.orchestrationMessages.find((m) => m.subject === 'botmux coordinator item');
+      const read = world.calls.some((c) => c.args.slice(0, 3).join(' ') === 'bot item show');
+      const sourceReservation = existsSync(coordinatorLockPaths(join(dir, 'state'), 'chat', chatA.toLowerCase()).reservation);
+      if (bind && read && !sourceReservation) break;
+      if (Date.now() > deadline) assert.fail('the bridge never reached the target-lock wait');
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    const payload = (bind?.payload ?? {}) as Record<string, unknown>;
+    const world = hA.world();
+    const item = world.items.find((i) => i.uid === sharedItem);
+    assert.ok(item);
+    item.events.push({
+      id: `e${(world as unknown as { nextItemEvent: number }).nextItemEvent++}`, kind: 'commented',
+      actor: { kind: 'bot', botId: payload.botId, chatId: chatB },
+      data: { text: `BOTMUX_ITEM_MILESTONE_V1 ${JSON.stringify({
+        runId: payload.runId, questionId: payload.questionId, turnId: payload.turnId,
+        generation: payload.generation, requestTag: payload.requestTag, botId: payload.botId,
+        itemUid: payload.itemUid, text: 'NATIVE_PASS_DURING_LOCK_WAIT',
+      })}` },
+    } as unknown as FakeOrcaWorld['items'][number]['events'][number]);
+    hA.writeWorld(world);
+    unlockTarget();
+    unlockTarget = undefined;
+    const failed = await hA.next((e) => e.type === 'failure' && e.turnId === 'lock-race', 20000);
+    assert.equal(failed.type === 'failure' && failed.code, 'handoff_blocked');
+    assert.equal(hA.world().orchestrationMessages.filter((m) => m.type === 'handoff').length, 0,
+      'a milestone written during the lock wait blocks the second dispatch');
+    assert.equal(hA.events.some((e) => e.type === 'final'), false);
+    assert.equal(existsSync(coordinatorLockPaths(join(dir, 'state'), 'chat', chatA.toLowerCase()).reservation), false);
+  } finally {
+    unlockTarget?.();
+    await Promise.all([hA.close(), hB.close()]);
+  }
+});
+
+test('a malformed bound-bot milestone naming this request fails closed without a handoff', async () => {
+  const cases: Array<{ name: string; env: Record<string, string>; blocked: boolean }> = [
+    { name: 'truncated-json', blocked: true, env: {
+      FAKE_ORCA_ITEM_PREBIND_RAW: JSON.stringify([
+        'BOTMUX_ITEM_MILESTONE_V1 {"runId":"__RUN_ID__","questionId":"__QUESTION_ID__","turnId":"__TURN_ID__","text":"cut',
+      ]),
+    } },
+    { name: 'incomplete-object', blocked: true, env: {
+      FAKE_ORCA_ITEM_PREBIND_RAW: JSON.stringify([
+        'BOTMUX_ITEM_MILESTONE_V1 {"questionId":"__QUESTION_ID__","text":"missing identity"}',
+      ]),
+    } },
+    { name: 'unrelated-malformed', blocked: false, env: {
+      FAKE_ORCA_ITEM_PREBIND_RAW: JSON.stringify(['BOTMUX_ITEM_MILESTONE_V1 not-json']),
+    } },
+    { name: 'user-malformed-with-identity', blocked: false, env: {
+      FAKE_ORCA_ITEM_PREBIND_RAW: JSON.stringify([
+        'BOTMUX_ITEM_MILESTONE_V1 {"questionId":"__QUESTION_ID__"',
+      ]),
+      FAKE_ORCA_ITEM_PREBIND_ACTOR: JSON.stringify({ kind: 'user' }),
+    } },
+    { name: 'quoted-envelope', blocked: false, env: {
+      FAKE_ORCA_ITEM_PREBIND_RAW: JSON.stringify([
+        'quoted BOTMUX_ITEM_MILESTONE_V1 {"questionId":"__QUESTION_ID__"}',
+      ]),
+    } },
+  ];
+  for (const [index, c] of cases.entries()) {
+    const hB = new SourceHarness({ sessionId: `s-malformed-owner-${index}`, context: groupB });
+    hB.start();
+    const readyB = await hB.next((e) => e.type === 'ready');
+    const chatB = readyB.type === 'ready' ? readyB.state.remoteSessionId! : '';
+    const hA = new SourceHarness({ sessionId: `s-malformed-source-${index}`, context: groupA, dir: hB.dir, env: {
+      FAKE_ORCA_COORDINATOR_ITEM: sharedItem, FAKE_ORCA_COORDINATOR_ITEM_CHAT: chatB,
+      FAKE_ORCA_TURN_REPLY_DELAY_MS: '100', FAKE_ORCA_HANDOFF_REPLY_TEXT: 'OWNER_HANDOFF_RESULT',
+      ORCA_BRIDGE_MAX_TURN_WAIT_S: '5', ...c.env,
+    } });
+    try {
+      hA.start();
+      await hA.next((e) => e.type === 'ready');
+      hA.turn('t1', `malformed-${index}`, 'continue that Item', caller());
+      if (c.blocked) {
+        const failed = await hA.next((e) => e.type === 'failure' && e.turnId === `malformed-${index}`, 15000);
+        assert.equal(failed.type === 'failure' && failed.code, 'handoff_blocked', c.name);
+        assert.equal(hA.world().orchestrationMessages.filter((m) => m.type === 'handoff').length, 0, c.name);
+        assert.equal(hA.events.some((e) => e.type === 'final'), false, c.name);
+      } else {
+        const final = await hA.next((e) => e.type === 'final' && e.turnId === `malformed-${index}`, 15000);
+        assert.equal(final.type === 'final' && final.content, 'OWNER_HANDOFF_RESULT', c.name);
+        assert.equal(hA.world().orchestrationMessages.filter((m) => m.type === 'handoff').length, 1, c.name);
+      }
+    } finally { await Promise.all([hA.close(), hB.close()]); }
+  }
+});
+
+test('a stale or mismatched tracked handoff never bypasses the fence or sends another handoff', async () => {
+  const hB = new SourceHarness({ sessionId: 's-tracked-owner', context: groupB });
+  hB.start();
+  const readyB = await hB.next((e) => e.type === 'ready');
+  const chatB = readyB.type === 'ready' ? readyB.state.remoteSessionId! : '';
+  const env = {
+    FAKE_ORCA_COORDINATOR_ITEM: sharedItem, FAKE_ORCA_COORDINATOR_ITEM_CHAT: chatB,
+    FAKE_ORCA_TURN_REPLY_DELAY_MS: '100',
+    FAKE_ORCA_HANDOFF_REPLY_DELAY_MS: '15000', FAKE_ORCA_HANDOFF_REPLY_TEXT: 'OWNER_HANDOFF_RESULT',
+    ORCA_BRIDGE_SOURCE_LOCK_WAIT_S: '2', ORCA_BRIDGE_MAX_TURN_WAIT_S: '5',
+  };
+  const hA = new SourceHarness({ sessionId: 's-tracked-source', context: groupA, dir: hB.dir, env });
+  try {
+    hA.start();
+    await hA.next((e) => e.type === 'ready');
+    hA.turn('t1', 'tracked-handoff', 'continue that Item', caller());
+    const first = await hA.next((e) => e.type === 'failure' && e.turnId === 'tracked-handoff', 10000);
+    assert.equal(first.type === 'failure' && first.code, 'turn_timeout');
+    const statePath = stateFilePath(hA.dir, 's-tracked-source');
+    const baseline = readFileSync(statePath, 'utf8');
+    const initial = JSON.parse(baseline) as Record<string, unknown>;
+    assert.equal(((initial.lastTurn as Record<string, unknown>).sourceHandoff as Record<string, unknown>).phase, 'waiting');
+    assert.equal(hA.world().orchestrationMessages.filter((m) => m.type === 'handoff').length, 1);
+    await hA.close();
+    // The provider keeps session state in memory, so each mutated state is
+    // loaded by a fresh provider process (restart/reattach semantics).
+    const attempt = async (mutate: (state: Record<string, unknown>) => void): Promise<Event> => {
+      const state = JSON.parse(baseline) as Record<string, unknown>;
+      mutate(state);
+      writeFileSync(statePath, JSON.stringify(state));
+      const h = new SourceHarness({ sessionId: 's-tracked-source', context: groupA, dir: hB.dir, env });
+      try {
+        h.start('restart');
+        await h.next((e) => e.type === 'ready' && e.requestId === 'restart');
+        h.turn('retry', 'tracked-handoff', 'continue that Item', caller());
+        return await h.next((e) => (e.type === 'failure' || e.type === 'final') && e.turnId === 'tracked-handoff', 15000);
+      } finally { await h.close(); }
+    };
+    // Wrong target chat, subject, Item or phase: never skip the fence or send.
+    for (const mutate of [
+      (state: Record<string, unknown>) => {
+        ((state.lastTurn as Record<string, unknown>).sourceHandoff as Record<string, unknown>).targetChatId = randomUUID();
+      },
+      (state: Record<string, unknown>) => {
+        ((state.lastTurn as Record<string, unknown>).sourceHandoff as Record<string, unknown>).subject = 'botmux: source handoff other';
+      },
+      (state: Record<string, unknown>) => {
+        ((state.lastTurn as Record<string, unknown>).sourceHandoff as Record<string, unknown>).itemUid = 'abababab-5555-4555-8555-555555555555';
+      },
+      (state: Record<string, unknown>) => {
+        delete ((state.lastTurn as Record<string, unknown>).sourceHandoff as Record<string, unknown>).messageId;
+      },
+    ]) {
+      const outcome = await attempt(mutate);
+      assert.equal(outcome.type === 'failure' && outcome.code, 'handoff_failed');
+      assert.equal(outcome.type === 'failure' && outcome.status, 'ambiguous');
+      assert.match(outcome.type === 'failure' ? outcome.message : '', /tracked source handoff state is inconsistent/);
+      assert.equal(hB.world().orchestrationMessages.filter((m) => m.type === 'handoff').length, 1,
+        'a corrupt tracked handoff never becomes a new send');
+    }
+    // Inventory-only receipt: a handoff was already sent, so the bridge
+    // reconciles it instead of sending another.
+    const world = hB.world();
+    for (const entry of world.pendingBotReplies as Array<{ deliverAt?: number }>) {
+      if (entry && typeof entry === 'object') entry.deliverAt = 0;
+    }
+    hB.writeWorld(world);
+    const recovered = await attempt((state) => { delete (state.lastTurn as Record<string, unknown>).sourceHandoff; });
+    assert.equal(recovered.type === 'final' && recovered.content, 'OWNER_HANDOFF_RESULT');
+    assert.equal(hB.world().orchestrationMessages.filter((m) => m.type === 'handoff').length, 1);
+    // A mismatched inventory receipt is never adopted and never triggers a send.
+    const mismatched = await attempt((state) => {
+      delete (state.lastTurn as Record<string, unknown>).sourceHandoff;
+      (((state.coordinatorRequests as Array<Record<string, unknown>>)[0]!).handoff as Record<string, unknown>).chatId = randomUUID();
+    });
+    assert.equal(mismatched.type === 'failure' && mismatched.code, 'handoff_failed');
+    assert.equal(hB.world().orchestrationMessages.filter((m) => m.type === 'handoff').length, 1);
   } finally { await Promise.all([hA.close(), hB.close()]); }
 });
 

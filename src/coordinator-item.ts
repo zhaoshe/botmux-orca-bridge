@@ -61,6 +61,8 @@ export interface ItemSnapshot {
   links?: ItemLink[];
   /** Latest public event id reported by Orca, when it reports one. */
   lastEventId?: string;
+  /** Set when Orca returned one oldest-first page of a longer event history. */
+  nextCursor?: string;
   events: ItemEvent[];
 }
 
@@ -117,7 +119,9 @@ export function parseItemSnapshot(raw: unknown): ItemSnapshot {
     || typeof item.title !== 'string' || typeof item.status !== 'string' || !Object.keys(STATUS_LABELS).includes(item.status)
     || !isRecord(item.owner) || (item.owner.name !== null && item.owner.name !== undefined && typeof item.owner.name !== 'string')
     || typeof item.owner.botId !== 'string' || !CHAT_UUID.test(item.owner.botId)
-    || !Array.isArray(events) || events.length > 256) throw bad();
+    // A public page is bounded by the API page size (50); this is only a
+    // sanity bound against an unbounded/malformed record.
+    || !Array.isArray(events) || events.length > 1000) throw bad();
   const ownerName = typeof item.owner.name === 'string' && item.owner.name.length > 0 ? item.owner.name : undefined;
   let chatId: string | undefined;
   let chatKind: string | undefined;
@@ -154,11 +158,17 @@ export function parseItemSnapshot(raw: unknown): ItemSnapshot {
     if (typeof item.lastEventId !== 'string' || !EVENT_ID.test(item.lastEventId)) throw bad();
     lastEventId = item.lastEventId;
   }
+  let nextCursor: string | undefined;
+  if (raw.nextCursor !== undefined && raw.nextCursor !== null) {
+    if (typeof raw.nextCursor !== 'string' || !EVENT_ID.test(raw.nextCursor)) throw bad();
+    nextCursor = raw.nextCursor;
+  }
   return { uid: item.uid, number: item.number, title: item.title, status: item.status,
     ...(ownerName ? { botName: ownerName } : {}), botId: item.owner.botId,
     ...(chatId ? { chatId } : {}), ...(chatKind ? { chatKind } : {}),
     ...(links !== undefined ? { links } : {}),
-    ...(lastEventId ? { lastEventId } : {}), events };
+    ...(lastEventId ? { lastEventId } : {}),
+    ...(nextCursor ? { nextCursor } : {}), events };
 }
 
 export function verifyItemOwner(snapshot: ItemSnapshot, binding: CoordinatorItemBinding): void {
@@ -237,40 +247,229 @@ export function itemUpdates(
   return { cursor, milestones };
 }
 
+/** Bounded complete-history read over the real public Item pagination:
+ * `bot item show <uid> [--after <eventId>]` returns one oldest-first page of
+ * at most 50 events plus `nextCursor` while more remain. */
+export const MAX_ITEM_EVENT_PAGES = 40;
+export const MAX_ITEM_EVENTS = 2000;
+
+export type ItemPageReader = (after: string | undefined) => Promise<ItemSnapshot>;
+
+function uniqueRequestTokens(binding: CoordinatorItemBinding): string[] {
+  return (['questionId', 'turnId', 'requestTag'] as const)
+    .filter((key) => typeof binding[key] === 'string' && binding[key].length > 0)
+    .map((key) => `${JSON.stringify(key)}:${JSON.stringify(binding[key])}`);
+}
+
+function mentionsRequestExact(raw: string, binding: CoordinatorItemBinding): boolean {
+  return uniqueRequestTokens(binding).some((token) => raw.includes(token));
+}
+
+/** True when an envelope carries every required field with a valid shape, so
+ * a mismatch means "a different well-formed request", not corruption. */
+function envelopeStructurallyComplete(p: Record<string, unknown>): boolean {
+  return typeof p.runId === 'string' && p.runId.length > 0
+    && typeof p.questionId === 'string' && p.questionId.length > 0
+    && typeof p.turnId === 'string' && p.turnId.length > 0
+    && typeof p.requestTag === 'string' && p.requestTag.length > 0
+    && typeof p.generation === 'number' && Number.isSafeInteger(p.generation) && p.generation >= 1
+    && typeof p.botId === 'string' && p.botId.length > 0
+    && typeof p.itemUid === 'string' && p.itemUid.length > 0
+    && publicLine(p.text, 240);
+}
+
+export type RequestMilestoneClassification =
+  | { kind: 'none' }
+  | { kind: 'match'; eventId: string; text: string }
+  | { kind: 'uncertain'; eventId: string; reason: string };
+
+/** Classify one bound-bot `BOTMUX_ITEM_MILESTONE_V1` comment for the
+ * duplicate-dispatch fence.
+ *
+ * - `match`: a complete, valid exact-request milestone (refuse a second dispatch).
+ * - `uncertain`: a bound-bot envelope that names this exact request
+ *   (`questionId`, `turnId` or `requestTag`) but is malformed, truncated or
+ *   incomplete (fail closed instead of assuming no prior execution).
+ * - `none`: unrelated/other-request, forged, quoted or non-authorized prose. */
+export function classifyRequestMilestone(
+  event: ItemEvent, binding: CoordinatorItemBinding, owningChatId?: string,
+): RequestMilestoneClassification {
+  if (event.kind !== 'commented' || event.actor?.kind !== 'bot' || event.actor.botId !== binding.botId) return { kind: 'none' };
+  if (owningChatId && typeof event.actor.chatId === 'string'
+    && normalizeChatId(event.actor.chatId) !== normalizeChatId(owningChatId)) return { kind: 'none' };
+  const raw = event.data?.text;
+  if (typeof raw !== 'string' || !raw.startsWith(ITEM_MILESTONE_PREFIX)) return { kind: 'none' };
+  const body = raw.slice(ITEM_MILESTONE_PREFIX.length);
+  if (raw.length > 4096) {
+    return mentionsRequestExact(body, binding)
+      ? { kind: 'uncertain', eventId: event.id, reason: 'the milestone comment is oversized or truncated' }
+      : { kind: 'none' };
+  }
+  let parsed: unknown;
+  try { parsed = JSON.parse(body); } catch {
+    return mentionsRequestExact(body, binding)
+      ? { kind: 'uncertain', eventId: event.id, reason: 'the milestone comment is malformed or truncated' }
+      : { kind: 'none' };
+  }
+  if (!isRecord(parsed)) return { kind: 'none' };
+  const exact = requestMilestoneEvent(event, binding, owningChatId);
+  if (exact) return { kind: 'match', eventId: exact.eventId, text: exact.text };
+  if (envelopeStructurallyComplete(parsed)) return { kind: 'none' };
+  const uniqueMatch = (['questionId', 'turnId', 'requestTag'] as const)
+    .some((key) => parsed[key] !== undefined && parsed[key] === binding[key]);
+  if (uniqueMatch) {
+    return { kind: 'uncertain', eventId: event.id, reason: 'the milestone comment names this exact request but is incomplete or invalid' };
+  }
+  const uniqueConflict = (['questionId', 'turnId', 'requestTag'] as const)
+    .some((key) => parsed[key] !== undefined && parsed[key] !== binding[key]);
+  if (!uniqueConflict) {
+    const otherMatch = parsed.runId === binding.runId || parsed.itemUid === binding.itemUid;
+    const otherConflict = (parsed.runId !== undefined && parsed.runId !== binding.runId)
+      || (parsed.itemUid !== undefined && parsed.itemUid !== binding.itemUid);
+    if (otherMatch && !otherConflict) {
+      return { kind: 'uncertain', eventId: event.id, reason: 'the milestone comment matches this session or Item but is incomplete' };
+    }
+  }
+  return { kind: 'none' };
+}
+
+/** Read every public page of an Item's event history (or every page after an
+ * explicit cursor) with bounded completeness and consistency checks.
+ *
+ * - Cursors must be valid event ids, match the last event of the page and
+ *   strictly advance; repeated or duplicate events fail closed.
+ * - Ownership identity (uid, bot, owning chat) must stay stable across pages.
+ * - A reported `lastEventId` must equal the last event read (or the cursor
+ *   when nothing is newer); a full read must start at the `made` event.
+ * - An empty history without a reported latest event is a complete empty read. */
+export async function readItemHistory(
+  readPage: ItemPageReader,
+  binding: CoordinatorItemBinding,
+  options: { after?: string } = {},
+): Promise<ItemSnapshot> {
+  const fromStart = options.after === undefined;
+  const pages: ItemSnapshot[] = [];
+  const seen = new Set<string>();
+  let cursor = options.after;
+  let total = 0;
+  let firstChatId: string | undefined;
+  for (let pageIndex = 0; ; pageIndex += 1) {
+    if (pageIndex >= MAX_ITEM_EVENT_PAGES) {
+      throw new BridgeError(ErrorCodes.read_failed,
+        `Item event history exceeds the bounded complete-read limit (${MAX_ITEM_EVENT_PAGES} pages)`);
+    }
+    const page = await readPage(cursor);
+    verifyItemOwner(page, binding);
+    if (pageIndex === 0) {
+      firstChatId = page.chatId;
+    } else if (page.chatId !== firstChatId) {
+      throw new BridgeError(ErrorCodes.read_failed,
+        'the public Item record changed its responsible conversation during the paginated read');
+    }
+    let previous: string | undefined;
+    for (const event of page.events) {
+      if (previous !== undefined && eventOrder(event.id) <= eventOrder(previous)) {
+        throw new BridgeError(ErrorCodes.read_failed, 'public Item events are not in ascending order');
+      }
+      if (pageIndex > 0 && cursor !== undefined && eventOrder(event.id) <= eventOrder(cursor)) {
+        throw new BridgeError(ErrorCodes.read_failed, 'public Item pagination returned an event at or before its cursor');
+      }
+      if (seen.has(event.id)) {
+        throw new BridgeError(ErrorCodes.read_failed, 'public Item pagination repeated an event');
+      }
+      seen.add(event.id);
+      previous = event.id;
+    }
+    total += page.events.length;
+    if (total > MAX_ITEM_EVENTS) {
+      throw new BridgeError(ErrorCodes.read_failed,
+        `Item event history exceeds the bounded complete-read limit (${MAX_ITEM_EVENTS} events)`);
+    }
+    pages.push(page);
+    if (page.nextCursor === undefined) break;
+    const last = page.events[page.events.length - 1];
+    if (!last || page.nextCursor !== last.id) {
+      throw new BridgeError(ErrorCodes.read_failed,
+        'public Item nextCursor does not match the last event returned for the page');
+    }
+    if (cursor !== undefined && eventOrder(page.nextCursor) <= eventOrder(cursor)) {
+      throw new BridgeError(ErrorCodes.read_failed, 'public Item nextCursor did not advance');
+    }
+    cursor = page.nextCursor;
+  }
+  const lastPage = pages[pages.length - 1]!;
+  const events = pages.flatMap((page) => page.events);
+  const latest = events[events.length - 1];
+  if (lastPage.lastEventId !== undefined) {
+    if (events.length === 0) {
+      if (options.after === undefined || lastPage.lastEventId !== options.after) {
+        throw new BridgeError(ErrorCodes.read_failed,
+          'the public Item reports a latest event that is not in its history');
+      }
+    } else if (eventOrder(latest!.id) !== eventOrder(lastPage.lastEventId)) {
+      throw new BridgeError(ErrorCodes.read_failed,
+        'the public Item history does not reach its reported latest event');
+    }
+  }
+  if (fromStart && events.length > 0 && events[0]!.kind !== 'made') {
+    throw new BridgeError(ErrorCodes.read_failed,
+      'the public Item history does not start at the Item creation event');
+  }
+  return { ...lastPage, events };
+}
+
+export type PriorRequestMilestone =
+  | { status: 'none' }
+  | { status: 'match'; eventId: string }
+  | { status: 'uncertain'; eventId: string; reason: string };
+
 /** Deterministic duplicate-dispatch fence for a cross-conversation bind.
  *
- * Before the bridge creates its first structured handoff, a public Item event
- * already recording a pass for this exact source request means the work was
- * attempted outside the bridge (for example a native chat-to-chat handoff).
- * A match is evidence to refuse a second dispatch, not proof of success. The
- * history must be complete enough to trust: truncated/sliding snapshots,
- * missing creation events or a missing latest event fail closed. */
+ * Before the bridge creates its first structured handoff, a complete public
+ * Item history that already records a pass for this exact source request
+ * means the work was attempted outside the bridge (for example a native
+ * chat-to-chat handoff). A match is evidence to refuse a second dispatch,
+ * never proof of success. The snapshot must be a complete history: an
+ * unconsumed cursor, missing creation event, or mismatch with the reported
+ * latest event fails closed. */
 export function findPriorRequestMilestone(
   snapshot: ItemSnapshot, binding: CoordinatorItemBinding,
-): { eventId: string } | undefined {
+): PriorRequestMilestone {
   verifyItemOwner(snapshot, binding);
-  if (snapshot.events.length >= 256) {
+  if (snapshot.nextCursor !== undefined) {
     throw new BridgeError(ErrorCodes.read_failed,
-      'Item event history may be truncated; refusing to dispatch a handoff without complete coverage');
+      'Item event history is not complete; refusing to dispatch a handoff without complete coverage');
   }
   const events = sortedEvents(snapshot.events);
-  if (!events.some((e) => e.kind === 'made')) {
+  if (events.length === 0) {
+    if (snapshot.lastEventId !== undefined) {
+      throw new BridgeError(ErrorCodes.read_failed,
+        'Item reports a latest event but returned no history; refusing to dispatch a handoff');
+    }
+    return { status: 'none' };
+  }
+  if (events[0]!.kind !== 'made') {
     throw new BridgeError(ErrorCodes.read_failed,
       'Item event history does not include the Item creation event; refusing to dispatch a handoff without complete coverage');
   }
-  const latest = events[events.length - 1];
-  if (snapshot.lastEventId && latest && eventOrder(latest.id) !== eventOrder(snapshot.lastEventId)) {
+  const latest = events[events.length - 1]!;
+  if (snapshot.lastEventId !== undefined && eventOrder(latest.id) !== eventOrder(snapshot.lastEventId)) {
     throw new BridgeError(ErrorCodes.read_failed,
       'Item event history does not include the latest public event; refusing to dispatch a handoff without complete coverage');
   }
+  let uncertain: { eventId: string; reason: string } | undefined;
   for (const e of events) {
-    const milestone = requestMilestoneEvent(e, binding, snapshot.chatId);
-    if (milestone) return { eventId: milestone.eventId };
+    const classified = classifyRequestMilestone(e, binding, snapshot.chatId);
+    if (classified.kind === 'match') return { status: 'match', eventId: classified.eventId };
+    if (classified.kind === 'uncertain' && !uncertain) uncertain = { eventId: classified.eventId, reason: classified.reason };
   }
-  return undefined;
+  return uncertain ? { status: 'uncertain', ...uncertain } : { status: 'none' };
 }
 
-export function formatCoordinatorItem(protocol: BotChatTurnProtocol, botName: string): string {
+export function formatCoordinatorItem(
+  protocol: BotChatTurnProtocol, botName: string, options?: { sourceScoped?: boolean },
+): string {
+  const sourceScoped = options?.sourceScoped === true;
   const bind = JSON.stringify({ schema: COORDINATOR_ITEM_SCHEMA, kind: 'bind', ...protocol,
     questionId: '<original-question-id>', botName, botId: '<actual-owner-bot-UUID>',
     itemUid: '<selected-Item-UID>', afterEventId: '<last-event-read>' });
@@ -281,16 +480,23 @@ export function formatCoordinatorItem(protocol: BotChatTurnProtocol, botName: st
     `<botmux_coordinator_item schema="${COORDINATOR_ITEM_SCHEMA}">`,
     'After you have read/chosen or created the real Item, bind it to THIS original question before dispatching substantial work. No Item is required for a short answer.',
     'Read `orca bot item show <Item UID> --json`. Use its actual item.uid, owner.botId, owner.name and latest observed event ID. Do not guess from a title, Item number, or a shared chat. Bind only an Item owned by the configured Bot and safe to name to this source.',
-    'If the selected Item\'s owning chat (`item.chat.id`) is a different conversation, send ONLY this bind (with `afterEventId` = the latest event id you read before any work) and wait for the bridge\'s `<botmux_source_handoff>`: do not send a native chat-to-chat handoff or `orca orchestration send`/handoff to that chat, do not write milestones on the Item yourself, and do not send your own final reply to the original question. The bridge hands the request to the owning coordinator and relays its reply as the final. If the owning chat is this conversation, continue the Item and record milestones here as usual.',
-    'Do not bind after a native handoff or after a same-request milestone already exists; the bridge refuses a duplicate dispatch.',
+    ...(sourceScoped ? [
+      'If the selected Item\'s owning chat (`item.chat.id`) is this conversation, continue the Item here: record milestones on that Item and send exactly one native formal reply to the original question.',
+      'If the owning chat is a different conversation, send ONLY this bind (with `afterEventId` = the latest event id you read before any work) and wait for the bridge\'s `<botmux_source_handoff>`: do not send a native chat-to-chat handoff or `orca orchestration send`/handoff to that chat, do not write milestones on the Item yourself, and do not send your own final reply to the original question. The bridge hands the request to the owning coordinator and relays its reply as the final.',
+      'Do not bind after a native handoff or after a same-request milestone already exists; the bridge refuses a duplicate dispatch.',
+    ] : []),
     'Fill the placeholders in this JSON using the public record and original question ID; preserve all other fields, including requestTag:',
     bind,
     `Send it with "\${ORCA_CLI_COMMAND:-orca}" orchestration send --to ${shellQuote(`run:${protocol.runId}`)} --run ${shellQuote(protocol.runId)} --type status --thread-id "$QUESTION_ID" --subject '${ITEM_BIND_SUBJECT}' --payload "$BIND_JSON" --body 'Item selected'. Use your own chat identity; never borrow another Bot or owner identity.`,
-    'Then record short milestones on that same actual Item with `orca bot item comment <Item UID> --text "$MILESTONE"`; MILESTONE is this exact prefix plus the completed JSON, on one line:',
+    sourceScoped
+      ? 'When this conversation owns the Item (the same-chat case above), record short milestones on that same actual Item with `orca bot item comment <Item UID> --text "$MILESTONE"`; MILESTONE is this exact prefix plus the completed JSON, on one line:'
+      : 'Then record short milestones on that same actual Item with `orca bot item comment <Item UID> --text "$MILESTONE"`; MILESTONE is this exact prefix plus the completed JSON, on one line:',
     `${ITEM_MILESTONE_PREFIX}${milestone}`,
     'Only the text field is published. It must be <=240 characters of public completed work or a real blocker, with no raw commands/results, secrets, private reasoning, or other source content. Other comments are not displayed.',
     'Pass these exact source fields and the actual Item UID to the responsible executor. Have the authorized Bot record its verified milestones on the Item; do not impersonate a Bot to post. Follow native permissions when the responsible chat differs.',
-    'No event means no new milestone. Do not manufacture updates, create a second Item for a follow-up, or close the Item. Still send exactly one native formal reply to the original question.',
+    sourceScoped
+      ? 'No event means no new milestone. Do not manufacture updates, create a second Item for a follow-up, or close the Item. When this conversation owns the Item, still send exactly one native formal reply to the original question; when another conversation owns it, do not send your own final because the bridge relays that owner\'s reply as the final.'
+      : 'No event means no new milestone. Do not manufacture updates, create a second Item for a follow-up, or close the Item. Still send exactly one native formal reply to the original question.',
     '</botmux_coordinator_item>',
   ].join('\n');
 }

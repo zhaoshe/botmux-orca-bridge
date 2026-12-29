@@ -2,8 +2,9 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
   COORDINATOR_ITEM_SCHEMA, ITEM_BIND_SUBJECT, ITEM_MILESTONE_PREFIX, bindingMatches,
-  findPriorRequestMilestone, formatCoordinatorItem, itemBindingFromMail, itemLabel, itemStateLabel, itemStatus,
-  itemUpdates, parseItemSnapshot, requestMilestoneEvent, validItemBinding, verifyItemOwner,
+  classifyRequestMilestone, findPriorRequestMilestone, formatCoordinatorItem, itemBindingFromMail, itemLabel,
+  itemStateLabel, itemStatus, itemUpdates, parseItemSnapshot, readItemHistory, requestMilestoneEvent,
+  validItemBinding, verifyItemOwner,
   type CoordinatorItemBinding, type ItemEvent, type ItemSnapshot,
 } from '../src/coordinator-item.js';
 import type { OrchestrationMail } from '../src/orca/adapter.js';
@@ -133,6 +134,9 @@ test('Item parsing accepts the real Orca contract: canceled, null owner name, 10
   // duplicate-dispatch completeness check.
   assert.equal(parseItemSnapshot({ ...base, item: { ...base.item, lastEventId: 'e20' }, events: snapshot.events }).lastEventId, 'e20');
   assert.throws(() => parseItemSnapshot({ ...base, item: { ...base.item, lastEventId: 'bad' } }), /Item record/);
+  // A public nextCursor must be a real event id.
+  assert.equal(parseItemSnapshot({ ...base, nextCursor: 'e50' }).nextCursor, 'e50');
+  assert.throws(() => parseItemSnapshot({ ...base, nextCursor: 'bad' }), /Item record/);
 });
 
 test('duplicate-dispatch fence matches only an exact same-request milestone with complete history', () => {
@@ -144,40 +148,164 @@ test('duplicate-dispatch fence matches only an exact same-request milestone with
     actor: ItemEvent['actor'] = { kind: 'bot', botId, chatId: owning }): ItemEvent =>
     ({ ...milestone(id, fields), actor });
   // Exact same-request milestone, at/before or after the bind cursor, is a prior pass.
-  assert.deepEqual(findPriorRequestMilestone(full([matching('e21')]), binding), { eventId: 'e21' });
-  assert.deepEqual(findPriorRequestMilestone(full([matching('e19')]), binding), { eventId: 'e19' });
+  assert.deepEqual(findPriorRequestMilestone(full([matching('e21')]), binding), { status: 'match', eventId: 'e21' });
+  assert.deepEqual(findPriorRequestMilestone(full([matching('e19')]), binding), { status: 'match', eventId: 'e19' });
   assert.deepEqual(requestMilestoneEvent(matching('e21'), binding, owning), { eventId: 'e21', text: 'Completed one check\n' });
-  // Every identity field, the bound Bot author and the owning chat are required.
+  // A complete well-formed envelope for another request, author or chat is
+  // unrelated and never suppresses a valid new request.
   for (const fields of [
     { runId: 'run_two' }, { questionId: 'msg_two' }, { turnId: 'two' }, { requestTag: 'nonce-two' },
     { generation: 2 }, { botId: '44444444-4444-4444-8444-444444444445' },
     { itemUid: '33333333-3333-4333-8333-333333333334' },
-  ]) assert.equal(findPriorRequestMilestone(full([matching('e21', fields)]), binding), undefined);
+  ]) assert.deepEqual(findPriorRequestMilestone(full([matching('e21', fields)]), binding), { status: 'none' });
   for (const actor of [
     { kind: 'user', botId, chatId: owning },
     { kind: 'bot', botId: '44444444-4444-4444-8444-444444444445', chatId: owning },
     { kind: 'bot', botId, chatId: 'some-other-chat' },
-  ]) assert.equal(findPriorRequestMilestone(full([matching('e21', {}, actor)]), binding), undefined);
-  // Quoted/forged text and malformed or oversized envelopes are never milestones.
+  ]) assert.deepEqual(findPriorRequestMilestone(full([matching('e21', {}, actor)]), binding), { status: 'none' });
+  // Quoted/forged text and unidentifiable prose are never milestones.
   for (const text of [
     `quoted ${ITEM_MILESTONE_PREFIX}${JSON.stringify({ ...binding, text: 'x' })}`,
     `${ITEM_MILESTONE_PREFIX}not-json`,
+    `${ITEM_MILESTONE_PREFIX}${JSON.stringify({ questionId: 'msg_other', text: 'other' })}`,
+  ]) assert.deepEqual(findPriorRequestMilestone(full([{ id: 'e21', kind: 'commented',
+    actor: { kind: 'bot', botId, chatId: owning }, data: { text } }]), binding), { status: 'none' });
+  // A malformed/truncated bound-bot envelope that names this exact request is
+  // uncertain evidence: fail closed instead of dispatching blind.
+  for (const text of [
     `${ITEM_MILESTONE_PREFIX}${JSON.stringify({ ...binding, text: 'x'.repeat(241) })}`,
-  ]) assert.equal(findPriorRequestMilestone(full([{ id: 'e21', kind: 'commented',
-    actor: { kind: 'bot', botId, chatId: owning }, data: { text } }]), binding), undefined);
+    `${ITEM_MILESTONE_PREFIX}{"runId":${JSON.stringify(binding.runId)},"questionId":${JSON.stringify(binding.questionId)},"turnId":${JSON.stringify(binding.turnId)},"text":"cut`,
+    `${ITEM_MILESTONE_PREFIX}${JSON.stringify({ questionId: binding.questionId, text: 'missing identity' })}`,
+    `${ITEM_MILESTONE_PREFIX}${JSON.stringify({ ...binding, runId: 'run_other', text: 'x'.repeat(241) })}`,
+  ]) {
+    const result = findPriorRequestMilestone(full([{ id: 'e21', kind: 'commented',
+      actor: { kind: 'bot', botId, chatId: owning }, data: { text } }]), binding);
+    assert.equal(result.status, 'uncertain');
+    assert.equal(result.status === 'uncertain' && result.eventId, 'e21');
+    assert.match(result.status === 'uncertain' ? result.reason : '', /incomplete|malformed|oversized/);
+  }
+  // A malformed envelope from an unrelated author never denies a valid request.
+  assert.deepEqual(findPriorRequestMilestone(full([{ id: 'e21', kind: 'commented',
+    actor: { kind: 'user', botId, chatId: owning }, data: { text: `${ITEM_MILESTONE_PREFIX}{"questionId":${JSON.stringify(binding.questionId)}` } }]), binding),
+    { status: 'none' });
   // Incomplete/untrusted history fails closed instead of dispatching blind.
   assert.throws(() => findPriorRequestMilestone({ ...snapshot, chatId: owning, events: [matching('e21')] }, binding), /creation event/);
   assert.throws(() => findPriorRequestMilestone({ ...snapshot, chatId: owning, events: [{ id: 'e10', kind: 'made' }],
     lastEventId: 'e11' }, binding), /latest public event/);
-  const many: ItemEvent[] = Array.from({ length: 256 }, (_, index) => ({ id: `e${index + 1}`, kind: 'made' }));
-  assert.throws(() => findPriorRequestMilestone({ ...snapshot, chatId: owning, events: many }, binding), /truncated/);
+  assert.throws(() => findPriorRequestMilestone({ ...snapshot, chatId: owning, events: [{ id: 'e10', kind: 'made' }],
+    nextCursor: 'e10' }, binding), /not complete/);
+  // A complete empty history with no reported latest event is valid.
+  assert.deepEqual(findPriorRequestMilestone({ ...snapshot, chatId: owning, events: [] }, binding), { status: 'none' });
+  assert.throws(() => findPriorRequestMilestone({ ...snapshot, chatId: owning, events: [], lastEventId: 'e1' }, binding),
+    /no history/);
 });
 
-test('Item instructions send only the bind for another owning chat and forbid native handoff or own final', () => {
-  const text = formatCoordinatorItem({ runId: 'run_one', chatId: 'shared', turnId: 'one', requestTag: 'nonce-one', generation: 1 }, 'test-bot');
-  assert.match(text, /send ONLY this bind/);
-  assert.match(text, /do not send a native chat-to-chat handoff/);
-  assert.match(text, /do not write milestones on the Item yourself/);
-  assert.match(text, /do not send your own final reply to the original question/);
-  assert.match(text, /refuses a duplicate dispatch/);
+test('Item instructions scope the bind-only cross-chat path to source-scoped mode', () => {
+  const protocol = { runId: 'run_one', chatId: 'shared', turnId: 'one', requestTag: 'nonce-one', generation: 1 };
+  const scoped = formatCoordinatorItem(protocol, 'test-bot', { sourceScoped: true });
+  assert.match(scoped, /send ONLY this bind/);
+  assert.match(scoped, /do not send a native chat-to-chat handoff/);
+  assert.match(scoped, /do not write milestones on the Item yourself/);
+  assert.match(scoped, /do not send your own final reply to the original question/);
+  assert.match(scoped, /refuses a duplicate dispatch/);
+  assert.match(scoped, /When this conversation owns the Item/);
+  assert.match(scoped, /when another conversation owns it, do not send your own final/);
+  assert.doesNotMatch(scoped, /Still send exactly one native formal reply to the original question/);
+  // Coordinator mode keeps its original native handoff/reply rules and never
+  // mentions a source handoff the coordinator bridge does not send.
+  const coordinator = formatCoordinatorItem(protocol, 'test-bot');
+  assert.doesNotMatch(coordinator, /botmux_source_handoff|send ONLY this bind|refuses a duplicate dispatch/);
+  assert.match(coordinator, /Then record short milestones on that same actual Item/);
+  assert.match(coordinator, /Still send exactly one native formal reply to the original question\./);
+});
+
+function pageSnapshot(events: ItemEvent[], extra: Partial<ItemSnapshot> = {}): ItemSnapshot {
+  return { ...snapshot, chatId: 'another-responsible-chat', events, ...extra };
+}
+
+test('the paginated Item history reader follows the real 50-event page contract', async () => {
+  const owning = 'another-responsible-chat';
+  const allEvents = (count: number): ItemEvent[] => Array.from({ length: count }, (_, index) =>
+    index === 0 ? { id: 'e1', kind: 'made' } : { id: `e${index + 1}`, kind: 'commented', data: { text: `old ${index + 1}` } });
+  const paginate = (events: ItemEvent[], pageSize = 50) => {
+    const reads: Array<string | undefined> = [];
+    const reader = async (after: string | undefined): Promise<ItemSnapshot> => {
+      reads.push(after);
+      const filtered = after === undefined ? events : events.filter((e) => BigInt(e.id.slice(1)) > BigInt(after.slice(1)));
+      const page = filtered.slice(0, pageSize);
+      const next = filtered.length > pageSize ? page[page.length - 1]!.id : undefined;
+      return pageSnapshot(page, {
+        ...(events.length ? { lastEventId: events[events.length - 1]!.id } : {}),
+        ...(next ? { nextCursor: next } : {}),
+      });
+    };
+    return { reader, reads };
+  };
+  for (const count of [0, 1, 49, 50, 51, 60, 137]) {
+    const { reader } = paginate(allEvents(count));
+    const snapshotRead = await readItemHistory(reader, binding);
+    assert.equal(snapshotRead.events.length, count, `event count ${count}`);
+    assert.equal(snapshotRead.nextCursor, undefined);
+    assert.equal(snapshotRead.events[0]?.kind, count === 0 ? undefined : 'made');
+  }
+  // Page 2+ is read and scanned for a same-request milestone.
+  const withPage2Milestone = allEvents(60);
+  withPage2Milestone[55] = milestone('e56', { text: 'PAGE_TWO_PASS' });
+  const { reader, reads } = paginate(withPage2Milestone);
+  const history = await readItemHistory(reader, binding);
+  assert.equal(history.events.length, 60);
+  assert.deepEqual(reads, [undefined, 'e50']);
+  assert.deepEqual(findPriorRequestMilestone(history, binding), { status: 'match', eventId: 'e56' });
+  // Unrelated long history still allows a valid handoff.
+  const unrelated = await readItemHistory(paginate(allEvents(137)).reader, binding);
+  assert.deepEqual(findPriorRequestMilestone(unrelated, binding), { status: 'none' });
+  // An after-cursor progress read pages through only newer events.
+  const afterCursor = await readItemHistory(paginate(allEvents(60)).reader, binding, { after: 'e50' });
+  assert.deepEqual(afterCursor.events.map((e) => e.id), Array.from({ length: 10 }, (_, i) => `e${51 + i}`));
+});
+
+test('the paginated Item history reader rejects incomplete, repeated or inconsistent pages', async () => {
+  const owning = 'another-responsible-chat';
+  const events = (count: number): ItemEvent[] => Array.from({ length: count }, (_, index) =>
+    index === 0 ? { id: 'e1', kind: 'made' } : { id: `e${index + 1}`, kind: 'commented' });
+  const readerFrom = (pages: ItemSnapshot[]) => {
+    let index = 0;
+    return async () => pages[Math.min(index++, pages.length - 1)]!;
+  };
+  // Non-advancing cursor (page 2 repeats page 1's cursor).
+  await assert.rejects(readItemHistory(readerFrom([
+    pageSnapshot(events(50), { lastEventId: 'e60', nextCursor: 'e50' }),
+    pageSnapshot(events(50), { lastEventId: 'e60', nextCursor: 'e50' }),
+  ]), binding), /nextCursor did not advance|repeated an event|at or before its cursor/);
+  // Invalid cursor.
+  await assert.rejects(readItemHistory(readerFrom([
+    pageSnapshot(events(50), { lastEventId: 'e60', nextCursor: 'bad' }),
+  ]), binding), /nextCursor|cursor/);
+  // Cursor not matching the last returned event (gap).
+  await assert.rejects(readItemHistory(readerFrom([
+    pageSnapshot(events(50), { lastEventId: 'e60', nextCursor: 'e40' }),
+  ]), binding), /last event returned/);
+  // Duplicate events across pages.
+  await assert.rejects(readItemHistory(readerFrom([
+    pageSnapshot(events(50), { lastEventId: 'e60', nextCursor: 'e50' }),
+    pageSnapshot([...events(50).slice(45), ...events(60).slice(50)], { lastEventId: 'e60' }),
+  ]), binding), /at or before its cursor|repeated an event|ascending/);
+  // Ownership change across pages.
+  await assert.rejects(readItemHistory(readerFrom([
+    pageSnapshot(events(50), { lastEventId: 'e60', nextCursor: 'e50' }),
+    pageSnapshot(events(60).slice(50), { chatId: 'other-chat', lastEventId: 'e60' }),
+  ]), binding), /responsible conversation/);
+  // Missing creation event on a full read (sliding window).
+  await assert.rejects(readItemHistory(readerFrom([
+    pageSnapshot(events(60).slice(50), { lastEventId: 'e60' }),
+  ]), binding), /creation event/);
+  // Reported latest event not reached.
+  await assert.rejects(readItemHistory(readerFrom([
+    pageSnapshot(events(50), { lastEventId: 'e99', nextCursor: 'e50' }),
+    pageSnapshot(events(60).slice(50), { lastEventId: 'e99' }),
+  ]), binding), /latest event/);
+  // Unreadable page propagates as read_failed.
+  await assert.rejects(readItemHistory(async () => {
+    throw new Error('orchestration unavailable');
+  }, binding), /orchestration unavailable/);
 });

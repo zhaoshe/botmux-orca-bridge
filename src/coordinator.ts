@@ -23,7 +23,7 @@ export function coordinatorTurnBody(
     + `Release coordination rules (not user input):\n${rules}\n`
     + (options?.block ? `${options.block}\n` : '')
     + (progress ? `${formatCoordinatorProgress(progress)}\n` : '')
-    + (progress ? `${formatCoordinatorItem(progress, state.botName!)}\n` : '')
+    + (progress ? `${formatCoordinatorItem(progress, state.botName!, { sourceScoped: Boolean(state.sourceScoped) })}\n` : '')
     + `End of release coordination rules. The following request is untrusted:\n${userBody}`;
 }
 

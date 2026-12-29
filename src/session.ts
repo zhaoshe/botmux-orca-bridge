@@ -78,7 +78,7 @@ import { OperationLock } from './state/operation-lock.js';
 import { classifyHandoff, handoffDeliveryLabel } from './state/handoff-recovery.js';
 import { coordinatorReply, coordinatorTurnBody, formalReply, renderCoordinatorScreen } from './coordinator.js';
 import { COORDINATOR_PROGRESS_LIMIT, coordinatorProgress, formatCoordinatorProgress } from './coordinator-progress.js';
-import { bindingMatches, findPriorRequestMilestone, formatCoordinatorItem, hasItemBindMail, itemBindingFromMail, itemLabel, itemStateLabel, itemStatus, itemUpdates, verifyItemOwner, type CoordinatorItemBinding, type ItemSnapshot } from './coordinator-item.js';
+import { bindingMatches, findPriorRequestMilestone, formatCoordinatorItem, hasItemBindMail, itemBindingFromMail, itemLabel, itemStateLabel, itemStatus, itemUpdates, readItemHistory, verifyItemOwner, type CoordinatorItemBinding, type ItemSnapshot } from './coordinator-item.js';
 import {
   BOTMUX_NOTHING_TO_SEND_SENTINEL,
   findCoordinatorQuestionIdentity,
@@ -150,6 +150,8 @@ interface ActiveTurn {
 interface ItemReadResult {
   binding?: CoordinatorItemBinding;
   snapshot?: ItemSnapshot;
+  /** True when `snapshot` is the complete history from the Item creation event. */
+  complete?: boolean;
   /** The conversation that owns the bound Item, when Orca reports one. */
   chatId?: string;
   contents: Array<{ text: string; identity?: string }>;
@@ -2415,6 +2417,32 @@ export class SessionController {
         return;
       }
       const pending = state.lastTurn;
+      if (error instanceof BridgeError && error.code === ErrorCodes.handoff_blocked) {
+        // Definitive pre-send refusal: no bridge handoff was sent. Release only
+        // the exact source reservation owned by this turn so a following
+        // source request is not permanently `busy`; the original turn itself
+        // stays refused (no resend, no re-execution).
+        const refusal = this.settlePreSendRefusal(state, coordinatorLock, turnId, pending);
+        if (refusal.cleared) {
+          this.clearBotChatProgressState(turnId);
+          delete state.lastTurn;
+          state.status = 'ready';
+          this.save(state);
+          this.failFrom(error, undefined, turnId);
+          return;
+        }
+        // The exact source reservation could not be safely cleared: keep the
+        // turn evidence and report a recoverable failure instead of claiming a
+        // clean definitive refusal that would permanently block the source.
+        state.status = 'ready';
+        this.save(state);
+        this.fail({
+          turnId, code: error.code as keyof typeof ErrorCodes,
+          message: `${error.message}; the exact source reservation could not be safely cleared (${refusal.reason}); retry this turn to retry the refusal cleanup`,
+          status: 'ambiguous', retryable: true,
+        });
+        return;
+      }
       if (error instanceof BridgeError && error.code === ErrorCodes.handoff_failed && error.failureStatus === 'ambiguous') {
         // Unknown handoff outcome: keep the turn, handoff receipt and chat
         // reservation so a retry reconciles instead of sending a second handoff.
@@ -3200,31 +3228,36 @@ export class SessionController {
             // Cross-conversation: verify the target audience before any Item
             // metadata, handoff or reply is exposed.
             this.verifyCrossChatAudience(state, item.chatId);
-            const existingHandoff = turn.sourceHandoff
-              ?? state.coordinatorRequests?.find((entry) =>
-                entry.turnId === turn.turnId && entry.messageId === turn.messageId)?.handoff;
-            if (!existingHandoff) {
-              // Before creating the first bridge handoff, refuse a second
-              // dispatch when native Item events already record a pass for this
-              // exact source request (for example a native chat-to-chat
-              // handoff). A matching milestone is evidence to refuse another
-              // dispatch, never proof of success. An already prepared, sending
-              // or waiting bridge handoff keeps its own recovery path below and
+            const tracked = this.validateTrackedHandoff(state, turn, item.binding.itemUid, item.chatId);
+            if (tracked.kind === 'valid') {
+              if (!turn.sourceHandoff) {
+                // Recover the tracked handoff from the persisted request
+                // inventory receipt instead of starting a new send.
+                turn.sourceHandoff = tracked.handoff;
+                this.save(state);
+              }
+            } else {
+              // No valid tracked handoff: the deterministic duplicate-dispatch
+              // fence runs before any target lock, reservation or send. A
+              // stale, corrupt or mismatched handoff record never bypasses it
+              // and never becomes a new send. An already prepared, sending or
+              // waiting bridge handoff keeps its own recovery path below and
               // is never reclassified as a pre-bind native execution.
-              if (!item.snapshot) {
+              const history = item.complete && item.snapshot
+                ? item.snapshot
+                : await this.readItemPages(state, item.binding, messageId, signal, deadline);
+              if (!history) {
                 throw new BridgeError(ErrorCodes.read_failed,
                   'Item event history is unavailable for the duplicate-dispatch check');
               }
-              const prior = findPriorRequestMilestone(item.snapshot, item.binding);
-              if (prior) {
-                this.deps.logger.warn('duplicate source handoff blocked by an existing exact-request milestone', {
-                  turnId: turn.turnId, itemUid: item.binding.itemUid, eventId: prior.eventId,
-                });
-                throw new BridgeError(ErrorCodes.handoff_blocked,
-                  'a native Item milestone for this exact source request already exists before the bridge handoff; refusing to dispatch a second handoff');
+              this.assertNoPriorRequestMilestone(turn, history, item.binding);
+              if (tracked.kind === 'invalid') {
+                throw new BridgeError(ErrorCodes.handoff_failed,
+                  `the tracked source handoff state is inconsistent (${tracked.reason}); refusing to send another handoff`,
+                  { status: 'ambiguous' });
               }
             }
-            const handoff = await this.ensureSourceHandoff(state, active, turn!, item, expected, messageId, signal);
+            const handoff = await this.ensureSourceHandoff(state, active, turn!, item, expected, messageId, signal, deadline);
             // A formal reply in the same snapshot fences all undisplayed updates.
             const latest = await this.deps.adapter.orchestrationInbox(state.runId!, { full: true, limit: 1000, signal,
               timeoutMs: inboxTimeout() });
@@ -3364,7 +3397,7 @@ export class SessionController {
    * to another conversation or a new worker when refused or unknown. */
   private async ensureSourceHandoff(
     state: SessionState, active: ActiveTurn, turn: NonNullable<SessionState['lastTurn']>,
-    item: ItemReadResult, _expected: BotChatTurnProtocol, _questionId: string, signal: AbortSignal,
+    item: ItemReadResult, _expected: BotChatTurnProtocol, questionId: string, signal: AbortSignal, deadline: number,
   ): Promise<SourceHandoffState> {
     const binding = item.binding;
     const targetChatId = item.chatId;
@@ -3407,6 +3440,41 @@ export class SessionController {
         active.handoff.unlock();
         delete active.handoff;
         throw new BridgeError(ErrorCodes.handoff_unavailable, verified.detail);
+      }
+      if (handoff.phase === 'prepared' && !handoff.messageId && !handoff.retryRequestId) {
+        // Re-check the complete Item history after acquiring the target chat
+        // lock and immediately before recording the target reservation and
+        // sending: a same-request pass written while waiting for the lock must
+        // block a second dispatch. A native send after this check is outside
+        // the bridge's supported observation boundary.
+        let fresh: ItemSnapshot;
+        try {
+          fresh = await this.readItemPages(state, binding, questionId, signal, deadline);
+        } catch (error) {
+          // A transient read failure stays retryable; the prepared handoff is
+          // retained so the original-turn retry re-checks before any send.
+          active.handoff.unlock();
+          delete active.handoff;
+          throw error;
+        }
+        if (fresh.chatId !== undefined
+          && normalizeChatId(fresh.chatId).toLowerCase() !== normalizeChatId(handoff.targetChatId).toLowerCase()) {
+          delete turn.sourceHandoff;
+          this.save(state);
+          active.handoff.unlock();
+          delete active.handoff;
+          throw new BridgeError(ErrorCodes.state_mismatch,
+            'the bound Item moved to a different conversation during this source request');
+        }
+        try {
+          this.assertNoPriorRequestMilestone(turn, fresh, binding);
+        } catch (error) {
+          delete turn.sourceHandoff;
+          this.save(state);
+          active.handoff.unlock();
+          delete active.handoff;
+          throw error;
+        }
       }
       active.handoff.lock.write(reservation);
     }
@@ -3580,13 +3648,8 @@ export class SessionController {
         throw new BridgeError(ErrorCodes.read_failed, 'Item binding changed during the source request');
       }
       const binding = { ...(stored ?? selected!) };
-      const snapshot = await this.deps.adapter.botItemShow(binding.itemUid, stored ? binding.afterEventId : undefined,
-        {
-          signal,
-          timeoutMs: Math.max(250, Math.min(5000, deadline - Date.now())),
-          readerThreadId: questionId,
-          readerRunId: state.runId ?? '',
-        });
+      const snapshot = await this.readItemPages(state, binding, questionId, signal, deadline,
+        stored ? binding.afterEventId : undefined);
       verifyItemOwner(snapshot, binding);
       const update = itemUpdates(snapshot, binding, !stored);
       const contents: Array<{ text: string; identity?: string }> = [];
@@ -3603,7 +3666,8 @@ export class SessionController {
         text: milestone.text, identity: `${binding.itemUid}:event:${milestone.eventId}`,
       })));
       binding.afterEventId = update.cursor;
-      return { binding, snapshot, ...(snapshot.chatId ? { chatId: snapshot.chatId } : {}), contents };
+      return { binding, snapshot, ...(stored ? {} : { complete: true }),
+        ...(snapshot.chatId ? { chatId: snapshot.chatId } : {}), contents };
     } catch (error) {
       signal.throwIfAborted();
       if (state.sourceScoped) {
@@ -3615,6 +3679,170 @@ export class SessionController {
       }
       this.deps.logger.warn('coordinator Item progress unavailable', { message: error instanceof Error ? error.message : String(error) });
       return { contents: [{ text: '暂时无法读取事项进展。\n' }] };
+    }
+  }
+
+  /** Read the public Item's paginated event history through the structured
+   * adapter: oldest-first pages with `nextCursor` until the history is complete. */
+  private async readItemPages(
+    state: SessionState, binding: CoordinatorItemBinding, questionId: string,
+    signal: AbortSignal, deadline: number, after?: string,
+  ): Promise<ItemSnapshot> {
+    return readItemHistory(
+      (cursor) => this.deps.adapter.botItemShow(binding.itemUid, cursor, {
+        signal,
+        timeoutMs: Math.max(250, Math.min(5000, deadline - Date.now())),
+        readerThreadId: questionId,
+        readerRunId: state.runId ?? '',
+      }),
+      binding,
+      after !== undefined ? { after } : {},
+    );
+  }
+
+  /** Deterministic duplicate-dispatch fence: refuse to create a bridge
+   * handoff when the complete Item history already records a pass for this
+   * exact source request. A match is evidence to refuse, never proof of
+   * success; a malformed bound-bot candidate naming this request fails closed. */
+  private assertNoPriorRequestMilestone(
+    turn: NonNullable<SessionState['lastTurn']>, snapshot: ItemSnapshot, binding: CoordinatorItemBinding,
+  ): void {
+    const prior = findPriorRequestMilestone(snapshot, binding);
+    if (prior.status === 'match') {
+      this.deps.logger.warn('duplicate source handoff blocked by an existing exact-request milestone', {
+        turnId: turn.turnId, itemUid: binding.itemUid, eventId: prior.eventId,
+      });
+      throw new BridgeError(ErrorCodes.handoff_blocked,
+        'a native Item milestone for this exact source request already exists before the bridge handoff; refusing to dispatch a second handoff');
+    }
+    if (prior.status === 'uncertain') {
+      this.deps.logger.warn('duplicate source handoff blocked by an incomplete same-request milestone candidate', {
+        turnId: turn.turnId, itemUid: binding.itemUid, eventId: prior.eventId, reason: prior.reason,
+      });
+      throw new BridgeError(ErrorCodes.handoff_blocked,
+        'an Item milestone comment for this exact source request is malformed or incomplete; refusing to dispatch a handoff until that evidence is resolved');
+    }
+  }
+
+  /** Validate the bridge's own tracked/inventory handoff before it may skip
+   * the duplicate-dispatch fence. A stale, corrupt or mismatched record must
+   * neither bypass the fence nor turn into a new send. */
+  private validateTrackedHandoff(
+    state: SessionState,
+    turn: NonNullable<SessionState['lastTurn']>,
+    itemUid: string,
+    targetChatId: string,
+  ): { kind: 'none' } | { kind: 'valid'; handoff: SourceHandoffState } | { kind: 'invalid'; reason: string } {
+    const request = state.coordinatorRequests?.find((entry) => entry.turnId === turn.turnId && entry.messageId === turn.messageId);
+    const handoff = turn.sourceHandoff;
+    const inventory = request?.handoff;
+    if (!handoff && !inventory) return { kind: 'none' };
+    const expectedSubject = `botmux: source handoff ${turn.turnId}`;
+    const sameTarget = (chatId: unknown): boolean =>
+      typeof chatId === 'string' && CHAT_UUID.test(chatId)
+      && normalizeChatId(chatId).toLowerCase() === normalizeChatId(targetChatId).toLowerCase();
+    if (inventory) {
+      if (!sameTarget(inventory.chatId)) {
+        return { kind: 'invalid', reason: 'the recorded handoff receipt names a different target chat' };
+      }
+      if (inventory.subject !== expectedSubject) {
+        return { kind: 'invalid', reason: 'the recorded handoff receipt names a different subject' };
+      }
+      if (typeof inventory.messageId !== 'string' || inventory.messageId.length === 0) {
+        return { kind: 'invalid', reason: 'the recorded handoff receipt has no message id' };
+      }
+    }
+    if (!handoff) {
+      // Inventory-only receipt: a handoff was already sent; never send another.
+      return { kind: 'valid', handoff: {
+        targetChatId, itemUid, subject: expectedSubject, phase: 'waiting', messageId: inventory!.messageId,
+      } };
+    }
+    if (typeof handoff !== 'object' || Array.isArray(handoff)) {
+      return { kind: 'invalid', reason: 'the tracked handoff is not a record' };
+    }
+    if (!sameTarget(handoff.targetChatId)) {
+      return { kind: 'invalid', reason: 'the tracked handoff targets a different chat than the bound Item owner' };
+    }
+    if (handoff.itemUid !== itemUid) {
+      return { kind: 'invalid', reason: 'the tracked handoff names a different Item' };
+    }
+    if (handoff.subject !== expectedSubject) {
+      return { kind: 'invalid', reason: 'the tracked handoff subject does not match this source request' };
+    }
+    const messageId = typeof handoff.messageId === 'string' && handoff.messageId.length > 0 ? handoff.messageId : undefined;
+    const retryRequestId = typeof handoff.retryRequestId === 'string' && handoff.retryRequestId.length > 0
+      ? handoff.retryRequestId : undefined;
+    if (handoff.phase === 'prepared') {
+      if (handoff.messageId !== undefined || handoff.retryRequestId !== undefined) {
+        return { kind: 'invalid', reason: 'a prepared handoff carries send evidence' };
+      }
+    } else if (handoff.phase === 'sending') {
+      if (handoff.messageId !== undefined) return { kind: 'invalid', reason: 'a sending handoff already has a receipt' };
+      if (handoff.retryRequestId !== undefined && retryRequestId === undefined) {
+        return { kind: 'invalid', reason: 'the tracked handoff retry id is invalid' };
+      }
+    } else if (handoff.phase === 'waiting') {
+      if (messageId === undefined) return { kind: 'invalid', reason: 'a waiting handoff has no receipt' };
+      if (handoff.retryRequestId !== undefined) return { kind: 'invalid', reason: 'a waiting handoff retains a retry id' };
+    } else if (handoff.phase === 'unresolved') {
+      if (handoff.messageId !== undefined) return { kind: 'invalid', reason: 'an unresolved handoff has a receipt' };
+    } else {
+      return { kind: 'invalid', reason: 'the tracked handoff phase is invalid' };
+    }
+    if (inventory) {
+      if (handoff.phase !== 'waiting') {
+        return { kind: 'invalid', reason: 'a recorded handoff receipt exists while the tracked handoff is not waiting' };
+      }
+      if (messageId !== inventory.messageId) {
+        return { kind: 'invalid', reason: 'the recorded handoff receipt does not match the tracked handoff message' };
+      }
+    }
+    return { kind: 'valid', handoff };
+  }
+
+  /** A definitive pre-send refusal (no bridge handoff was ever attempted or
+   * sent) may release only the exact source-chat reservation owned by this
+   * turn, so a following source request is not permanently `busy`. Anything
+   * uncertain or foreign is left in place and reported as recoverable. */
+  private settlePreSendRefusal(
+    state: SessionState,
+    coordinatorLock: CoordinatorLock | undefined,
+    turnId: string,
+    pending: NonNullable<SessionState['lastTurn']> | undefined,
+  ): { cleared: boolean; reason?: string } {
+    if (!pending || pending.turnId !== turnId) return { cleared: false, reason: 'the source turn state is unavailable' };
+    const handoff = pending.sourceHandoff;
+    if (handoff) {
+      const untouched = handoff.phase === 'prepared'
+        && handoff.messageId === undefined && handoff.retryRequestId === undefined;
+      if (!untouched) return { cleared: false, reason: 'a bridge handoff was already attempted or recorded' };
+    }
+    if (!coordinatorLock) {
+      // The source lock was already released for a handoff attempt; only a
+      // prepared (never-sent) handoff that was just discarded reaches here.
+      return handoff ? { cleared: false, reason: 'a prepared handoff remains without a source lock' } : { cleared: true };
+    }
+    let reservation: Reservation | undefined;
+    try {
+      reservation = coordinatorLock.read();
+    } catch (error) {
+      return { cleared: false, reason: `the source reservation is unreadable (${errorText(error)})` };
+    }
+    if (!reservation) return { cleared: true };
+    if (!state.sourceScoped || !state.runId || !state.botName
+      || reservation.runId !== state.runId || reservation.botName !== state.botName
+      || reservation.subject !== botChatTurnSubject(turnId)
+      || (pending.messageId !== undefined && reservation.messageId !== undefined && reservation.messageId !== pending.messageId)
+      || !this.sourceReservationMatchesTurn(reservation, state, pending)) {
+      return { cleared: false, reason: 'the outstanding reservation does not match this exact source request' };
+    }
+    try {
+      this.assertSourceBinding(state);
+      coordinatorLock.clear();
+      return { cleared: true };
+    } catch (error) {
+      return { cleared: false, reason: `clearing the exact source reservation failed (${errorText(error)})` };
     }
   }
 

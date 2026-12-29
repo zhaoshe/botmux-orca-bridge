@@ -223,25 +223,57 @@ owning conversation (`item.chat.id`):
   the one public Bot/Item mail path for that source-scoped case and takes
   precedence over the generic public-mail delegation rule; the bundled
   coordination rules file and its hash are unchanged.
-- Before creating the first bridge handoff, the bridge inspects the bound
-  Item's public events (including events at or before the bind cursor) for an
-  existing `BOTMUX_ITEM_MILESTONE_V1` comment whose full request identity
-  (`runId`, `questionId`, `turnId`, `generation`, `requestTag`, `botId`,
-  `itemUid`, and the owning chat when reported) matches the bound Bot. Such a
-  pre-bind pass (for example a native chat-to-chat handoff) means the work was
-  already attempted outside the bridge, so the bridge refuses a second
-  dispatch with `handoff_blocked` instead of sending another handoff. The
-  match is evidence to refuse, never proof of success or a formal result; it
-  adopts no unbound mail and matches no titles or free text. Truncated or
-  sliding event windows, a missing Item creation event, a missing latest
-  event, or unreadable/malformed history fail closed (`read_failed`) instead of
-  dispatching through an unknown prior-execution state. An already prepared,
-  sending or waiting bridge handoff keeps its own receipt reconciliation and
-  is never reclassified as a pre-bind native execution; distinct request
-  identities on the same Item may each execute.
-- The owning coordinator is also asked to check the Item's current events for
-  an exact same-request milestone before executing a handoff and to reply with
-  the existing result instead of repeating an already-recorded pass. This is
+- The bridge reads the Item's **complete public event history** through the
+  real pagination contract: `orca bot item show <uid> [--after <eventId>]`
+  returns one oldest-first page of at most 50 events plus `nextCursor` and the
+  Item's `lastEventId` (there is no `--limit` flag). The bridge follows
+  `nextCursor` until the history ends, bounded to 40 pages / 2000 events, and
+  fails closed (`read_failed`) on a missing, non-advancing, repeated or
+  invalid cursor, a cursor that does not match the last event returned,
+  duplicate events, an ownership change across pages, a missing creation
+  (`made`) event, or a reported `lastEventId` that the read did not reach. A
+  complete empty history with no reported latest event is accepted. There is
+  no 256-event snapshot cap; an Item with any number of pages is read fully.
+- Before creating the first bridge handoff, the bridge inspects that complete
+  history (including events at or before the bind cursor) for an existing
+  `BOTMUX_ITEM_MILESTONE_V1` comment whose full request identity (`runId`,
+  `questionId`, `turnId`, `generation`, `requestTag`, `botId`, `itemUid`, and
+  the owning chat when reported) matches the bound Bot. Such a pre-bind pass
+  (for example a native chat-to-chat handoff) means the work was already
+  attempted outside the bridge, so the bridge refuses a second dispatch with
+  `handoff_blocked` instead of sending another handoff. The match is evidence
+  to refuse, never proof of success or a formal result; it adopts no unbound
+  mail and matches no titles or free text. A complete well-formed envelope for
+  another request, author or chat is unrelated and never blocks a valid
+  request. A malformed, truncated or incomplete bound-bot envelope that names
+  this exact request (`questionId`, `turnId` or `requestTag`) is uncertain
+  evidence and also fails closed (`handoff_blocked`) rather than dispatching
+  blind; arbitrary user/other-bot prose is never treated as a candidate.
+- The fence is evaluated again after the bridge acquires the owning chat's
+  lock and immediately before it records the target reservation and sends, so
+  a same-request pass written while waiting for that lock blocks the second
+  dispatch. The supported observation boundary is that final check: a native
+  send performed outside the bridge after it cannot be serialized by this
+  bridge, so no cross-API atomicity or universal exactly-once claim is made.
+  A bridge handoff that is already prepared, sending or waiting keeps its own
+  receipt reconciliation and is never reclassified as a pre-bind native
+  execution; the tracked/inventory handoff identity, target chat, Item,
+  subject, message and phase are validated before the fence is skipped, and a
+  stale, corrupt or mismatched record neither bypasses the fence nor becomes a
+  new send. Distinct request identities on the same Item may each execute.
+- A `handoff_blocked` refusal is a definitive pre-send refusal: no bridge
+  handoff was sent. The bridge clears only the exact source-chat reservation
+  owned by that turn (full identity match) so a following source request is
+  not permanently `busy`; the original turn stays refused (`turn_refused`, no
+  question resend, no re-execution). If that exact reservation cannot be
+  safely cleared (foreign/mismatched, unreadable or clear failure), the turn
+  is kept and the failure is reported `ambiguous`, retryable, so the
+  original-turn retry can retry the cleanup instead of claiming a clean
+  refusal. A transient `read_failed` stays retryable with the turn waiting.
+- The owning coordinator is also asked to check the Item's current events
+  (paging through `nextCursor` when the history is longer) for an exact
+  same-request milestone before executing a handoff and to reply with the
+  existing result instead of repeating an already-recorded pass. This is
   model-level defense: it cannot deterministically prevent a native mail send
   made outside the bridge before any bridge evidence exists.
 - A refusal is relayed as the final; a definitive send refusal
