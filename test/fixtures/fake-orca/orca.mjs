@@ -899,6 +899,22 @@ function dispatch(args, world) {
             ] };
           world.items.push(item);
         }
+        // Deterministic native-first fixture: push milestones for this exact
+        // request identity into the Item BEFORE the bind is scheduled, so the
+        // bind's afterEventId lands on/after an already-recorded pass.
+        for (const text of parseStringArrayEnv('FAKE_ORCA_ITEM_PREBIND_MILESTONES')) {
+          const fields = { runId, questionId: messageId, turnId: coordinator.turnId,
+            generation: coordinator.generation, requestTag: coordinator.requestTag, botId, itemUid, text };
+          if (process.env.FAKE_ORCA_ITEM_PREBIND_OVERRIDE) {
+            Object.assign(fields, JSON.parse(process.env.FAKE_ORCA_ITEM_PREBIND_OVERRIDE));
+          }
+          const actor = { kind: 'bot', botId, chatId: item.chat.id };
+          if (process.env.FAKE_ORCA_ITEM_PREBIND_ACTOR) {
+            Object.assign(actor, JSON.parse(process.env.FAKE_ORCA_ITEM_PREBIND_ACTOR));
+          }
+          item.events.push({ id: `e${world.nextItemEvent++}`, kind: 'commented', actor,
+            data: { text: `BOTMUX_ITEM_MILESTONE_V1 ${JSON.stringify(fields)}` } });
+        }
         const latestEvent = item.events.at(-1).id;
         const binding = {
           ...makeLegacyReply('Item selected'), subject: 'botmux coordinator item',

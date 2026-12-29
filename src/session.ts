@@ -78,7 +78,7 @@ import { OperationLock } from './state/operation-lock.js';
 import { classifyHandoff, handoffDeliveryLabel } from './state/handoff-recovery.js';
 import { coordinatorReply, coordinatorTurnBody, formalReply, renderCoordinatorScreen } from './coordinator.js';
 import { COORDINATOR_PROGRESS_LIMIT, coordinatorProgress, formatCoordinatorProgress } from './coordinator-progress.js';
-import { bindingMatches, formatCoordinatorItem, hasItemBindMail, itemBindingFromMail, itemLabel, itemStateLabel, itemStatus, itemUpdates, verifyItemOwner, type CoordinatorItemBinding, type ItemSnapshot } from './coordinator-item.js';
+import { bindingMatches, findPriorRequestMilestone, formatCoordinatorItem, hasItemBindMail, itemBindingFromMail, itemLabel, itemStateLabel, itemStatus, itemUpdates, verifyItemOwner, type CoordinatorItemBinding, type ItemSnapshot } from './coordinator-item.js';
 import {
   BOTMUX_NOTHING_TO_SEND_SENTINEL,
   findCoordinatorQuestionIdentity,
@@ -3200,6 +3200,30 @@ export class SessionController {
             // Cross-conversation: verify the target audience before any Item
             // metadata, handoff or reply is exposed.
             this.verifyCrossChatAudience(state, item.chatId);
+            const existingHandoff = turn.sourceHandoff
+              ?? state.coordinatorRequests?.find((entry) =>
+                entry.turnId === turn.turnId && entry.messageId === turn.messageId)?.handoff;
+            if (!existingHandoff) {
+              // Before creating the first bridge handoff, refuse a second
+              // dispatch when native Item events already record a pass for this
+              // exact source request (for example a native chat-to-chat
+              // handoff). A matching milestone is evidence to refuse another
+              // dispatch, never proof of success. An already prepared, sending
+              // or waiting bridge handoff keeps its own recovery path below and
+              // is never reclassified as a pre-bind native execution.
+              if (!item.snapshot) {
+                throw new BridgeError(ErrorCodes.read_failed,
+                  'Item event history is unavailable for the duplicate-dispatch check');
+              }
+              const prior = findPriorRequestMilestone(item.snapshot, item.binding);
+              if (prior) {
+                this.deps.logger.warn('duplicate source handoff blocked by an existing exact-request milestone', {
+                  turnId: turn.turnId, itemUid: item.binding.itemUid, eventId: prior.eventId,
+                });
+                throw new BridgeError(ErrorCodes.handoff_blocked,
+                  'a native Item milestone for this exact source request already exists before the bridge handoff; refusing to dispatch a second handoff');
+              }
+            }
             const handoff = await this.ensureSourceHandoff(state, active, turn!, item, expected, messageId, signal);
             // A formal reply in the same snapshot fences all undisplayed updates.
             const latest = await this.deps.adapter.orchestrationInbox(state.runId!, { full: true, limit: 1000, signal,

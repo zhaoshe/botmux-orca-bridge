@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
   COORDINATOR_ITEM_SCHEMA, ITEM_BIND_SUBJECT, ITEM_MILESTONE_PREFIX, bindingMatches,
-  itemBindingFromMail, itemLabel, itemStateLabel, itemStatus, itemUpdates, parseItemSnapshot, validItemBinding, verifyItemOwner,
+  findPriorRequestMilestone, formatCoordinatorItem, itemBindingFromMail, itemLabel, itemStateLabel, itemStatus,
+  itemUpdates, parseItemSnapshot, requestMilestoneEvent, validItemBinding, verifyItemOwner,
   type CoordinatorItemBinding, type ItemEvent, type ItemSnapshot,
 } from '../src/coordinator-item.js';
 import type { OrchestrationMail } from '../src/orca/adapter.js';
@@ -128,4 +129,55 @@ test('Item parsing accepts the real Orca contract: canceled, null owner name, 10
   for (const bad of [[{ kind: '', ref: 'ctx' }], [{ kind: 'dispatch', ref: '' }], [{ kind: 'dispatch' }], [null]]) {
     assert.throws(() => parseItemSnapshot({ ...base, item: { ...base.item, links: bad } }), /Item record/);
   }
+  // An optional public lastEventId must be a real event id; it is kept for the
+  // duplicate-dispatch completeness check.
+  assert.equal(parseItemSnapshot({ ...base, item: { ...base.item, lastEventId: 'e20' }, events: snapshot.events }).lastEventId, 'e20');
+  assert.throws(() => parseItemSnapshot({ ...base, item: { ...base.item, lastEventId: 'bad' } }), /Item record/);
+});
+
+test('duplicate-dispatch fence matches only an exact same-request milestone with complete history', () => {
+  const owning = 'another-responsible-chat';
+  const full = (events: ItemEvent[], extra: Partial<ItemSnapshot> = {}): ItemSnapshot => ({
+    ...snapshot, chatId: owning, events: [{ id: 'e10', kind: 'made' }, ...events], ...extra,
+  });
+  const matching = (id = 'e21', fields: Record<string, unknown> = {},
+    actor: ItemEvent['actor'] = { kind: 'bot', botId, chatId: owning }): ItemEvent =>
+    ({ ...milestone(id, fields), actor });
+  // Exact same-request milestone, at/before or after the bind cursor, is a prior pass.
+  assert.deepEqual(findPriorRequestMilestone(full([matching('e21')]), binding), { eventId: 'e21' });
+  assert.deepEqual(findPriorRequestMilestone(full([matching('e19')]), binding), { eventId: 'e19' });
+  assert.deepEqual(requestMilestoneEvent(matching('e21'), binding, owning), { eventId: 'e21', text: 'Completed one check\n' });
+  // Every identity field, the bound Bot author and the owning chat are required.
+  for (const fields of [
+    { runId: 'run_two' }, { questionId: 'msg_two' }, { turnId: 'two' }, { requestTag: 'nonce-two' },
+    { generation: 2 }, { botId: '44444444-4444-4444-8444-444444444445' },
+    { itemUid: '33333333-3333-4333-8333-333333333334' },
+  ]) assert.equal(findPriorRequestMilestone(full([matching('e21', fields)]), binding), undefined);
+  for (const actor of [
+    { kind: 'user', botId, chatId: owning },
+    { kind: 'bot', botId: '44444444-4444-4444-8444-444444444445', chatId: owning },
+    { kind: 'bot', botId, chatId: 'some-other-chat' },
+  ]) assert.equal(findPriorRequestMilestone(full([matching('e21', {}, actor)]), binding), undefined);
+  // Quoted/forged text and malformed or oversized envelopes are never milestones.
+  for (const text of [
+    `quoted ${ITEM_MILESTONE_PREFIX}${JSON.stringify({ ...binding, text: 'x' })}`,
+    `${ITEM_MILESTONE_PREFIX}not-json`,
+    `${ITEM_MILESTONE_PREFIX}${JSON.stringify({ ...binding, text: 'x'.repeat(241) })}`,
+  ]) assert.equal(findPriorRequestMilestone(full([{ id: 'e21', kind: 'commented',
+    actor: { kind: 'bot', botId, chatId: owning }, data: { text } }]), binding), undefined);
+  // Incomplete/untrusted history fails closed instead of dispatching blind.
+  assert.throws(() => findPriorRequestMilestone({ ...snapshot, chatId: owning, events: [matching('e21')] }, binding), /creation event/);
+  assert.throws(() => findPriorRequestMilestone({ ...snapshot, chatId: owning, events: [{ id: 'e10', kind: 'made' }],
+    lastEventId: 'e11' }, binding), /latest public event/);
+  const many: ItemEvent[] = Array.from({ length: 256 }, (_, index) => ({ id: `e${index + 1}`, kind: 'made' }));
+  assert.throws(() => findPriorRequestMilestone({ ...snapshot, chatId: owning, events: many }, binding), /truncated/);
+});
+
+test('Item instructions send only the bind for another owning chat and forbid native handoff or own final', () => {
+  const text = formatCoordinatorItem({ runId: 'run_one', chatId: 'shared', turnId: 'one', requestTag: 'nonce-one', generation: 1 }, 'test-bot');
+  assert.match(text, /send ONLY this bind/);
+  assert.match(text, /do not send a native chat-to-chat handoff/);
+  assert.match(text, /do not write milestones on the Item yourself/);
+  assert.match(text, /do not send your own final reply to the original question/);
+  assert.match(text, /refuses a duplicate dispatch/);
 });

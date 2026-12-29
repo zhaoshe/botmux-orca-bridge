@@ -35,7 +35,7 @@ export interface CoordinatorItemBinding extends BotChatTurnProtocol {
 export interface ItemEvent {
   id: string;
   kind: string;
-  actor?: { kind?: unknown; botId?: unknown };
+  actor?: { kind?: unknown; botId?: unknown; chatId?: unknown };
   data?: { text?: unknown };
 }
 
@@ -59,6 +59,8 @@ export interface ItemSnapshot {
   chatId?: string;
   chatKind?: string;
   links?: ItemLink[];
+  /** Latest public event id reported by Orca, when it reports one. */
+  lastEventId?: string;
   events: ItemEvent[];
 }
 
@@ -147,10 +149,16 @@ export function parseItemSnapshot(raw: unknown): ItemSnapshot {
     if (!isRecord(e) || typeof e.id !== 'string' || !EVENT_ID.test(e.id) || ids.has(e.id) || typeof e.kind !== 'string') throw bad();
     ids.add(e.id);
   }
+  let lastEventId: string | undefined;
+  if (item.lastEventId !== undefined && item.lastEventId !== null) {
+    if (typeof item.lastEventId !== 'string' || !EVENT_ID.test(item.lastEventId)) throw bad();
+    lastEventId = item.lastEventId;
+  }
   return { uid: item.uid, number: item.number, title: item.title, status: item.status,
     ...(ownerName ? { botName: ownerName } : {}), botId: item.owner.botId,
     ...(chatId ? { chatId } : {}), ...(chatKind ? { chatKind } : {}),
-    ...(links !== undefined ? { links } : {}), events };
+    ...(links !== undefined ? { links } : {}),
+    ...(lastEventId ? { lastEventId } : {}), events };
 }
 
 export function verifyItemOwner(snapshot: ItemSnapshot, binding: CoordinatorItemBinding): void {
@@ -180,6 +188,37 @@ export function itemStateLabel(snapshot: ItemSnapshot): string {
   return `Item #${snapshot.number} · ${title} · ${STATUS_LABELS[snapshot.status]}`;
 }
 
+function eventOrder(id: string): bigint {
+  return BigInt(id.slice(1));
+}
+
+function sortedEvents(events: readonly ItemEvent[]): ItemEvent[] {
+  return [...events].sort((a, b) => {
+    const x = eventOrder(a.id), y = eventOrder(b.id);
+    return x < y ? -1 : x > y ? 1 : 0;
+  });
+}
+
+/** Parse one explicit source-authorized public milestone for this exact
+ * request. When an owning chat is known, a milestone attributed to a different
+ * chat is ignored. This is the same envelope/authorization check used for
+ * progress display; it is a bot-authored pass record, never proof of success. */
+export function requestMilestoneEvent(
+  event: ItemEvent, binding: CoordinatorItemBinding, owningChatId?: string,
+): { eventId: string; text: string } | undefined {
+  if (event.kind !== 'commented' || event.actor?.kind !== 'bot' || event.actor.botId !== binding.botId) return undefined;
+  if (owningChatId && typeof event.actor.chatId === 'string'
+    && normalizeChatId(event.actor.chatId) !== normalizeChatId(owningChatId)) return undefined;
+  if (typeof event.data?.text !== 'string' || event.data.text.length > 4096
+    || !event.data.text.startsWith(ITEM_MILESTONE_PREFIX)) return undefined;
+  let p: Record<string, unknown>;
+  try { p = JSON.parse(event.data.text.slice(ITEM_MILESTONE_PREFIX.length)); } catch { return undefined; }
+  if (!p || p.runId !== binding.runId || p.questionId !== binding.questionId || p.turnId !== binding.turnId
+    || p.requestTag !== binding.requestTag || p.generation !== binding.generation || p.itemUid !== binding.itemUid
+    || p.botId !== binding.botId || !publicLine(p.text, 240)) return undefined;
+  return { eventId: event.id, text: `${p.text}\n` };
+}
+
 export function itemUpdates(
   snapshot: ItemSnapshot, binding: CoordinatorItemBinding, initial: boolean,
 ): { cursor: string; milestones: Array<{ eventId: string; text: string }> } {
@@ -189,23 +228,46 @@ export function itemUpdates(
   }
   let cursor = binding.afterEventId;
   const milestones: Array<{ eventId: string; text: string }> = [];
-  const events = [...snapshot.events].sort((a, b) => {
-    const x = BigInt(a.id.slice(1)), y = BigInt(b.id.slice(1));
-    return x < y ? -1 : x > y ? 1 : 0;
-  });
-  for (const e of events) {
-    if (BigInt(e.id.slice(1)) <= BigInt(cursor.slice(1))) continue;
+  for (const e of sortedEvents(snapshot.events)) {
+    if (eventOrder(e.id) <= eventOrder(cursor)) continue;
     cursor = e.id;
-    if (e.kind !== 'commented' || e.actor?.kind !== 'bot' || e.actor.botId !== binding.botId
-      || typeof e.data?.text !== 'string' || e.data.text.length > 4096 || !e.data.text.startsWith(ITEM_MILESTONE_PREFIX)) continue;
-    let p: Record<string, unknown>;
-    try { p = JSON.parse(e.data.text.slice(ITEM_MILESTONE_PREFIX.length)); } catch { continue; }
-    if (!p || p.runId !== binding.runId || p.questionId !== binding.questionId || p.turnId !== binding.turnId
-      || p.requestTag !== binding.requestTag || p.generation !== binding.generation || p.itemUid !== binding.itemUid
-      || p.botId !== binding.botId || !publicLine(p.text, 240)) continue;
-    milestones.push({ eventId: e.id, text: `${p.text}\n` });
+    const milestone = requestMilestoneEvent(e, binding);
+    if (milestone) milestones.push(milestone);
   }
   return { cursor, milestones };
+}
+
+/** Deterministic duplicate-dispatch fence for a cross-conversation bind.
+ *
+ * Before the bridge creates its first structured handoff, a public Item event
+ * already recording a pass for this exact source request means the work was
+ * attempted outside the bridge (for example a native chat-to-chat handoff).
+ * A match is evidence to refuse a second dispatch, not proof of success. The
+ * history must be complete enough to trust: truncated/sliding snapshots,
+ * missing creation events or a missing latest event fail closed. */
+export function findPriorRequestMilestone(
+  snapshot: ItemSnapshot, binding: CoordinatorItemBinding,
+): { eventId: string } | undefined {
+  verifyItemOwner(snapshot, binding);
+  if (snapshot.events.length >= 256) {
+    throw new BridgeError(ErrorCodes.read_failed,
+      'Item event history may be truncated; refusing to dispatch a handoff without complete coverage');
+  }
+  const events = sortedEvents(snapshot.events);
+  if (!events.some((e) => e.kind === 'made')) {
+    throw new BridgeError(ErrorCodes.read_failed,
+      'Item event history does not include the Item creation event; refusing to dispatch a handoff without complete coverage');
+  }
+  const latest = events[events.length - 1];
+  if (snapshot.lastEventId && latest && eventOrder(latest.id) !== eventOrder(snapshot.lastEventId)) {
+    throw new BridgeError(ErrorCodes.read_failed,
+      'Item event history does not include the latest public event; refusing to dispatch a handoff without complete coverage');
+  }
+  for (const e of events) {
+    const milestone = requestMilestoneEvent(e, binding, snapshot.chatId);
+    if (milestone) return { eventId: milestone.eventId };
+  }
+  return undefined;
 }
 
 export function formatCoordinatorItem(protocol: BotChatTurnProtocol, botName: string): string {
@@ -219,6 +281,8 @@ export function formatCoordinatorItem(protocol: BotChatTurnProtocol, botName: st
     `<botmux_coordinator_item schema="${COORDINATOR_ITEM_SCHEMA}">`,
     'After you have read/chosen or created the real Item, bind it to THIS original question before dispatching substantial work. No Item is required for a short answer.',
     'Read `orca bot item show <Item UID> --json`. Use its actual item.uid, owner.botId, owner.name and latest observed event ID. Do not guess from a title, Item number, or a shared chat. Bind only an Item owned by the configured Bot and safe to name to this source.',
+    'If the selected Item\'s owning chat (`item.chat.id`) is a different conversation, send ONLY this bind (with `afterEventId` = the latest event id you read before any work) and wait for the bridge\'s `<botmux_source_handoff>`: do not send a native chat-to-chat handoff or `orca orchestration send`/handoff to that chat, do not write milestones on the Item yourself, and do not send your own final reply to the original question. The bridge hands the request to the owning coordinator and relays its reply as the final. If the owning chat is this conversation, continue the Item and record milestones here as usual.',
+    'Do not bind after a native handoff or after a same-request milestone already exists; the bridge refuses a duplicate dispatch.',
     'Fill the placeholders in this JSON using the public record and original question ID; preserve all other fields, including requestTag:',
     bind,
     `Send it with "\${ORCA_CLI_COMMAND:-orca}" orchestration send --to ${shellQuote(`run:${protocol.runId}`)} --run ${shellQuote(protocol.runId)} --type status --thread-id "$QUESTION_ID" --subject '${ITEM_BIND_SUBJECT}' --payload "$BIND_JSON" --body 'Item selected'. Use your own chat identity; never borrow another Bot or owner identity.`,

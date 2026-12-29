@@ -216,6 +216,34 @@ owning conversation (`item.chat.id`):
   worker, record milestones with the original source fields, and reply once
   with the result. The bridge relays that reply to the original source as its
   `final` and keeps publishing Item milestones to the original source only.
+- A source-scoped chat whose Item belongs to another conversation sends only
+  the structured Item bind and waits: it must not send a native
+  chat-to-chat handoff, start/resume another executor, write the owner's
+  milestones or send its own final. The bridge's `<botmux_source_handoff>` is
+  the one public Bot/Item mail path for that source-scoped case and takes
+  precedence over the generic public-mail delegation rule; the bundled
+  coordination rules file and its hash are unchanged.
+- Before creating the first bridge handoff, the bridge inspects the bound
+  Item's public events (including events at or before the bind cursor) for an
+  existing `BOTMUX_ITEM_MILESTONE_V1` comment whose full request identity
+  (`runId`, `questionId`, `turnId`, `generation`, `requestTag`, `botId`,
+  `itemUid`, and the owning chat when reported) matches the bound Bot. Such a
+  pre-bind pass (for example a native chat-to-chat handoff) means the work was
+  already attempted outside the bridge, so the bridge refuses a second
+  dispatch with `handoff_blocked` instead of sending another handoff. The
+  match is evidence to refuse, never proof of success or a formal result; it
+  adopts no unbound mail and matches no titles or free text. Truncated or
+  sliding event windows, a missing Item creation event, a missing latest
+  event, or unreadable/malformed history fail closed (`read_failed`) instead of
+  dispatching through an unknown prior-execution state. An already prepared,
+  sending or waiting bridge handoff keeps its own receipt reconciliation and
+  is never reclassified as a pre-bind native execution; distinct request
+  identities on the same Item may each execute.
+- The owning coordinator is also asked to check the Item's current events for
+  an exact same-request milestone before executing a handoff and to reply with
+  the existing result instead of repeating an already-recorded pass. This is
+  model-level defense: it cannot deterministically prevent a native mail send
+  made outside the bridge before any bridge evidence exists.
 - A refusal is relayed as the final; a definitive send refusal
   (`handoff_unavailable`, `handoff_failed`, `handoff_blocked`) fails the turn
   without falling back to another conversation or worker. An unknown handoff
