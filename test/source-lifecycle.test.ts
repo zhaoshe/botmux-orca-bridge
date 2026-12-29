@@ -1326,6 +1326,147 @@ test('a same-request milestone written while waiting for the target chat lock bl
   }
 });
 
+/** Mutate the bridge-owned source binding for one chat to simulate registry drift. */
+function mutateSourceBinding(
+  dir: string, chatId: string, mode: 'delete' | 'private' | 'changed-chat' | 'corrupt' | 'ambiguous',
+): void {
+  const bindings = join(dir, 'state', 'source-bindings');
+  const names = readdirSync(bindings).filter((name) => name.endsWith('.json'));
+  const hit = names.find((name) => {
+    try {
+      const parsed = JSON.parse(readFileSync(join(bindings, name), 'utf8')) as Record<string, unknown>;
+      return String(parsed.chatId).toLowerCase() === chatId.toLowerCase();
+    } catch { return false; }
+  });
+  if (!hit) throw new Error(`no source binding for chat ${chatId}`);
+  const path = join(bindings, hit);
+  if (mode === 'delete') { rmSync(path); return; }
+  if (mode === 'corrupt') { writeFileSync(path, '{not-json'); return; }
+  const binding = JSON.parse(readFileSync(path, 'utf8')) as Record<string, unknown>;
+  if (mode === 'private') writeFileSync(path, JSON.stringify({ ...binding, kind: 'private' }));
+  else if (mode === 'changed-chat') writeFileSync(path, JSON.stringify({ ...binding, chatId: randomUUID() }));
+  else {
+    const otherKey = 'c'.repeat(64);
+    writeFileSync(join(bindings, `${otherKey}.json`), JSON.stringify({ ...binding, keyHash: otherKey }));
+  }
+}
+
+test('source or target binding drift during the target-lock wait blocks the handoff before send', async () => {
+  const cases: Array<{
+    name: string; target: boolean; mode: 'delete' | 'private' | 'changed-chat' | 'corrupt' | 'ambiguous';
+    code: string; clean: boolean;
+  }> = [
+    { name: 'source-deleted', target: false, mode: 'delete', code: 'source_mismatch', clean: false },
+    { name: 'source-private', target: false, mode: 'private', code: 'source_mismatch', clean: false },
+    { name: 'source-changed-chat', target: false, mode: 'changed-chat', code: 'source_mismatch', clean: false },
+    { name: 'source-corrupt', target: false, mode: 'corrupt', code: 'state_corrupt', clean: false },
+    { name: 'source-ambiguous', target: false, mode: 'ambiguous', code: 'state_corrupt', clean: false },
+    { name: 'target-deleted', target: true, mode: 'delete', code: 'handoff_blocked', clean: true },
+    { name: 'target-private', target: true, mode: 'private', code: 'handoff_blocked', clean: true },
+    { name: 'target-changed-chat', target: true, mode: 'changed-chat', code: 'handoff_blocked', clean: true },
+    { name: 'target-corrupt', target: true, mode: 'corrupt', code: 'state_corrupt', clean: false },
+    { name: 'target-ambiguous', target: true, mode: 'ambiguous', code: 'state_corrupt', clean: false },
+  ];
+  for (const [index, c] of cases.entries()) {
+    const hB = new SourceHarness({ sessionId: `s-drift-owner-${index}`, context: groupB });
+    hB.start();
+    const readyB = await hB.next((e) => e.type === 'ready');
+    const chatB = readyB.type === 'ready' ? readyB.state.remoteSessionId! : '';
+    const dir = hB.dir;
+    const hA = new SourceHarness({ sessionId: `s-drift-source-${index}`, context: groupA, dir, env: {
+      FAKE_ORCA_COORDINATOR_ITEM: sharedItem, FAKE_ORCA_COORDINATOR_ITEM_CHAT: chatB,
+      FAKE_ORCA_TURN_REPLY_DELAY_MS: '0', FAKE_ORCA_HANDOFF_REPLY_TEXT: 'OWNER_HANDOFF_RESULT',
+      ORCA_BRIDGE_MAX_TURN_WAIT_S: '20', ORCA_BRIDGE_SOURCE_LOCK_WAIT_S: '20',
+    } });
+    const targetLock = new CoordinatorLock(join(dir, 'state'), 'chat', chatB.toLowerCase(), 'test target lock');
+    let unlockTarget: (() => void) | undefined;
+    try {
+      unlockTarget = await targetLock.acquire(Date.now() + 20000);
+      hA.start();
+      const readyA = await hA.next((e) => e.type === 'ready');
+      const chatA = readyA.type === 'ready' ? readyA.state.remoteSessionId! : '';
+      hA.turn('t1', `drift-${index}`, 'continue that Item', caller());
+      const deadline = Date.now() + 15000;
+      for (;;) {
+        const world = hA.world();
+        const bind = world.orchestrationMessages.find((m) => m.subject === 'botmux coordinator item');
+        const read = world.calls.some((call) => call.args.slice(0, 3).join(' ') === 'bot item show');
+        const sourceReservation = existsSync(coordinatorLockPaths(join(dir, 'state'), 'chat', chatA.toLowerCase()).reservation);
+        if (bind && read && !sourceReservation) break;
+        if (Date.now() > deadline) assert.fail(`${c.name}: bridge never reached the target-lock wait`);
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      mutateSourceBinding(dir, c.target ? chatB : chatA, c.mode);
+      unlockTarget();
+      unlockTarget = undefined;
+      const failed = await hA.next((e) => e.type === 'failure' && e.turnId === `drift-${index}`, 20000);
+      assert.equal(failed.type === 'failure' && failed.code, c.code, c.name);
+      assert.equal(hA.world().orchestrationMessages.filter((m) => m.type === 'handoff').length, 0, c.name);
+      assert.equal(hA.events.some((e) => e.type === 'final'), false, c.name);
+      assert.equal(existsSync(coordinatorLockPaths(join(dir, 'state'), 'chat', chatB.toLowerCase()).reservation), false,
+        `${c.name}: no target reservation is written`);
+      const state = readState(dir, `s-drift-source-${index}`);
+      assert.equal((state.lastTurn as Record<string, unknown> | undefined)?.sourceHandoff, undefined,
+        `${c.name}: the never-sent prepared attempt is discarded`);
+      if (c.clean) {
+        assert.equal(failed.type === 'failure' && failed.status, 'failed', c.name);
+        assert.equal(failed.type === 'failure' && failed.retryable, false, c.name);
+        assert.equal(state.lastTurn, undefined, `${c.name}: clean pre-send refusal`);
+      } else {
+        assert.equal(failed.type === 'failure' && failed.retryable, true, c.name);
+        assert.equal((state.lastTurn as Record<string, unknown> | undefined)?.phase, 'waiting', c.name);
+      }
+    } finally {
+      unlockTarget?.();
+      await Promise.all([hA.close(), hB.close()]);
+    }
+  }
+});
+
+test('a binding change during the post-lock Item read is caught by the final pre-send gate', async () => {
+  for (const [index, mode] of (['target-deleted', 'source-deleted'] as const).entries()) {
+    const hB = new SourceHarness({ sessionId: `s-postlock-owner-${index}`, context: groupB });
+    hB.start();
+    const readyB = await hB.next((e) => e.type === 'ready');
+    const chatB = readyB.type === 'ready' ? readyB.state.remoteSessionId! : '';
+    const dir = hB.dir;
+    const release = join(dir, 'release-postlock-read');
+    const blocked = join(dir, 'postlock-read-blocked');
+    const hA = new SourceHarness({ sessionId: `s-postlock-source-${index}`, context: groupA, dir, env: {
+      FAKE_ORCA_COORDINATOR_ITEM: sharedItem, FAKE_ORCA_COORDINATOR_ITEM_CHAT: chatB,
+      FAKE_ORCA_TURN_REPLY_DELAY_MS: '0', FAKE_ORCA_HANDOFF_REPLY_TEXT: 'OWNER_HANDOFF_RESULT',
+      FAKE_ORCA_BLOCK_ROLE: 'bot-item-show', FAKE_ORCA_BLOCK_CALL: '2',
+      FAKE_ORCA_BLOCK_UNTIL_FILE: release, FAKE_ORCA_BLOCK_READY_FILE: blocked,
+      ORCA_BRIDGE_MAX_TURN_WAIT_S: '20', ORCA_BRIDGE_SOURCE_LOCK_WAIT_S: '20',
+    } });
+    try {
+      hA.start();
+      const readyA = await hA.next((e) => e.type === 'ready');
+      const chatA = readyA.type === 'ready' ? readyA.state.remoteSessionId! : '';
+      hA.turn('t1', `postlock-${index}`, 'continue that Item', caller());
+      // The bridge holds the target chat lock and is inside the post-lock Item read.
+      await waitForFile(blocked, 15000);
+      mutateSourceBinding(dir, mode === 'target-deleted' ? chatB : chatA, 'delete');
+      // A foreign target reservation written by another request must survive.
+      const foreign = { runId: 'run_other_request', botName: bot, subject: 'botmux: turn other-request', messageId: 'msg_other' };
+      const targetReservationPath = coordinatorLockPaths(join(dir, 'state'), 'chat', chatB.toLowerCase()).reservation;
+      writeFileSync(targetReservationPath, JSON.stringify(foreign));
+      writeFileSync(release, 'release');
+      const failed = await hA.next((e) => e.type === 'failure' && e.turnId === `postlock-${index}`, 20000);
+      assert.equal(failed.type === 'failure' && failed.code, mode === 'target-deleted' ? 'handoff_blocked' : 'source_mismatch', mode);
+      assert.equal(hA.world().orchestrationMessages.filter((m) => m.type === 'handoff').length, 0, mode);
+      assert.equal(hA.events.some((e) => e.type === 'final'), false, mode);
+      assert.equal(readFileSync(targetReservationPath, 'utf8'), JSON.stringify(foreign),
+        `${mode}: a foreign target reservation is never cleared`);
+      assert.equal((readState(dir, `s-postlock-source-${index}`).lastTurn as Record<string, unknown> | undefined)?.sourceHandoff,
+        undefined, `${mode}: the never-sent prepared attempt is discarded`);
+    } finally {
+      writeFileSync(release, 'release');
+      await Promise.all([hA.close(), hB.close()]);
+    }
+  }
+});
+
 test('a malformed bound-bot milestone naming this request fails closed without a handoff', async () => {
   const cases: Array<{ name: string; env: Record<string, string>; blocked: boolean }> = [
     { name: 'truncated-json', blocked: true, env: {

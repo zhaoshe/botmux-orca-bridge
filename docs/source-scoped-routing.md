@@ -231,9 +231,16 @@ owning conversation (`item.chat.id`):
   fails closed (`read_failed`) on a missing, non-advancing, repeated or
   invalid cursor, a cursor that does not match the last event returned,
   duplicate events, an ownership change across pages, a missing creation
-  (`made`) event, or a reported `lastEventId` that the read did not reach. A
-  complete empty history with no reported latest event is accepted. There is
-  no 256-event snapshot cap; an Item with any number of pages is read fully.
+  (`made`) event, or a reported `lastEventId` that the read did not reach. The
+  reported `lastEventId` is the Item's monotonic latest event: it may grow
+  across pages but must never decrease or be dropped on a later page, and the
+  combined read must reach the final reported latest (numeric event-id order,
+  not lexicographic). It is required once the read implies a real Item history
+  (any returned event, any followed `nextCursor`, or an explicit after cursor);
+  only a genuine first empty read with no cursor and no known latest may omit
+  it, and an empty after-cursor read is complete only when the known latest is
+  at or behind the watermark. There is no 256-event snapshot cap; an Item with
+  any number of pages is read fully.
 - Before creating the first bridge handoff, the bridge inspects that complete
   history (including events at or before the bind cursor) for an existing
   `BOTMUX_ITEM_MILESTONE_V1` comment whose full request identity (`runId`,
@@ -252,9 +259,18 @@ owning conversation (`item.chat.id`):
 - The fence is evaluated again after the bridge acquires the owning chat's
   lock and immediately before it records the target reservation and sends, so
   a same-request pass written while waiting for that lock blocks the second
-  dispatch. The supported observation boundary is that final check: a native
-  send performed outside the bridge after it cannot be serialized by this
-  bridge, so no cross-API atomicity or universal exactly-once claim is made.
+  dispatch. Immediately before the reservation/send transition the bridge
+  also re-runs the exact frozen source-binding assertion and cross-chat
+  audience check with fresh registry reads (no cached initial authorization):
+  a source or target binding deleted, made private, moved, corrupt or
+  ambiguous during the lock wait or the asynchronous Item read fails closed
+  (`source_mismatch` / `handoff_blocked` / `state_corrupt`) with no send and
+  no new target reservation; a never-sent prepared attempt is discarded with
+  the held mutex, while a possibly-sent tracked handoff is retained for
+  recovery and foreign reservations are never cleared. The supported
+  observation boundary is that final check: a native send performed outside
+  the bridge after it cannot be serialized by this bridge, so no cross-API
+  atomicity or universal exactly-once claim is made.
   A bridge handoff that is already prepared, sending or waiting keeps its own
   receipt reconciliation and is never reclassified as a pre-bind native
   execution; the tracked/inventory handoff identity, target chat, Item,

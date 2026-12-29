@@ -339,9 +339,14 @@ export function classifyRequestMilestone(
  * - Cursors must be valid event ids, match the last event of the page and
  *   strictly advance; repeated or duplicate events fail closed.
  * - Ownership identity (uid, bot, owning chat) must stay stable across pages.
- * - A reported `lastEventId` must equal the last event read (or the cursor
- *   when nothing is newer); a full read must start at the `made` event.
- * - An empty history without a reported latest event is a complete empty read. */
+ * - A reported `lastEventId` is the Item's monotonic latest event: it may grow
+ *   across pages but must never decrease or be dropped, and the combined read
+ *   must reach the final reported latest (or, for an empty after-cursor read,
+ *   be at or behind the requested watermark).
+ * - `lastEventId` is required once the read implies a real Item history (any
+ *   returned event, any followed `nextCursor` or an explicit after cursor);
+ *   only a genuine first empty/no-cursor/no-known-latest read may omit it.
+ * - A full read must start at the `made` event. */
 export async function readItemHistory(
   readPage: ItemPageReader,
   binding: CoordinatorItemBinding,
@@ -353,6 +358,7 @@ export async function readItemHistory(
   let cursor = options.after;
   let total = 0;
   let firstChatId: string | undefined;
+  let knownLatest: string | undefined;
   for (let pageIndex = 0; ; pageIndex += 1) {
     if (pageIndex >= MAX_ITEM_EVENT_PAGES) {
       throw new BridgeError(ErrorCodes.read_failed,
@@ -365,6 +371,16 @@ export async function readItemHistory(
     } else if (page.chatId !== firstChatId) {
       throw new BridgeError(ErrorCodes.read_failed,
         'the public Item record changed its responsible conversation during the paginated read');
+    }
+    if (page.lastEventId !== undefined) {
+      if (knownLatest !== undefined && eventOrder(page.lastEventId) < eventOrder(knownLatest)) {
+        throw new BridgeError(ErrorCodes.read_failed,
+          'the public Item reported a decreasing latest event during the paginated read');
+      }
+      knownLatest = page.lastEventId;
+    } else if (knownLatest !== undefined) {
+      throw new BridgeError(ErrorCodes.read_failed,
+        'the public Item history dropped its reported latest event on a later page');
     }
     let previous: string | undefined;
     for (const event of page.events) {
@@ -400,16 +416,24 @@ export async function readItemHistory(
   const lastPage = pages[pages.length - 1]!;
   const events = pages.flatMap((page) => page.events);
   const latest = events[events.length - 1];
-  if (lastPage.lastEventId !== undefined) {
-    if (events.length === 0) {
-      if (options.after === undefined || lastPage.lastEventId !== options.after) {
-        throw new BridgeError(ErrorCodes.read_failed,
-          'the public Item reports a latest event that is not in its history');
-      }
-    } else if (eventOrder(latest!.id) !== eventOrder(lastPage.lastEventId)) {
+  const followedCursor = pages.length > 1;
+  if (knownLatest === undefined) {
+    // Only a genuine first empty read with no cursor and no known latest may
+    // be complete without the Item's latest-event metadata.
+    if (events.length > 0 || followedCursor || options.after !== undefined) {
       throw new BridgeError(ErrorCodes.read_failed,
-        'the public Item history does not reach its reported latest event');
+        'the public Item history does not report its latest event; refusing a partial read as complete');
     }
+  } else if (events.length === 0) {
+    // An empty page can only be complete when the known latest is at or behind
+    // the requested watermark (nothing newer exists).
+    if (options.after === undefined || eventOrder(knownLatest) > eventOrder(options.after)) {
+      throw new BridgeError(ErrorCodes.read_failed,
+        'the public Item reports a latest event that is not in its history');
+    }
+  } else if (eventOrder(latest!.id) !== eventOrder(knownLatest)) {
+    throw new BridgeError(ErrorCodes.read_failed,
+      'the public Item history does not reach its reported latest event');
   }
   if (fromStart && events.length > 0 && events[0]!.kind !== 'made') {
     throw new BridgeError(ErrorCodes.read_failed,

@@ -309,3 +309,59 @@ test('the paginated Item history reader rejects incomplete, repeated or inconsis
     throw new Error('orchestration unavailable');
   }, binding), /orchestration unavailable/);
 });
+
+test('the paginated Item history reader enforces monotonic latest-event metadata', async () => {
+  const events = (count: number): ItemEvent[] => Array.from({ length: count }, (_, index) =>
+    index === 0 ? { id: 'e1', kind: 'made' } : { id: `e${index + 1}`, kind: 'commented' });
+  const readerFrom = (pages: ItemSnapshot[]) => {
+    let index = 0;
+    return async () => pages[Math.min(index++, pages.length - 1)]!;
+  };
+  // An earlier page claims a latest event the final history never reaches.
+  await assert.rejects(readItemHistory(readerFrom([
+    pageSnapshot(events(50), { lastEventId: 'e999', nextCursor: 'e50' }),
+    pageSnapshot(events(60).slice(50), { lastEventId: 'e60' }),
+  ]), binding), /decreasing latest event/);
+  // A later page drops the required latest-event metadata.
+  await assert.rejects(readItemHistory(readerFrom([
+    pageSnapshot(events(50), { lastEventId: 'e60', nextCursor: 'e50' }),
+    pageSnapshot(events(60).slice(50)),
+  ]), binding), /dropped its reported latest event/);
+  // An empty final page after nextCursor without lastEventId.
+  await assert.rejects(readItemHistory(readerFrom([
+    pageSnapshot(events(50), { lastEventId: 'e60', nextCursor: 'e50' }),
+    pageSnapshot([]),
+  ]), binding), /dropped its reported latest event/);
+  // A final empty page whose latest is ahead of the cursor hides later events.
+  await assert.rejects(readItemHistory(readerFrom([
+    pageSnapshot(events(50), { lastEventId: 'e60', nextCursor: 'e50' }),
+    pageSnapshot([], { lastEventId: 'e60' }),
+  ]), binding), /latest event/);
+  await assert.rejects(readItemHistory(readerFrom([
+    pageSnapshot([], { lastEventId: 'e60' }),
+  ]), binding, { after: 'e50' }), /not in its history/);
+  // A real history that never reports its latest event fails closed.
+  await assert.rejects(readItemHistory(readerFrom([
+    pageSnapshot(events(10)),
+  ]), binding), /does not report its latest event/);
+  // Numeric (not lexicographic) event ordering: e9 < e10 is a decrease.
+  await assert.rejects(readItemHistory(readerFrom([
+    pageSnapshot(events(10), { lastEventId: 'e10', nextCursor: 'e10' }),
+    pageSnapshot([], { lastEventId: 'e9' }),
+  ]), binding), /decreasing latest event/);
+  // Consistent growth during the read is valid when fully reached.
+  const grown = await readItemHistory(readerFrom([
+    pageSnapshot(events(50), { lastEventId: 'e50', nextCursor: 'e50' }),
+    pageSnapshot(events(60).slice(50), { lastEventId: 'e60' }),
+  ]), binding);
+  assert.equal(grown.events.length, 60);
+  assert.equal(grown.lastEventId, 'e60');
+  // A valid empty after-watermark read stays complete.
+  const after = await readItemHistory(readerFrom([
+    pageSnapshot([], { lastEventId: 'e60' }),
+  ]), binding, { after: 'e60' });
+  assert.deepEqual(after.events, []);
+  // A genuine first empty read without metadata is still complete.
+  const empty = await readItemHistory(readerFrom([pageSnapshot([])]), binding);
+  assert.deepEqual(empty.events, []);
+});

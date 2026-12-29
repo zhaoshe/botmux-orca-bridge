@@ -3441,7 +3441,8 @@ export class SessionController {
         delete active.handoff;
         throw new BridgeError(ErrorCodes.handoff_unavailable, verified.detail);
       }
-      if (handoff.phase === 'prepared' && !handoff.messageId && !handoff.retryRequestId) {
+      const neverSent = handoff.phase === 'prepared' && !handoff.messageId && !handoff.retryRequestId;
+      if (neverSent) {
         // Re-check the complete Item history after acquiring the target chat
         // lock and immediately before recording the target reservation and
         // sending: a same-request pass written while waiting for the lock must
@@ -3475,6 +3476,24 @@ export class SessionController {
           delete active.handoff;
           throw error;
         }
+      }
+      // Final fresh audience gate: re-read the bridge-owned source/target
+      // bindings from disk after the target-lock wait and any asynchronous
+      // Item reads, immediately before the target reservation and the
+      // irreversible send. No cached initial authorization is reused.
+      try {
+        this.assertSourceBinding(state);
+        this.verifyCrossChatAudience(state, handoff.targetChatId);
+      } catch (error) {
+        // A never-sent prepared attempt is discarded together with the held
+        // mutex; a possibly-sent tracked handoff is retained for recovery.
+        if (neverSent) {
+          delete turn.sourceHandoff;
+          this.save(state);
+        }
+        active.handoff.unlock();
+        delete active.handoff;
+        throw error;
       }
       active.handoff.lock.write(reservation);
     }
