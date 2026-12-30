@@ -187,6 +187,7 @@ function matchesBlockRole(args, role) {
   if (role === 'bot-chats') return args[0] === 'bot' && args[1] === 'chats';
   if (role === 'agent-read') return args[0] === 'agent' && args[1] === 'read';
   if (role === 'agent-show') return args[0] === 'agent' && args[1] === 'show';
+  if (role === 'bot-item-show') return args[0] === 'bot' && args[1] === 'item' && args[2] === 'show';
   if (role === 'orchestration-task-list') return args[0] === 'orchestration' && args[1] === 'task-list';
   return false;
 }
@@ -899,7 +900,40 @@ function dispatch(args, world) {
             ] };
           world.items.push(item);
         }
-        const latestEvent = item.events.at(-1).id;
+        // Deterministic native-first fixture: push milestones for this exact
+        // request identity into the Item BEFORE the bind is scheduled, so the
+        // bind's afterEventId lands on/after an already-recorded pass.
+        const prebindOnce = process.env.FAKE_ORCA_ITEM_PREBIND_ONCE === '1' && world.prebindDone === true;
+        if (!prebindOnce) world.prebindDone = true;
+        for (const text of prebindOnce ? [] : parseStringArrayEnv('FAKE_ORCA_ITEM_PREBIND_MILESTONES')) {
+          const fields = { runId, questionId: messageId, turnId: coordinator.turnId,
+            generation: coordinator.generation, requestTag: coordinator.requestTag, botId, itemUid, text };
+          if (process.env.FAKE_ORCA_ITEM_PREBIND_OVERRIDE) {
+            Object.assign(fields, JSON.parse(process.env.FAKE_ORCA_ITEM_PREBIND_OVERRIDE));
+          }
+          const actor = { kind: 'bot', botId, chatId: item.chat.id };
+          if (process.env.FAKE_ORCA_ITEM_PREBIND_ACTOR) {
+            Object.assign(actor, JSON.parse(process.env.FAKE_ORCA_ITEM_PREBIND_ACTOR));
+          }
+          item.events.push({ id: `e${world.nextItemEvent++}`, kind: 'commented', actor,
+            data: { text: `BOTMUX_ITEM_MILESTONE_V1 ${JSON.stringify(fields)}` } });
+        }
+        // Raw bound-bot comments for malformed/truncated candidate envelopes.
+        for (const raw of prebindOnce ? [] : parseStringArrayEnv('FAKE_ORCA_ITEM_PREBIND_RAW')) {
+          const actor = { kind: 'bot', botId, chatId: item.chat.id };
+          if (process.env.FAKE_ORCA_ITEM_PREBIND_ACTOR) {
+            Object.assign(actor, JSON.parse(process.env.FAKE_ORCA_ITEM_PREBIND_ACTOR));
+          }
+          const text = raw
+            .replaceAll('__QUESTION_ID__', messageId)
+            .replaceAll('__TURN_ID__', coordinator.turnId)
+            .replaceAll('__REQUEST_TAG__', coordinator.requestTag)
+            .replaceAll('__RUN_ID__', runId)
+            .replaceAll('__ITEM_UID__', itemUid)
+            .replaceAll('__BOT_ID__', botId);
+          item.events.push({ id: `e${world.nextItemEvent++}`, kind: 'commented', actor, data: { text } });
+        }
+        const latestEvent = item.events.at(-1)?.id ?? 'e1';
         const binding = {
           ...makeLegacyReply('Item selected'), subject: 'botmux coordinator item',
           payload: { schema: 'botmux-orca-bridge.coordinator-item.v1', kind: 'bind', ...coordinator,
@@ -1237,8 +1271,17 @@ function dispatch(args, world) {
     if (process.env.FAKE_ORCA_ITEM_SLIDING) events = events.slice(-Number(process.env.FAKE_ORCA_ITEM_SLIDING));
     if (process.env.FAKE_ORCA_ITEM_NO_EVENTS === '1') events = [];
     const { events: omitted, ...publicItem } = item;
-    if (process.env.FAKE_ORCA_ITEM_MALFORMED === '1') return { item: { ...publicItem, uid: 'not-a-uuid' }, events };
-    return { item: publicItem, events };
+    // Real public shape: the Item reports its true latest event id and the
+    // CLI returns one oldest-first page with nextCursor while more remain.
+    const latestEventId = item.events.length ? item.events[item.events.length - 1].id : undefined;
+    const withLatest = { ...publicItem, ...(latestEventId ? { lastEventId: latestEventId } : {}) };
+    if (process.env.FAKE_ORCA_ITEM_MALFORMED === '1') return { item: { ...withLatest, uid: 'not-a-uuid' }, events };
+    const pageSize = Number(process.env.FAKE_ORCA_ITEM_PAGE_SIZE ?? 50);
+    const page = events.slice(0, pageSize);
+    const nextCursor = process.env.FAKE_ORCA_ITEM_CURSOR_STUCK
+      ? process.env.FAKE_ORCA_ITEM_CURSOR_STUCK
+      : (events.length > pageSize ? page[page.length - 1].id : undefined);
+    return { item: withLatest, events: page, ...(nextCursor ? { nextCursor } : {}) };
   }
   if (group === 'bot' && action === 'chats') {
     if (rest[0] === 'open') {

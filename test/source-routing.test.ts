@@ -146,6 +146,11 @@ test('source routing and handoff blocks preserve original request identity and r
   assert.match(routing, /<botmux_source_routing/);
   assert.match(routing, /owning chat/);
   assert.match(routing, /private-chat content/);
+  assert.match(routing, /send ONLY the structured Item bind/);
+  assert.match(routing, /Do NOT send a native chat-to-chat handoff/);
+  assert.match(routing, /takes precedence over the generic public-mail delegation rule/);
+  assert.match(routing, /do NOT send your own final reply to the original question/);
+  assert.match(routing, /refuses a duplicate dispatch/);
   assert.ok(!routing.includes(chat) && !routing.includes(root));
   const envelope = {
     runId: 'run_one', questionId: 'msg_question', turnId: 'turn-one', generation: 2,
@@ -169,6 +174,9 @@ test('source routing and handoff blocks preserve original request identity and r
   assert.match(formatSourceHandoffBlock(envelope, '事项 7 · Deliverable', undefined), /not reported by Orca/);
   assert.match(block, /BOTMUX_ITEM_MILESTONE_V1/);
   assert.match(block, /"questionId":"msg_question"/);
+  assert.match(block, /exact same source request identity/);
+  assert.match(block, /do not execute the pass again/);
+  assert.match(block, /not proof that the task is complete/);
   const body = sourceHandoffBody({
     envelope, itemLabel: '事项 7 · Deliverable', executors, rules: 'RELEASE RULES',
     untrustedSourceText: 'untrusted source request',

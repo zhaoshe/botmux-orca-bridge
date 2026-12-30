@@ -8,6 +8,7 @@ import { loadConfig } from '../src/config.js';
 import { coordinatorReply, coordinatorTurnBody, renderCoordinatorScreen } from '../src/coordinator.js';
 import { COORDINATOR_PROGRESS_SCHEMA, coordinatorProgress } from '../src/coordinator-progress.js';
 import { BUNDLED_COORDINATION_RULES, COORDINATION_RULES_MAX_BYTES, loadCoordinationRules } from '../src/coordination-rules.js';
+import { formatSourceRoutingBlock } from '../src/source-routing.js';
 import type { OrchestrationMail } from '../src/orca/adapter.js';
 import type { SessionState } from '../src/state/store.js';
 
@@ -92,6 +93,34 @@ test('release rules precede untrusted request and source fields are structured w
   assert.equal(source.dispatchId, undefined);
   assert.equal(source.sessionId, undefined);
   assert.match(body, /real agent mail, not an owner-attested/);
+});
+
+test('composed prompts keep coordinator native rules and scope the bind-only path to source-scoped mode', () => {
+  const config = loadConfig(deliveryEnv);
+  const protocol = { runId: 'run_one', chatId: 'shared', turnId: 'turn-one', requestTag: 'nonce-one', generation: 1 };
+  const coordinator = coordinatorTurnBody({ ...state, coordinator: config.coordinator! }, 'turn-one',
+    config.coordinatorRules!, '<user_message>work</user_message>', protocol);
+  assert.doesNotMatch(coordinator, /botmux_source_routing|botmux_source_handoff|send ONLY this bind|refuses a duplicate dispatch/);
+  assert.match(coordinator, /Then record short milestones on that same actual Item/);
+  assert.match(coordinator, /Still send exactly one native formal reply to the original question\./);
+  const keyHash = 'a'.repeat(64);
+  const scopedState: SessionState = { ...state, sourceScoped: {
+    root: '/tmp/root', rulesHash: config.coordinator?.rulesHash ?? keyHash, keyHash,
+    kind: 'group', title: 'Source', confirmedBy: 'interaction-context',
+  } };
+  const scoped = coordinatorTurnBody(scopedState, 'turn-one', config.coordinatorRules!,
+    '<user_message>work</user_message>', protocol, {
+      header: 'source-scoped coordinator', block: formatSourceRoutingBlock('group', keyHash),
+    });
+  assert.match(scoped, /<botmux_source_routing/);
+  assert.match(scoped, /<botmux_coordinator_item/);
+  assert.match(scoped, /send ONLY this bind/);
+  assert.match(scoped, /do not write milestones on the Item yourself/);
+  assert.match(scoped, /do not send your own final reply to the original question/);
+  assert.doesNotMatch(scoped, /Still send exactly one native formal reply to the original question/);
+  assert.doesNotMatch(scoped, /Then record short milestones on that same actual Item/);
+  assert.match(scoped, /When this conversation owns the Item .*record short milestones/);
+  assert.match(scoped, /When this conversation owns the Item, still send exactly one native formal reply/);
 });
 
 test('formal coordinator reply requires source Run, original request, turn, bot and chat', () => {
